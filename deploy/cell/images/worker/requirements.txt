@@ -3,6 +3,6 @@
 # serves a model (the stub-model sidecar / 46e vLLM does).  Pins match
 # requirements.txt; tests/test_cell_images.py enforces that.
 strands-agents[openai]==1.61.1
-strands-agents-tools==0.8.9
+strands-agents-tools==0.9.0
 openai==2.54.0
 pyyaml==6.0.3
