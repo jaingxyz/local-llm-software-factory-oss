@@ -1,0 +1,65 @@
+version: 2
+updates:
+  # Python dependencies (requirements.txt, requirements-dev.txt).
+  - package-ecosystem: pip
+    directory: "/"
+    schedule:
+      interval: weekly
+    cooldown:
+      default-days: 7
+    labels:
+      - dependencies
+      - python
+
+  # Python dependencies of the cell worker image.
+  - package-ecosystem: pip
+    directory: "/deploy/cell/images/worker"
+    schedule:
+      interval: weekly
+    cooldown:
+      default-days: 7
+    labels:
+      - dependencies
+      - python
+
+  # Rust dependencies of the cell controller.
+  - package-ecosystem: cargo
+    directory: "/controller"
+    schedule:
+      interval: weekly
+    cooldown:
+      default-days: 7
+    labels:
+      - dependencies
+      - rust
+
+  # Base images in the cell Dockerfiles.
+  - package-ecosystem: docker
+    directory: "/deploy/cell/images/worker"
+    schedule:
+      interval: weekly
+    labels:
+      - dependencies
+      - docker
+  - package-ecosystem: docker
+    directory: "/deploy/cell/images/stub-model"
+    schedule:
+      interval: weekly
+    labels:
+      - dependencies
+      - docker
+
+  # GitHub Actions used by the workflows.
+  - package-ecosystem: github-actions
+    directory: "/"
+    schedule:
+      interval: weekly
+    cooldown:
+      default-days: 7
+    groups:
+      all-actions:
+        patterns:
+          - "*"
+    labels:
+      - dependencies
+      - github-actions

@@ -1,7 +1,7 @@
 # ops/hermes/memory-provider/ — S6/M4 garvis MemoryProvider plugin for Hermes
 
-A Hermes memory-provider plugin for Hermes chat/agent memory (factory-83 switches it
-on). The factory-job memory path stays builtin; no factory flags change.
+A Hermes memory-provider plugin for Hermes chat/agent memory. The factory-job memory
+path stays builtin; no factory flags change.
 
 ## Files
 
@@ -37,6 +37,9 @@ False and Hermes silently stays built-in only.
 `is_available()` is True only when all three hold: Hermes `memory.provider` is
 `garvis`, `factory` imports, and the KB root exists. `GARVIS_MEMORY_DISABLED`
 (truthy) disables the plugin; `unavailable_reason()` names whichever condition failed.
+Availability is chat-owned: it does NOT depend on the factory `memory_provider` flag
+or `core.mode`. Factory-round recall remains separate and is still governed by the
+factory flags (`memory_provider` / `kb_mcp` in `config/factory-flags.yaml`).
 
 ## Hook mapping
 

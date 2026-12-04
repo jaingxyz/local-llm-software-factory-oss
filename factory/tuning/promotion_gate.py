@@ -195,6 +195,22 @@ def serving_state(kb_root: Path) -> Dict[str, Any]:
     return data if isinstance(data, dict) else {}
 
 
+def record_serving_base(kb_root: Path, base_model: str, source: str = "") -> Dict[str, Any]:
+    """Record the real base model id in lora-serving-state.json (key ``base_model_id``).
+
+    Informational (dashboards, humans): the id of the base the job was configured for when the
+    live server was last confirmed to serve it. The gate that keeps a wrong-base adapter from
+    being served compares the adapter's own recorded base with the configured one (``base-ok``,
+    ``fuse``, ``--eval-only``). ``base_model`` (the model argument rollback serves) is left
+    alone. Rewrites only when the id changed."""
+    data = serving_state(kb_root)
+    if data.get("base_model_id") == base_model:
+        return data
+    data.update(base_model_id=base_model, base_model_source=source or None, base_recorded_at=_now_iso())
+    _write_json(_reports(kb_root) / SERVING_STATE_FILE, data)
+    return data
+
+
 def serving_adapter_id(kb_root: Path, fused_root: Optional[Path] = None) -> Optional[str]:
     """The adapter :8000 serves per lora-serving-state.json, else None (base)."""
     from factory.tuning.job import FUSED_MODELS_DIR, validate_adapter_id

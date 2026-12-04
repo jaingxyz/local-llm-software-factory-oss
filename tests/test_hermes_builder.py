@@ -60,6 +60,8 @@ def _state_db(path: Path, rows):
     return path
 
 
+from factory.model import served as _served
+
 # --- profile ------------------------------------------------------------------------------
 
 def test_profile_config_is_slim_standalone_and_local():
@@ -70,16 +72,14 @@ def test_profile_config_is_slim_standalone_and_local():
     assert c["gateway"]["loop_watchdog_max_strikes"] >= 10
     assert c["mcp_servers"] == {} and c["plugins"]["enabled"] == []
     assert c["agent"]["reasoning_effort"] == "low"
-    assert c["agent"]["context_length"] == c["model"]["context_length"] == 131072
-    assert c["model"]["default"] == "qwen3.6-35b-4bit"
+    assert c["agent"]["context_length"] == c["model"]["context_length"] == _served.default_context()
+    assert c["model"]["default"] == _served.default_model()
     assert c["model"]["base_url"] == "http://127.0.0.1:8000/v1"
     assert c["toolsets"] == ["file", "terminal", "todo"]
     assert c["memory"]["memory_enabled"] is False
 
 
 # --- factory-119: the profile follows the served model -------------------------------------
-
-from factory.model import served as _served  # noqa: E402
 
 SMALL_ID = "mlx-community/Qwen3.5-4B-MLX-4bit"
 
@@ -109,14 +109,15 @@ def test_install_small_model_without_reported_window_uses_hermes_floor(tmp_path)
     assert _profile(tmp_path)["model"]["context_length"] == 65536
 
 
-def test_install_default_35b_keeps_todays_values(tmp_path):
-    for fetch in (_fake_models(("qwen3.6-35b-4bit", None)),
-                  _fake_models(("mlx-community/Qwen3.6-35B-A3B-4bit", 262144)),
+def test_install_default_follows_the_configured_served_model(tmp_path):
+    mid, ctx = _served.configured_served_default()
+    for fetch in (_fake_models((mid, None)),
+                  _fake_models((mid, 262144)),
                   lambda _url: []):  # unreachable server
         hb.install(str(tmp_path), out=io.StringIO(), fetch=fetch)
         c = _profile(tmp_path)
-        assert c["model"]["default"] == "qwen3.6-35b-4bit"
-        assert c["model"]["context_length"] == c["agent"]["context_length"] == 131072
+        assert c["model"]["default"] == mid
+        assert c["model"]["context_length"] == c["agent"]["context_length"] == ctx
         assert Path(hb.config_path(str(tmp_path))).read_text() == hb.render_config()
 
 
@@ -139,20 +140,21 @@ def test_install_refuses_window_below_hermes_floor(tmp_path):
 
 
 def test_reinstall_after_model_change_updates_profile(tmp_path):
+    mid, ctx = _served.configured_served_default()
     hb.install(str(tmp_path), out=io.StringIO(), now="T1")
-    assert _profile(tmp_path)["model"]["default"] == "qwen3.6-35b-4bit"
+    assert _profile(tmp_path)["model"]["default"] == mid
     hb.install(str(tmp_path), out=io.StringIO(), now="T2", fetch=_fake_models((SMALL_ID, 65536)))
     assert _profile(tmp_path)["model"]["default"] == SMALL_ID
     assert (tmp_path / ".hermes" / "backups" / "factory-builder-config.yaml.T2").exists()
     hb.install(str(tmp_path), out=io.StringIO(), now="T3")
-    assert _profile(tmp_path)["model"]["default"] == "qwen3.6-35b-4bit"
-    assert _profile(tmp_path)["model"]["context_length"] == 131072
+    assert _profile(tmp_path)["model"]["default"] == mid
+    assert _profile(tmp_path)["model"]["context_length"] == ctx
 
 
 def test_install_never_fetches_live_server_in_tests(tmp_path, monkeypatch):
-    """conftest stubs the builder's fetch: a plain install is the 35B default."""
+    """conftest stubs the builder's fetch: a plain install is the configured default."""
     hb.install(str(tmp_path), out=io.StringIO())
-    assert _profile(tmp_path)["model"]["default"] == "qwen3.6-35b-4bit"
+    assert _profile(tmp_path)["model"]["default"] == _served.default_model()
 
 
 def test_install_writes_private_profile_and_never_touches_default_config(tmp_path):

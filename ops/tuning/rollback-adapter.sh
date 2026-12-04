@@ -4,7 +4,7 @@
 # Usage: bash ops/tuning/rollback-adapter.sh [<adapter-id> | --previous]
 #
 #   (no argument)   serve the base model (the model :8000 served before the
-#                   first promotion; default qwen3.6-35b-4bit)
+#                   first promotion; default: the configured serve_model)
 #   --previous      serve the model :8000 served before the last switch
 #   <adapter-id>    serve that adapter's fused copy ($FUSED_MODELS_DIR/<id>)
 #
@@ -12,7 +12,7 @@
 #   1. Stops the candidate server (if this tooling started one)
 #   2. Validates the target (adapter ID / fused copy / recorded previous model)
 #   3. Rewrites the com.example.rapidmlx LaunchAgent model argument (keeping
-#      --no-spec-decode, --context-length 262144; any --adapter-path is dropped)
+#      --no-spec-decode, --context-length from the plist (or serve_context_length); any --adapter-path is dropped)
 #   4. Reloads via launchctl bootout, wait for teardown, bootstrap
 #   5. Waits for health (35B load) and checks the RUNNING server state;
 #      on failure the previous plist is restored and reloaded
@@ -32,14 +32,21 @@ KB_ROOT="${KB_MEMORY_ROOT:-${GARVIS_MEMORY_ROOT:-$HOME/code/garvis-memory}}"
 STATE_DIR="$KB_ROOT/reports"
 PORT=8000
 LA_DIR="${LA_DIR:-${LAUNCH_AGENTS_DIR:-$HOME/Library/LaunchAgents}}"
-PLIST="$LA_DIR/com.example.rapidmlx.plist"
+PLIST="$LA_DIR/$LABEL.plist"   # LABEL: serve_launchagent_label in config/lora.yaml
 
 ARG="${1:-}"
 ADAPTER_ID=""
 case "$ARG" in
     "")
-        TARGET="$(serving_state_get base_model)"
-        TARGET="${TARGET:-$BASE_SERVE_MODEL}"
+        # The configured base (serve_model in config/lora.yaml), not the model recorded at the first
+        # promotion: after a model swap that record would put the old base back on :8000.
+        TARGET="$BASE_SERVE_MODEL"
+        # Config unreadable and nothing configured: fall back to the model recorded at the first promotion.
+        [ -n "$TARGET" ] || TARGET="$(serving_state_get base_model)"
+        if [ -z "$TARGET" ]; then
+            echo "Error: no base model configured (serve_model / base_model in config/lora.yaml) and none recorded; use --previous or an adapter id." >&2
+            exit 1
+        fi
         ;;
     --previous)
         TARGET="$(serving_state_get previous_model)"

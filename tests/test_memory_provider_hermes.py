@@ -156,12 +156,74 @@ def test_tool_schemas_expose_card_tools(plugin, tmp_path):
 # -- availability ---------------------------------------------------------------
 
 
+def test_builtin_flag_leaves_plugin_available(plugin, tmp_path):
+    """A `memory_provider: builtin` factory flag leaves the plugin available."""
+    _, p = _provider(plugin, tmp_path, mode="builtin")
+    assert p.is_available() is True
+
+
+@pytest.mark.parametrize("legacy", ["garvis", "kb", None])
+def test_legacy_flag_or_missing_flags_file_leaves_plugin_available(plugin, tmp_path, legacy):
+    """Legacy garvis/kb flags and a missing flags file leave the plugin available."""
+    root = _make_kb(tmp_path)
+    if legacy is None:
+        flags = tmp_path / "factory-flags.yaml"  # absent
+        assert not flags.exists()
+    else:
+        flags = _flags(tmp_path, mode=legacy)
+    home = _hermes_home(tmp_path)
+    p = plugin.GarvisMemoryProvider(kb_root=str(root), flags_path=str(flags), hermes_home=str(home))
+    assert p.is_available() is True
+
+
 def test_unavailable_when_kb_root_missing(plugin, tmp_path):
     flags = _flags(tmp_path)
     home = _hermes_home(tmp_path)
     p = plugin.GarvisMemoryProvider(kb_root=str(tmp_path / "nope"), flags_path=str(flags), hermes_home=str(home))
     assert p.is_available() is False
     assert "does not exist" in p.unavailable_reason()
+
+
+def test_unavailable_when_hermes_provider_not_garvis(plugin, tmp_path):
+    flags = _flags(tmp_path)
+    home = _hermes_home(tmp_path, provider="builtin")
+    p = plugin.GarvisMemoryProvider(kb_root=str(_make_kb(tmp_path)), flags_path=str(flags), hermes_home=str(home))
+    assert p.is_available() is False
+    assert "not garvis" in p.unavailable_reason()
+
+
+def test_unavailable_when_hermes_provider_unset(plugin, tmp_path):
+    flags = _flags(tmp_path)
+    home = _hermes_home(tmp_path, provider=None)
+    p = plugin.GarvisMemoryProvider(kb_root=str(_make_kb(tmp_path)), flags_path=str(flags), hermes_home=str(home))
+    assert p.is_available() is False
+    assert "unset" in p.unavailable_reason()
+
+
+def test_off_switch_disables_plugin(plugin, tmp_path, monkeypatch):
+    monkeypatch.setenv("GARVIS_MEMORY_DISABLED", "1")
+    _, p = _provider(plugin, tmp_path)
+    assert p.is_available() is False
+    assert "GARVIS_MEMORY_DISABLED" in p.unavailable_reason()
+
+
+def test_off_switch_unset_changes_nothing(plugin, tmp_path, monkeypatch):
+    monkeypatch.delenv("GARVIS_MEMORY_DISABLED", raising=False)
+    _, p = _provider(plugin, tmp_path)
+    assert p.is_available() is True
+    assert p.unavailable_reason() == ""
+
+
+def test_unavailable_when_factory_import_fails(plugin, tmp_path, monkeypatch):
+    root = _make_kb(tmp_path)
+    flags = _flags(tmp_path)
+    home = _hermes_home(tmp_path)
+    monkeypatch.setitem(sys.modules, "factory", None)
+    monkeypatch.setitem(sys.modules, "factory.memory", None)
+    monkeypatch.setitem(sys.modules, "factory.memory.provider", None)
+    p = plugin.GarvisMemoryProvider(kb_root=str(root), flags_path=str(flags), hermes_home=str(home))
+    assert p.is_available() is False
+    assert "factory unavailable" in p.unavailable_reason()
 
 
 # -- preferences: new / resumed / forked sessions --------------------------------

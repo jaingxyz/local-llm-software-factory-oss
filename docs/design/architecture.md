@@ -7,7 +7,7 @@ Local LLM Software Factory — module overview.
 ```
 local-llm-software-factory/
 ├── config/                  # All YAML configuration
-│   ├── factory-flags.yaml   # Feature flags (44 flags)
+│   ├── factory-flags.yaml   # Feature flags (45 flags)
 │   ├── cost-caps.yaml       # Cost caps ($0 defaults)
 │   ├── engines.yaml         # Engine command definitions
 │   ├── model-endpoints.yaml # Model endpoint registry

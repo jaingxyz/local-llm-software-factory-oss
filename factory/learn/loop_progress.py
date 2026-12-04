@@ -7,13 +7,15 @@ What it does (``check_progress``):
 
 1. Reads ``<KB>/datasets/manifest.json`` (``new_since_last_training``,
    ``total_pairs``, ``last_training_at``).
-2. Fires idempotent milestones at 50/80/100/133 new pairs.  The ledger is
+2. Fires idempotent milestones at 50/80/100 (when those sit below the pair
+   gate) and at ``min_pairs`` (the train-ready threshold from config/lora.yaml).
+   The ledger is
    ``state/learn/pair-milestones.json`` (``$FACTORY_LEARN_STATE_DIR`` or
    ``<repo>/state/learn``): ``{"cycle": <last_training_at>, "fired": [...]}``.
    A milestone fires once per training cycle; a new ``last_training_at`` (or
    the counter going backwards) starts a new cycle.  When several milestones
-   are crossed at once only one event is sent (the highest).  133
-   (``TRAIN_READY_PAIRS`` == ``factory.tuning.job.MIN_PAIRS``) sends
+   are crossed at once only one event is sent (the highest).  The train-ready
+   threshold (``TRAIN_READY_PAIRS`` == ``factory.tuning.job.MIN_PAIRS``) sends
    ``lora-train-ready``; the others send ``pairs-milestone``.  Events go
    through ``factory-report.sh closed-learning-loop <event> <summary>``.
 3. Replaces in place a short ``## Closed learning loop`` section in the
@@ -42,8 +44,32 @@ from typing import Any, Callable, Dict, List, Optional
 from factory import external_names
 from factory.flags import REPO_ROOT, get_flag, self_tuning_mode
 
-MILESTONES = (50, 80, 100, 133)
-TRAIN_READY_PAIRS = 133           # == factory.tuning.job.MIN_PAIRS (test-enforced)
+_PRESET_MILESTONES = (50, 80, 100)
+
+
+def train_ready_pairs() -> int:
+    """The LoRA pair gate (``min_pairs`` in config/lora.yaml)."""
+    from factory.tuning.lora_config import DEFAULT_MIN_PAIRS, min_pairs
+
+    try:
+        return min_pairs()
+    except Exception:
+        return DEFAULT_MIN_PAIRS
+
+
+def milestones() -> tuple:
+    """Preset checkpoints that sit strictly below the pair gate, plus the gate itself."""
+    ready = train_ready_pairs()
+    return tuple(m for m in _PRESET_MILESTONES if m < ready) + (ready,)
+
+
+def __getattr__(name: str):
+    # Tests still import TRAIN_READY_PAIRS / MILESTONES; they follow min_pairs at access time.
+    if name == "TRAIN_READY_PAIRS":
+        return train_ready_pairs()
+    if name == "MILESTONES":
+        return milestones()
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 LEDGER_FILE = "pair-milestones.json"
 REPORT_CARD = "closed-learning-loop"
 EVENT_MILESTONE = "pairs-milestone"
@@ -164,7 +190,7 @@ def _load_ledger(path: Path) -> Dict[str, Any]:
         return {"cycle": None, "fired": []}
     if not isinstance(data, dict):
         return {"cycle": None, "fired": []}
-    fired = [m for m in data.get("fired") or [] if isinstance(m, int) and m in MILESTONES]
+    fired = [m for m in data.get("fired") or [] if isinstance(m, int) and m in milestones()]
     return {**data, "cycle": data.get("cycle"), "fired": sorted(set(fired))}
 
 
@@ -205,9 +231,9 @@ def event_summary(event: str, milestone: int, counts: Dict[str, Any],
                   modes: Dict[str, str]) -> str:
     """Counts-only one-liner for factory-report.sh."""
     new, total = counts["new_since_last_training"], counts["total_pairs"]
-    head = (f"LoRA train-ready: {new}/{TRAIN_READY_PAIRS} new review->fix pairs"
+    head = (f"LoRA train-ready: {new}/{train_ready_pairs()} new review->fix pairs"
             if event == EVENT_TRAIN_READY else
-            f"pairs milestone {milestone}: {new}/{TRAIN_READY_PAIRS} new review->fix pairs")
+            f"pairs milestone {milestone}: {new}/{train_ready_pairs()} new review->fix pairs")
     tail = f"; total {total}; qwen_lora={modes['qwen_lora']}; self_tuning={modes['self_tuning']}"
     if event == EVENT_TRAIN_READY and modes["qwen_lora"] != "on":
         tail += "; weekly LoRA cron skips until qwen_lora is on (needs approval)"
@@ -236,8 +262,8 @@ def build_section(counts: Optional[Dict[str, Any]], dreaming_at: Optional[str],
         lines.append("- Pairs: manifest missing")
     else:
         new = counts["new_since_last_training"]
-        nxt = next((m for m in MILESTONES if m > new), None)
-        lines.append(f"- Pairs: {new}/{TRAIN_READY_PAIRS} new since last training "
+        nxt = next((m for m in milestones() if m > new), None)
+        lines.append(f"- Pairs: {new}/{train_ready_pairs()} new since last training "
                      f"(total {counts['total_pairs']}); "
                      f"next milestone: {nxt if nxt is not None else 'train-ready'}")
         lines.append(f"- Milestones fired this cycle: {', '.join(map(str, fired)) or 'none'}")
@@ -247,7 +273,7 @@ def build_section(counts: Optional[Dict[str, Any]], dreaming_at: Optional[str],
     if lora.get("date"):
         lora_line += f" ({lora['date']})"
     if lora.get("pairs") is not None:
-        lora_line += f"; had {lora['pairs']}/{TRAIN_READY_PAIRS}"
+        lora_line += f"; had {lora['pairs']}/{train_ready_pairs()}"
     lines.append(lora_line)
     lines.append(f"- Flags: qwen_lora={modes['qwen_lora']}, self_tuning={modes['self_tuning']}")
     lines.append("")
@@ -298,7 +324,7 @@ class ProgressResult:
     def summary(self) -> str:
         if self.new_pairs is None:
             return "learning loop: manifest missing"
-        return (f"learning loop: {self.new_pairs}/{TRAIN_READY_PAIRS} new pairs, "
+        return (f"learning loop: {self.new_pairs}/{train_ready_pairs()} new pairs, "
                 f"total {self.total_pairs}, events={','.join(self.events) or 'none'}")
 
 
@@ -325,11 +351,11 @@ def check_progress(
             fired = list(ledger["fired"])
             if ledger.get("cycle") != counts["last_training_at"] or (fired and new < max(fired)):
                 fired = []   # new training cycle
-            due = [m for m in MILESTONES if new >= m and m not in fired]
+            due = [m for m in milestones() if new >= m and m not in fired]
             if report:   # --no-report leaves the ledger alone so due milestones still fire later
                 if due:
                     top = max(due)
-                    event = EVENT_TRAIN_READY if top >= TRAIN_READY_PAIRS else EVENT_MILESTONE
+                    event = EVENT_TRAIN_READY if top >= train_ready_pairs() else EVENT_MILESTONE
                     (reporter or default_reporter)(
                         REPORT_CARD, event, event_summary(event, top, counts, modes))
                     res.events.append(event)

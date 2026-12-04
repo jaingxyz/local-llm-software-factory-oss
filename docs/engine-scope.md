@@ -318,3 +318,26 @@ Flags are unchanged; no flag flip is needed.
 * the claude settings carry the allow rules and the Bash `PreToolUse` hook. The real hook command,
   run as a subprocess, exits 0 or 2 and records an alerting denial. strands `run_shell` refuses and
   records.
+
+## Scope reminder in every coding prompt, and one local scope retry
+
+Two Hermes rounds on 3 Dec 2026 ended empty (rc=0, no commits) after 120 and 205 refused reads, mostly
+under `~/Library`. The sandbox did its job, but the model spent the round walking the home directory, and
+the class P cloud fallback was refused, so each card stopped behind a `.failed` marker.
+
+- **Always-on reminder.** `factory-job.sh` puts the output of `python -m factory.runner.scope_reminder`
+  at the top and the bottom of every coding prompt: stay in the worktree; never read `~/Library`,
+  `~/.hermes` outside the repo, other repositories or card worktrees, or home rc files. When the previous
+  round of the card logged at least `FACTORY_SCOPE_RETRY_DENIALS` (default 20) denials in its
+  `SCOPE DONE ... denials=N` line, the reminder adds a warning with that count.
+- **One local retry.** When a local (Hermes/Strands) round is an empty round with at least that many
+  denials, `coder_fallback.decide` queues the next round on the same local engine instead of a cloud
+  coder. Its note carries `SCOPE RETRY (local)`, which caps the retry at once per card; a later empty
+  round takes the usual fallback path. The engine allowlist and round cap still apply. Few or no denials
+  keep the old behaviour.
+- **Request processor.** `factory-requests.py` no longer treats a bare interactive `agy` session (a
+  person's terminal) as a running factory engine; factory agy runs always pass arguments.
+- **Naming rule.** The reminder also says never to put the personal agent's name in new paths, flags,
+  docs or code under the factory path, even when the card id contains it (the factory-56b guard
+  `tests/test_no_personal_agent_names.py` fails the merge otherwise). A deferral report named after its
+  card hit this on 4 Dec 2026.

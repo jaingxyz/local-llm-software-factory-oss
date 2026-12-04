@@ -12,8 +12,8 @@
 #                                      :8000, from ops/setup/launchagents/rapidmlx.plist.template. The chosen
 #                                      model (FACTORY_MODEL_ID / FACTORY_MODEL_CONTEXT from ~/.hermes/factory-model.env,
 #                                      else the config/model-endpoints.yaml endpoint on port 8000) decides the label
-#                                      and launcher: Qwen (com.example.rapidmlx, ~/.local/bin/rapid-mlx) or Inkling 2 Mini
-#                                      (com.example.rapidmlx-inkling, ~/.local/bin/rapid-mlx-inkling, Rapid-MLX 1.1.3).
+#                                      and launcher: from factory.model.served.launchagent_for_model (a known
+#                                      installer choice, else serve_launchagent_label in config/lora.yaml).
 #                                      Only the chosen model's agent is created/validated; the other model's plist is
 #                                      never touched. Opt-in (factory-103): only with --with-rapidmlx, and only
 #                                      created when no plist exists; an existing one is never rewritten or reloaded.
@@ -106,11 +106,25 @@ def chosen_model():
     return "", "", "endpoint"
 
 def chosen_agent():
-    """(label, launcher, log_file, model_id, context) for the chosen model's agent."""
+    """(label, launcher, log_file, model_id, context) for the chosen model's agent.
+
+    Label comes from factory.model.served.launchagent_for_model: a known installer
+    choice (FACTORY_MODEL_ID) has a fixed label; otherwise config/lora.yaml
+    serve_launchagent_label is used. No substring match on the model id.
+    """
     mid, mctx, _src = chosen_model()
-    if mid and "inkling" in mid.lower():
-        return INK_LABEL, "rapid-mlx-inkling", "serve-inkling.log", mid, mctx
-    return MAIN_LABEL, "rapid-mlx", "serve.log", mid, mctx
+    try:
+        import sys
+        sys.path.insert(0, REPO)
+        from factory.model.served import launchagent_for_model, launchagent_launcher
+        label = launchagent_for_model(mid or None)
+        launcher, log_file = launchagent_launcher(label)
+        return label, launcher, log_file, mid, mctx
+    except Exception:
+        # config unreadable: keep the two known labels, prefer Inkling only via served helpers
+        if mid and "inkling" in mid.lower():
+            return INK_LABEL, "rapid-mlx-inkling", "serve-inkling.log", mid, mctx
+        return MAIN_LABEL, "rapid-mlx", "serve.log", mid, mctx
 
 def render(label, template=None, **subs):
     text = open(os.path.join(TPL, f"{template or label}.plist.template")).read()
@@ -156,10 +170,27 @@ def main_server():
     label, launcher, log_file, mid, mctx = chosen_agent()
     hit, err = endpoint_on(MAIN_PORT)
     name, ep = hit if hit else (None, None)
-    is_inkling = bool(mid) and "inkling" in mid.lower()
-    default_ctx = "65536" if is_inkling else ""
     model = mid or (str(ep.get("model") or "") if ep else "")
-    ctx = mctx if mctx.isdigit() else (default_ctx or (str(ep.get("context_limit") or "") if ep else ""))
+    default_ctx = ""
+    if model:
+        try:
+            import sys
+            sys.path.insert(0, REPO)
+            from factory.model.served import MODEL_CHOICES, _ids_match
+            for _tok, (choice_id, c) in MODEL_CHOICES.items():
+                if _ids_match(model, choice_id):
+                    default_ctx = str(c)
+                    break
+        except Exception:
+            default_ctx = ""
+    # Explicit FACTORY_MODEL_ID uses the known-choice window; a model taken only from
+    # the endpoint keeps that endpoint's context_limit (do not override it with a choice default).
+    if mctx.isdigit():
+        ctx = mctx
+    elif mid and default_ctx:
+        ctx = default_ctx
+    else:
+        ctx = (str(ep.get("context_limit") or "") if ep else "") or default_ctx
     why = f"chosen model {mid!r}" if mid else (f"endpoint {name}" if name else "no model id")
     if not model or not ctx.isdigit():
         return None, f"{why}: model/context missing or contain unsupported characters"

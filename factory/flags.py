@@ -179,3 +179,15 @@ def get_local_builder(flags_path: str | None = None) -> str:
         path=flags_path or installed_flags_path(),
         allowed=("hermes", "strands"),
     )
+
+
+FACTORY_KB_RECALL_VALUES = ("off", "shadow", "on")
+
+
+def factory_kb_recall_mode(path: str | None = None) -> str:
+    """Return the factory_kb_recall flag value (off | shadow | on), default ``off``.
+
+    Missing key or unknown value reads as ``off``. See ``factory/memory/kb_recall.py`` (factory-147-b, future module).
+    """
+    return get_flag("factory_kb_recall", default="off", path=path,
+                    allowed=FACTORY_KB_RECALL_VALUES)

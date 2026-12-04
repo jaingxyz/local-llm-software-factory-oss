@@ -26,6 +26,7 @@ if str(REPO) not in sys.path:
     sys.path.insert(0, str(REPO))
 
 from tests.toolchain_env import broken_shim_dir  # noqa: E402
+from tests.lora_env import lora_test_env  # noqa: E402
 
 from factory.tuning import (  # noqa: E402
     LoRATrainingJob,
@@ -129,6 +130,13 @@ def mock_factory_report(tmp_path, monkeypatch):
     from factory.runner import memory_degrade
     monkeypatch.setattr(memory_degrade, "queue_round", lambda item, **kw: False)
     return promote_calls
+
+
+def record_base(adapter_dir, base="mlx-community/Qwen3.6-35B-A3B-4bit"):
+    """An adapter folder records the base it was trained on (lora_config.yaml 'model')."""
+    cfg = Path(adapter_dir) / "lora_config.yaml"
+    if not cfg.exists():
+        cfg.write_text(json.dumps({"model": base}))
 
 
 def fitting_gpu(server_gpu_mb=20480, ceiling_mb=49152):
@@ -623,6 +631,7 @@ def test_evaluate_returns_na_when_no_benchmark(tmp_path):
     kb = make_kb(tmp_path)
     adapter_dir = kb / "adapters" / "test-adapter"
     adapter_dir.mkdir(parents=True)
+    record_base(adapter_dir)
     bs, hs = evaluate_adapter(adapter_dir, None)
     assert bs is None and hs == 0.0
 
@@ -631,6 +640,7 @@ def test_evaluate_with_custom_fn(tmp_path):
     kb = make_kb(tmp_path)
     adapter_dir = kb / "adapters" / "test-adapter"
     adapter_dir.mkdir(parents=True)
+    record_base(adapter_dir)
 
     def custom_eval(ap, bp, base_model):
         return (0.85, 0.72)
@@ -1241,6 +1251,7 @@ exit 0
         "GARVIS_MEMORY_ROOT": str(tmp_path / "kb"),
         "BOOTSTRAP_RETRY_S": "0",
         "SERVER_TIMEOUT_S": "2",
+        **lora_test_env(tmp_path),
     }
     return env, hh
 
@@ -1258,6 +1269,7 @@ def test_promote_adapter_first_promotion_notifies(shell_env, tmp_path):
     # Create adapter directory
     adapter_dir = Path(env["HOME"]) / ".cache" / "factory-lora" / "adapters" / "adapter-20261031-1"
     adapter_dir.mkdir(parents=True)
+    record_base(adapter_dir)
     (adapter_dir / "adapter-20261031.json").write_text(json.dumps({
         "adapter_id": "adapter-20261031-1", "date": "2026-10-31"
     }))
@@ -1283,6 +1295,7 @@ def test_promote_adapter_subsequent_promotes(shell_env, tmp_path):
     # Create adapter directory
     adapter_dir = Path(env["HOME"]) / ".cache" / "factory-lora" / "adapters" / "adapter-20261031-1"
     adapter_dir.mkdir(parents=True)
+    record_base(adapter_dir)
     (adapter_dir / "adapter-20261031.json").write_text(json.dumps({
         "adapter_id": "adapter-20261031-1", "date": "2026-10-31"
     }))
@@ -1319,6 +1332,7 @@ def test_rollback_to_adapter(shell_env, tmp_path):
     env, hh = shell_env
     adapter_dir = Path(env["HOME"]) / ".cache" / "factory-lora" / "adapters" / "adapter-20261031-1"
     adapter_dir.mkdir(parents=True)
+    record_base(adapter_dir)
     (adapter_dir / "adapter-20261031.json").write_text(json.dumps({
         "adapter_id": "adapter-20261031-1", "date": "2026-10-31"
     }))
@@ -1720,6 +1734,7 @@ def test_launchagent_plist_rewritten_with_required_flags(shell_env):
     home = Path(env["HOME"])
     adapter_dir = home / ".cache" / "factory-lora" / "adapters" / "adapter-20261031-1"
     adapter_dir.mkdir(parents=True)
+    record_base(adapter_dir)
     (adapter_dir / "adapter-20261031.json").write_text(json.dumps({
         "adapter_id": "adapter-20261031-1", "date": "2026-10-31"
     }))
@@ -1809,6 +1824,7 @@ def test_score_predictions_runs_real_generation_runner(tmp_path):
     records = [{"review": "fix typo", "fix": "fixed typo"}]
     adapter_dir = tmp_path / "adapters" / "adapter-20261031-1"
     adapter_dir.mkdir(parents=True)
+    record_base(adapter_dir)
     from factory.tuning.job import _score_predictions
 
     score_base = _score_predictions(records, None, "mlx-community/Qwen3.6-35B-A3B-4bit", runner=runner)
@@ -1941,6 +1957,7 @@ def test_jsonl_benchmark_arm_measures_the_adapter(tmp_path, monkeypatch):
     bench = make_benchmark_file(kb, _bench_records())
     adapter_dir = tmp_path / "adapters" / "adapter-20261031-1"
     adapter_dir.mkdir(parents=True, exist_ok=True)
+    record_base(adapter_dir)
     calls = []
     runner = make_runner(calls=calls)
     import factory.tuning.job as jmod
@@ -1985,6 +2002,7 @@ def test_score_ignores_numbers_in_model_output(tmp_path):
 
     adapter_dir = tmp_path / "a"
     adapter_dir.mkdir()
+    record_base(adapter_dir)
     s = _score_predictions([{"review": "r", "fix": "the real fix"}], adapter_dir, "m", runner=runner)
     assert 0.0 <= s < 0.5
 
@@ -2011,6 +2029,7 @@ def _passing_eval(env, aid="adapter-20261031-1", **over):
 def _make_adapter(env, aid="adapter-20261031-1", fused=True):
     d = Path(env["HOME"]) / ".cache" / "factory-lora" / "adapters" / aid
     d.mkdir(parents=True, exist_ok=True)
+    record_base(d)
     _passing_eval(env, aid)
     if fused:
         _make_fused(env, aid)
@@ -2161,6 +2180,7 @@ AID = "adapter-20261031-1"
 def _adapter(tmp_path, aid=AID):
     d = tmp_path / "adapters" / aid
     d.mkdir(parents=True, exist_ok=True)
+    record_base(d)
     return d
 
 

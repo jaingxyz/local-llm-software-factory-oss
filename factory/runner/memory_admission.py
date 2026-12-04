@@ -221,6 +221,38 @@ def _text_len(obj: Any) -> int:
         return len(str(obj))
 
 
+
+def _model_kv_keys(model: Optional[str]) -> list:
+    """Lookup keys for config/memory-admission.yaml ``models:`` (id, basename, configured aliases)."""
+    keys: list = []
+    if model:
+        keys.append(model)
+        if "/" in model:
+            keys.append(model.rsplit("/", 1)[-1])
+    try:
+        from factory.model.served import default_model
+        from factory.tuning import lora_config
+
+        for extra in (default_model(), (lora_config.load_config().get("serve_model") or "")):
+            if extra and extra not in keys:
+                keys.append(extra)
+                if "/" in extra:
+                    keys.append(extra.rsplit("/", 1)[-1])
+    except Exception:  # noqa: BLE001 -- admission must still work if LoRA config is absent
+        pass
+    return keys
+
+
+def _kv_bytes_per_token(cfg: Dict[str, Any], model: Optional[str]) -> int:
+    models = cfg.get("models") or {}
+    if isinstance(models, dict):
+        for k in _model_kv_keys(model):
+            entry = models.get(k) or models.get(k.lower() if isinstance(k, str) else k)
+            if isinstance(entry, dict) and entry.get("kv_bytes_per_token") is not None:
+                return int(entry["kv_bytes_per_token"])
+    return int(cfg["kv_bytes_per_token"])
+
+
 def estimate(body: Optional[Dict[str, Any]], cfg: Dict[str, Any]) -> Estimate:
     """Token/memory estimate for an OpenAI-style request body (~4 chars per token)."""
     body = body if isinstance(body, dict) else {}
@@ -231,8 +263,7 @@ def estimate(body: Optional[Dict[str, Any]], cfg: Dict[str, Any]) -> Estimate:
     mt = body.get("max_tokens", body.get("max_completion_tokens"))
     max_tokens = mt if isinstance(mt, int) and mt > 0 else int(cfg["default_max_tokens"])
     model = body.get("model") if isinstance(body.get("model"), str) else None
-    per_tok = int(((cfg.get("models") or {}).get(model or "", {}) or {}).get(
-        "kv_bytes_per_token", cfg["kv_bytes_per_token"]))
+    per_tok = _kv_bytes_per_token(cfg, model)
     need = int(math.ceil((prompt_tokens + max_tokens) * per_tok / MiB))
     return Estimate(prompt_tokens, max_tokens, need, model)
 

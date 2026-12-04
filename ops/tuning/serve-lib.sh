@@ -36,9 +36,33 @@ if [ -z "${_FACTORY_TOOLCHAIN_LOADED:-}" ]; then
   exit 1
 fi
 
-LABEL="com.example.rapidmlx"
-CANDIDATE_LABEL="com.example.rapidmlx.candidate"
-BASE_SERVE_MODEL="${BASE_SERVE_MODEL:-qwen3.6-35b-4bit}"
+# Model- and host-specific names come from config/lora.yaml (factory.tuning.lora_config), not from
+# this script: the LaunchAgent that serves :8000, and what the base model is served as.
+_SERVE_LIB_REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
+if [ ! -f "$_SERVE_LIB_REPO/factory/tuning/job.py" ]; then  # a copy installed elsewhere: find the checkout
+    for _r in "${FACTORY_ROOT:-}" "${HOME:-}/code/local-llm-software-factory"; do
+        [ -n "$_r" ] && [ -f "$_r/factory/tuning/job.py" ] && { _SERVE_LIB_REPO="$_r"; break; }
+    done
+    unset _r
+fi
+lora_setting() {
+    # A broken config/lora.yaml falls back to the built-in defaults here (with a warning on stderr), so
+    # promote/rollback and the automatic rollback guard keep working.
+    (cd "$_SERVE_LIB_REPO" && PYTHONPATH="$_SERVE_LIB_REPO${PYTHONPATH:+:$PYTHONPATH}" \
+        "$(factory_python)" -W ignore -m factory.tuning.job config get "$1")
+}
+LABEL="${LORA_SERVE_LABEL:-$(lora_setting serve_launchagent_label || true)}"
+if [ -z "$LABEL" ]; then
+    echo "$0: serve_launchagent_label is not set (config/lora.yaml): which LaunchAgent serves :8000?" >&2
+    exit 1
+fi
+CANDIDATE_LABEL="com.example.rapidmlx.candidate"  # the fused-candidate LaunchAgent (factory.tuning.job.CANDIDATE_LABEL)
+# Empty when nothing is configured: only the commands that need it (a bare rollback, a plist built
+# from scratch) say so.
+BASE_SERVE_MODEL="${BASE_SERVE_MODEL:-$(lora_setting serve_model 2>/dev/null || true)}"
+BASE_SERVE_MODEL="${BASE_SERVE_MODEL:-$(lora_setting base_model 2>/dev/null || true)}"
+SERVE_CONTEXT_LENGTH="${SERVE_CONTEXT_LENGTH:-$(lora_setting serve_context_length 2>/dev/null || true)}"
+export LORA_BASE_SERVE_MODEL="$BASE_SERVE_MODEL" LORA_SERVE_LABEL="$LABEL" LORA_SERVE_CONTEXT="${SERVE_CONTEXT_LENGTH:-262144}"
 FUSED_MODELS_DIR="${FACTORY_LORA_FUSED_MODELS_DIR:-$HOME/.cache/factory-lora/fused}"
 PLIST_BACKUP=""
 
@@ -61,7 +85,7 @@ try:
 except Exception:
     args = []
 cmd = " ".join(str(a) for a in args)
-m = re.search(r"(\S*rapid-mlx)\s+serve\b", cmd)
+m = re.search(r"(\S*rapid-mlx\S*)(?:\s+-[-\w]+)*\s+serve\b", cmd)  # launcher may be rapid-mlx-<x>, with global flags before serve
 print(m.group(1) if m else "")
 ' "$PLIST" 2>/dev/null || true)"
     fi
@@ -107,7 +131,7 @@ drop_backup() {
 # Shared by current_model and rewrite_plist.  argv: plist path, mode
 # ("get" or "set"), new model (set only).  The serve command is rebuilt as
 # `<bin> serve <model> <options>`: any --adapter-path is dropped, and
-# --no-spec-decode / --context-length 262144 are always kept.
+# --no-spec-decode / --context-length (plist value, else serve_context_length) are always kept.
 _plist_model() {
     "$(factory_python)" -c '
 import os, plistlib, re, shlex, sys
@@ -128,12 +152,18 @@ args = pl.get("ProgramArguments", [])
 if len(args) == 3 and args[0] == "/bin/sh" and args[1] == "-c":
     cmd = args[2]
 else:
+    # No usable LaunchAgent yet: serve the configured base model (LORA_BASE_SERVE_MODEL, from
+    # config/lora.yaml), never a model id written in this script.
+    base_arg = os.environ.get("LORA_BASE_SERVE_MODEL", "")
+    if not base_arg:
+        sys.stderr.write(f"Error: {plist_path} has no serve command and no base model is configured\n")
+        sys.exit(1)
     cmd = ("mkdir -p /tmp/rapidmlx && exec "
            + os.path.expanduser("~/.local/bin/rapid-mlx")
-           + " serve qwen3.6-35b-4bit --port 8000 >> /tmp/rapidmlx/serve.log 2>&1")
+           + " serve " + shlex.quote(base_arg) + " --port 8000 >> /tmp/rapidmlx/serve.log 2>&1")
 
 head, sep, tail = cmd.partition(">>")
-m = re.search(r"\S*rapid-mlx\s+serve\b", head)
+m = re.search(r"\S*rapid-mlx\S*(?:\s+-[-\w]+)*\s+serve\b", head)  # flags like --no-telemetry may precede serve
 if not m:
     sys.stderr.write(f"Error: no rapid-mlx serve command in {plist_path}\n")
     sys.exit(1)
@@ -167,12 +197,12 @@ if mode == "get":
 if "--no-spec-decode" not in opts:
     opts.append("--no-spec-decode")
 if not any(o == "--context-length" or o.startswith("--context-length=") for o in opts):
-    opts += ["--context-length", "262144"]
+    opts += ["--context-length", os.environ.get("LORA_SERVE_CONTEXT") or "262144"]
 cmd = " ".join([prefix, shlex.quote(new_model or model)] + [shlex.quote(o) for o in opts])
 if sep:
     cmd = f"{cmd} {sep}{tail}"
 
-pl.setdefault("Label", "com.example.rapidmlx")
+pl.setdefault("Label", os.environ.get("LORA_SERVE_LABEL") or os.path.basename(plist_path)[: -len(".plist")])
 pl.setdefault("KeepAlive", True)
 pl["ProgramArguments"] = ["/bin/sh", "-c", cmd]
 os.makedirs(os.path.dirname(plist_path), exist_ok=True)

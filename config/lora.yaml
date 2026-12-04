@@ -1,0 +1,39 @@
+# LoRA job settings (factory/tuning/lora_config.py). Everything here is optional; a missing key
+# keeps its default. No model id lives in code.
+#
+# BASE MODEL: where it comes from (first one set wins)
+#   1. env FACTORY_LORA_BASE_MODEL          one-off override
+#   2. base_model below                      pin the training base explicitly
+#   3. endpoints.rapid-mlx-local.model in config/model-endpoints.yaml   <- the default
+#      (the model the host serves on :8000)
+# To swap models: change `model:` for rapid-mlx-local in config/model-endpoints.yaml (and serve that
+# model on :8000). The value must be a Hugging Face repo id (org/name) or a local directory; if
+# the server uses a short alias, put the repo id in base_model here instead.
+# Adapters are written to <adapters dir>/<base slug>/adapter-YYYYMMDD-N and only served on the base
+# they were trained on; lora-serving-state.json records that base as base_model_id.
+base_model: null
+
+# Minimum new review/fix pairs (manifest.json new_since_last_training) before the weekly run trains.
+# (eval / promote gates are separate and unchanged.)
+min_pairs: 30
+
+# Interpreter used for mlx_lm (lora / fuse / generate, and the model_type support check).
+# This is a dedicated venv — not the Rapid-MLX :8000 env and not ~/.venvs/factory.
+# mlx_lm is installed from ml-explore/mlx-lm#2086 at de9a97b (inkling2_loop support);
+# PyPI mlx_lm 0.32.2 cannot load that architecture. Recreate with ops/tuning/setup-lora-venv.sh.
+trainer_python: ~/.venvs/factory-lora/bin/python
+
+# Other ids the :8000 server may report for the base (short aliases). Used only to confirm that the
+# server serves the configured base before training.
+base_aliases: []
+
+# The LaunchAgent that serves :8000 (promote-adapter.sh / rollback-adapter.sh edit its plist), and
+# the model argument it serves the base with (null: use the base model id).
+serve_launchagent_label: com.example.rapidmlx-inkling
+serve_model: inkling-2-mini-4bit
+# --context-length for the candidate server the eval starts (and for a LaunchAgent built from scratch);
+# an existing LaunchAgent keeps its own value. Match the live server's window (65536 for this model).
+serve_context_length: 65536
+# NOTE: a non-Inkling swap also means changing the two names above (and usually context_limit
+# for rapid-mlx-local in config/model-endpoints.yaml). launchagents.sh uses
+# factory.model.served.launchagent_for_model (a known installer choice, else this label).

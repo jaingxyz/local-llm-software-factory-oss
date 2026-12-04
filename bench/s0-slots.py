@@ -21,11 +21,13 @@ import argparse, datetime, http.client, json, os, random, re, socket, subprocess
 # bench keeps its historical model id; with it on, the registry entry is used.
 sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from factory.model.registry import DIRECT_ENDPOINT, resolve  # noqa: E402
+from factory.model.served import default_model  # noqa: E402
 from factory.selftune.wired_sampler import parse_vm_stat  # noqa: E402  (shared with the 43h2 sampler)
 
 _EP = resolve()
 URL = _EP.base_url.rstrip("/")
-MODEL = "mlx-community/Qwen3.6-35B-A3B-4bit" if _EP is DIRECT_ENDPOINT else _EP.model
+# Registry-off (DIRECT) still uses the configured :8000 model, not a hard-coded id.
+MODEL = _EP.model if _EP is not DIRECT_ENDPOINT else default_model()
 GIB = 1024 ** 3
 
 

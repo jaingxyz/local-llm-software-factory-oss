@@ -33,6 +33,16 @@ from factory import fresh_install
 REPO_ROOT = Path(__file__).resolve().parents[1]
 CI_TEMPLATE = "ops/oss/ci.yml"
 
+# Public-side files placed only in the exported tree, read from the export base
+# (not the running checkout) so another ref gets its own templates.
+# ci.yml stays listed here so older tests that only plant that one file still work;
+# a missing template is skipped.
+EXPORT_TEMPLATES = (
+    (CI_TEMPLATE, ".github/workflows/ci.yml"),
+    ("ops/oss/dependabot.yml", ".github/dependabot.yml"),
+    ("ops/oss/SECURITY.md", "SECURITY.md"),
+)
+
 
 def default_out() -> str:
     """Default export dir, under $HOME and outside the private checkout, so a plain
@@ -249,15 +259,17 @@ def _copy_tree(repo: Path, base: str, dest: Path) -> dict:
     modes = _git_modes(repo, base)
     report = {"files": [], "excluded": [], "transforms": [], "skipped": [], "modes": {}}
     dest.mkdir(parents=True, exist_ok=True)
-    # public-side workflow template is placed only in the exported tree
-    # read from the export base (not the running checkout) so another ref gets its own template
-    ci = _run(["git", "-C", str(repo), "show", f"{base}:{CI_TEMPLATE}"])
-    if ci.returncode == 0:
-        out_ci = dest / ".github" / "workflows" / "ci.yml"
-        out_ci.parent.mkdir(parents=True, exist_ok=True)
-        out_ci.write_text(ci.stdout, encoding="utf-8")
-        report["files"].append(".github/workflows/ci.yml")
-        report["modes"][".github/workflows/ci.yml"] = "100644"
+    # public-side templates are placed only in the exported tree
+    # read from the export base (not the running checkout) so another ref gets its own templates
+    for src_rel, dest_rel in EXPORT_TEMPLATES:
+        shown = _run(["git", "-C", str(repo), "show", f"{base}:{src_rel}"])
+        if shown.returncode != 0:
+            continue
+        out_path = dest / dest_rel
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        out_path.write_text(shown.stdout, encoding="utf-8")
+        report["files"].append(dest_rel)
+        report["modes"][dest_rel] = "100644"
     report.setdefault("renames", [])
     for rel in files:
         if any(rel == p or rel.startswith(p) for p in EXCLUDED_PREFIXES):

@@ -1,6 +1,6 @@
-# Pinned release of the factory skills repository (private for now). ops/install.sh fetches exactly this commit into
+# Pinned release of the factory skills repository. ops/install.sh fetches exactly this commit into
 # ~/.hermes/skills-factory. Both the private factory and the OSS export carry this file, not the skills.
 # To move to a new release: tag the skills repo, then edit tag and sha here (full 40-character commit) in a reviewed PR.
 repo=https://github.com/jaingxyz/factory-skills.git
-tag=v1.0.3
-sha=913186be26d11b6291a41c3ed736e51dcc672200
+tag=v1.1.0
+sha=dc17321fa2b03796cba6c763d18e6b62b23fa6bc

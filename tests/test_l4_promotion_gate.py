@@ -20,6 +20,7 @@ from tests.test_qwen_lora import (  # noqa: E402
     mock_factory_report, shell_env, sh,
 )
 from factory.tuning import job as jmod  # noqa: E402
+from tests.lora_env import lora_test_env  # noqa: E402
 from factory.tuning import promotion_gate as gate  # noqa: E402
 from factory.tuning.job import PromotionDecision, load_promotion_state  # noqa: E402
 
@@ -61,6 +62,7 @@ def _cron_env(tmp_path: Path, flags_on: bool = False) -> dict:
         "LA_DIR": str(tmp_path / "LaunchAgents"),
         "FACTORY_LORA_FUSED_MODELS_DIR": str(tmp_path / "fused"),
         "FACTORY_LORA_ADAPTERS_DIR": str(tmp_path / "adapters"),
+        **lora_test_env(tmp_path),
     }
 
 

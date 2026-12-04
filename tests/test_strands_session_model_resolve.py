@@ -6,7 +6,7 @@ Verifies:
 - GET /v1/models response with "data": [{"id": ...}] extracts the model id.
 - GET /v1/models response with "models": [{"slug": ...}] extracts the model slug.
 - factory-119: with model_registry off a small served model's id is used (fake /v1/models).
-- Network errors or malformed json fall back to "qwen3.6-35b-4bit".
+- Network errors or malformed json fall back to factory.model.served.default_model().
 - Injected agent_factory avoids calling _resolve_model_id altogether.
 """
 from __future__ import annotations
@@ -18,6 +18,7 @@ from unittest.mock import MagicMock, patch
 import pytest
 
 from factory.engine import strands_session
+from factory.model import served
 
 # conftest stubs _served_models (never the live :8000); these tests fake urlopen instead.
 _REAL_SERVED_MODELS = strands_session._served_models
@@ -140,18 +141,18 @@ def test_registry_on_non_default_entry_is_not_second_guessed(monkeypatch):
 
 
 def test_conftest_never_reaches_live_server(monkeypatch, baseline_flags_off):
-    """Outside this module's fixture, tests see an empty /v1/models (35B default)."""
+    """Outside this module's fixture, tests see an empty /v1/models (configured default)."""
     monkeypatch.setattr(strands_session, "_served_models", lambda _u: [])
     with patch("urllib.request.urlopen") as mock_open:
-        assert strands_session._resolve_model_id("http://127.0.0.1:8000/v1") == "qwen3.6-35b-4bit"
+        assert strands_session._resolve_model_id("http://127.0.0.1:8000/v1") == served.DEFAULT_MODEL
         mock_open.assert_not_called()
 
 
 def test_resolve_model_id_fallback_on_network_error(monkeypatch, capsys, baseline_flags_off):
-    """Falls back to 'qwen3.6-35b-4bit' if HTTP call fails or returns non-dict."""
+    """Falls back to the configured default if HTTP call fails or returns non-dict."""
     with patch("urllib.request.urlopen", side_effect=OSError("connection refused")):
         res = strands_session._resolve_model_id("http://127.0.0.1:8000/v1")
-        assert res == "qwen3.6-35b-4bit"
+        assert res == served.DEFAULT_MODEL
     assert "FACTORY_MODEL_ID" in capsys.readouterr().err
 
 

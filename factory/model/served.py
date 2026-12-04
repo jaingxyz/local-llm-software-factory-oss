@@ -10,8 +10,8 @@ Strands session (factory/engine/strands_session.py) and the Hermes builder profi
    (as ``qwen3.6-35b-4bit`` or its repo id) its window stays 131072. Otherwise the served model
    (an entry marked loaded, else the first) is used, with the window the server reports
    (``context_length`` / ``max_model_len`` / ``max_context_length``), else ``MIN_CONTEXT``.
-3. Server unreachable or an unusable answer: the default ``qwen3.6-35b-4bit`` / 131072
-   (config/model-endpoints.yaml, factory-103).
+3. Server unreachable or an unusable answer: the ``model`` and ``context_limit`` of
+   ``rapid-mlx-local`` in config/model-endpoints.yaml.
 
 No feature flag changes; non-loopback URLs are never fetched.
 
@@ -28,30 +28,127 @@ from typing import Any, Callable, List, Optional
 
 from factory.model.registry import DIRECT_LOOPBACK_URL, is_loopback_url
 
-DEFAULT_MODEL = "qwen3.6-35b-4bit"
-DEFAULT_CONTEXT = 131072
+# Fallback only if config/model-endpoints.yaml cannot be read.
+_FALLBACK_MODEL = "qwen3.6-35b-4bit"
+_FALLBACK_CONTEXT = 131072
 # Hermes refuses a window below 64K (factory-117); a small model must be served with
 # --context-length >= 65536.
 MIN_CONTEXT = 65536
 ENV_MODEL = "FACTORY_MODEL_ID"
 ENV_CONTEXT = "FACTORY_MODEL_CONTEXT"
+ENDPOINT_NAME = "rapid-mlx-local"
 _VERSION_KEYS = ("revision", "model_version", "version")
 _CONTEXT_KEYS = ("context_length", "max_model_len", "maxModelLen", "max_context_length")
 # Ids end up in YAML (builder profile): plain model names or paths only (no spaces, quotes,
 # colons-with-space or newlines).
 _SAFE_ID_RE = re.compile(r"^[A-Za-z0-9/][A-Za-z0-9._:/@+~-]{0,511}$")
-# Served ids that are the default 35B model under another name (the alias, or the Hugging Face
-# repo id Rapid-MLX may report, e.g. mlx-community/Qwen3.6-35B-A3B-4bit), or a promoted LoRA
-# adapter of it (ops/tuning/serve-lib.sh serves the fused copy, id contains adapter-YYYYMMDD-N).
-_DEFAULT_RE = re.compile(r"^(?:[\w.-]+/)?qwen3\.6-35b(?:-a3b)?(?:-mlx)?-4bit$", re.I)
+# A promoted LoRA fused copy (ops/tuning/serve-lib.sh); keep the configured host window.
 _ADAPTER_RE = re.compile(r"adapter-\d{8}-\d")
 
 
+def configured_served_default() -> tuple[str, int]:
+    """``(model, context_limit)`` of the :8000 endpoint in config/model-endpoints.yaml."""
+    try:
+        from factory.model.registry import UnknownEndpointError, get_endpoint
+
+        ep = get_endpoint(ENDPOINT_NAME)
+        mid = (ep.model or "").strip() or _FALLBACK_MODEL
+        ctx = int(ep.context_limit) if ep.context_limit else _FALLBACK_CONTEXT
+        # A known installer choice carries the window that model is actually served with
+        # (Inkling 65536), which may be tighter than a leftover context_limit in the yaml.
+        for _token, (cid, cctx) in MODEL_CHOICES.items():
+            if _ids_match(mid, cid):
+                ctx = cctx
+                break
+        if ctx < MIN_CONTEXT:
+            ctx = MIN_CONTEXT
+        return mid, ctx
+    except Exception:  # noqa: BLE001 -- missing yaml, bad entry: last-resort constants
+        return _FALLBACK_MODEL, _FALLBACK_CONTEXT
+
+
+def default_model() -> str:
+    return configured_served_default()[0]
+
+
+def default_context() -> int:
+    return configured_served_default()[1]
+
+
+def _id_keys(model_id: str) -> set:
+    raw = model_id.strip().lower()
+    if not raw:
+        return set()
+    base = raw.rsplit("/", 1)[-1]
+    # qwen3.6-35b-a3b-4bit and qwen3.6-35b-4bit are the same served model
+    compact = re.sub(r"-(?:a\d+b|mlx|hf)(?=-|$)", "", base)
+    return {raw, base, compact}
+
+
+def _ids_match(a: Optional[str], b: Optional[str]) -> bool:
+    return bool(a and b and (_id_keys(a) & _id_keys(b)))
+
+
 def is_default_model(model_id: Optional[str]) -> bool:
-    """True when *model_id* names the reference 35B model: alias, served repo id, or a fused
-    LoRA adapter of it. Those keep today's id/window everywhere (factory-119 changes nothing
-    on the reference host)."""
-    return bool(_DEFAULT_RE.match(model_id or "") or _ADAPTER_RE.search(model_id or ""))
+    """True when *model_id* names the configured :8000 model (repo id, short alias,
+    ``serve_model`` / ``base_aliases`` in config/lora.yaml) or a fused LoRA adapter id."""
+    if not model_id:
+        return False
+    if _ADAPTER_RE.search(model_id):
+        return True
+    keys = _id_keys(default_model())
+    try:
+        from factory.tuning import lora_config
+
+        cfg = lora_config.load_config()
+        extras = [cfg.get("serve_model"), cfg.get("base_model")]
+        extras.extend(cfg.get("base_aliases") or [])
+        try:
+            extras.append(lora_config.resolve_base_model(cfg=cfg).id)
+        except Exception:
+            pass
+        for a in extras:
+            if a:
+                keys |= _id_keys(str(a))
+    except Exception:  # noqa: BLE001 -- LoRA config is optional for this probe
+        pass
+    return bool(keys & _id_keys(model_id))
+
+
+def launchagent_for_model(model_id: Optional[str] = None) -> str:
+    """LaunchAgent label that should serve *model_id* on :8000.
+
+    A known installer choice (``MODEL_CHOICES``) has a fixed label; otherwise the
+    host's ``serve_launchagent_label`` in config/lora.yaml is used.
+    """
+    if model_id:
+        for token, (mid, _ctx) in MODEL_CHOICES.items():
+            if _ids_match(model_id, mid):
+                return CHOICE_LAUNCHAGENT.get(token, "com.example.rapidmlx")
+    try:
+        from factory.tuning import lora_config
+
+        label = (lora_config.load_config().get("serve_launchagent_label") or "").strip()
+        if label:
+            return label
+    except Exception:  # noqa: BLE001
+        pass
+    return "com.example.rapidmlx-inkling"
+
+
+def launchagent_launcher(label: str) -> tuple[str, str]:
+    """(binary basename, serve log name) for a Rapid-MLX LaunchAgent label."""
+    if label.endswith("-inkling"):
+        return "rapid-mlx-inkling", "serve-inkling.log"
+    return "rapid-mlx", "serve.log"
+
+
+def __getattr__(name: str):
+    if name == "DEFAULT_MODEL":
+        return default_model()
+    if name == "DEFAULT_CONTEXT":
+        return default_context()
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
 @dataclass(frozen=True)
@@ -153,22 +250,23 @@ def env_override(env: Optional[dict] = None) -> Optional[ServedModel]:
         if ctx is None or ctx < MIN_CONTEXT:
             raise ValueError(f"{ENV_CONTEXT} must be an integer >= {MIN_CONTEXT}, got {raw_ctx!r}")
     else:
-        ctx = DEFAULT_CONTEXT if is_default_model(model_id) else MIN_CONTEXT
+        ctx = context_for_model_id(model_id)
     return ServedModel(model_id, ctx, "env")
 
 
 def resolve_served_model(base_url: str = DIRECT_LOOPBACK_URL, env: Optional[dict] = None,
                          fetch: Optional[Callable[[str], List[Listed]]] = None) -> ServedModel:
-    """FACTORY_MODEL_ID, else what the loopback server serves, else the 35B default."""
+    """FACTORY_MODEL_ID, else what the loopback server serves, else the configured endpoint."""
     override = env_override(env)
     if override is not None:
         return override
     entry = pick_served((fetch or fetch_models)(base_url))
     if entry is None:
-        return ServedModel(DEFAULT_MODEL, DEFAULT_CONTEXT, "default")
+        mid, ctx = configured_served_default()
+        return ServedModel(mid, ctx, "default")
     if is_default_model(entry.model_id):
-        # The 35B model keeps today's window (factory-103) whatever the server reports.
-        return ServedModel(entry.model_id, DEFAULT_CONTEXT, "server")
+        # The configured host model keeps its config window whatever the server reports.
+        return ServedModel(entry.model_id, default_context(), "server")
     ctx = entry.context_length if entry.context_length and entry.context_length >= MIN_CONTEXT \
         else MIN_CONTEXT
     return ServedModel(entry.model_id, ctx, "server")
@@ -177,18 +275,45 @@ def resolve_served_model(base_url: str = DIRECT_LOOPBACK_URL, env: Optional[dict
 # factory-130: model choices offered by ops/install.sh (--model / FACTORY_MODEL_CHOICE), as
 # documented in docs/SETUP.md §3.1–3.2. The installer looks the id and window up here
 # (python -m factory.model.served choice <token>) instead of copying them into shell.
-DEFAULT_CHOICE = "qwen35b"
 MODEL_CHOICES = {
-    "qwen35b": (DEFAULT_MODEL, DEFAULT_CONTEXT),
+    "qwen35b": ("qwen3.6-35b-4bit", 131072),
     "inkling2mini": ("mlx-community/Inkling-2-Mini-4bit", MIN_CONTEXT),
     "small": ("qwen3.5-4b-4bit", MIN_CONTEXT),
 }
 
+# Label used when the installer is asked to create the :8000 agent for a choice.
+CHOICE_LAUNCHAGENT = {
+    "qwen35b": "com.example.rapidmlx",
+    "inkling2mini": "com.example.rapidmlx-inkling",
+    "small": "com.example.rapidmlx",
+}
+
+
+def default_choice() -> str:
+    """Installer token for the configured :8000 model, else ``qwen35b``."""
+    mid, _ = configured_served_default()
+    for token, (cid, _ctx) in MODEL_CHOICES.items():
+        if _ids_match(mid, cid):
+            return token
+    return "qwen35b"
+
+
+def context_for_model_id(model_id: str) -> int:
+    """Window for an explicit model id: a known installer choice, else the configured
+    host window, else MIN_CONTEXT. Choice wins so Qwen keeps 131072 and Inkling 65536
+    even when aliases also count as the host default."""
+    for _token, (mid, ctx) in MODEL_CHOICES.items():
+        if _ids_match(model_id, mid):
+            return ctx
+    if is_default_model(model_id):
+        return default_context()
+    return MIN_CONTEXT
+
 
 def model_for_choice(choice: Optional[str]) -> ServedModel:
-    """Id and window for an installer choice token (empty => the 35B default).
+    """Id and window for an installer choice token (empty => the configured host model).
     Raises ValueError on an unknown token."""
-    token = (choice or "").strip() or DEFAULT_CHOICE
+    token = (choice or "").strip() or default_choice()
     if token not in MODEL_CHOICES:
         raise ValueError(f"unknown model choice {token!r} "
                          f"(expected one of: {', '.join(MODEL_CHOICES)})")

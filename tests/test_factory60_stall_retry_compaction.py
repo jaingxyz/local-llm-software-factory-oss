@@ -386,6 +386,9 @@ class _BeforeEv:
     def __init__(self, agent, tokens):
         self.agent = agent
         self.projected_input_tokens = tokens
+        # Strands 1.67 reads this and passes it into reduce_context. Missing it
+        # makes the hook swallow an AttributeError and look like a no-op.
+        self.invocation_context = None
 
 
 def test_compaction_below_threshold_is_noop():

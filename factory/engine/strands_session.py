@@ -573,7 +573,7 @@ def _served_models(base_url: str) -> list:
 def _resolve_model_id(base_url: str) -> str:
     """Resolve model_id: STRANDS_MODEL, then FACTORY_MODEL_ID (factory-119: the one setting
     shared with the Hermes builder profile install), then the registry entry (model_registry
-    on), then GET /v1/models on the loopback-checked base_url, then qwen3.6-35b-4bit.
+    on), then GET /v1/models on the loopback-checked base_url, then the configured default in factory.model.served.
 
     factory-119: a small model served on a test VM (docs/SETUP.md §3.1) works without a manual
     id. Flag off: the id the server lists is used. Flag on with the registry's default 35B

@@ -86,6 +86,22 @@ def isolate_factory_state(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> No
     monkeypatch.setenv("FACTORY_METRICS_LORA_KB_ROOT", str(tmp_path / "no-lora-kb"))
     monkeypatch.setenv("FACTORY_METRICS_LORA_PROBE_URL", "off")
     monkeypatch.delenv("FACTORY_LORA_PROMOTION_MARGIN", raising=False)
+    # LoRA settings: tests never read the repo's config/lora.yaml or the host's served model; the
+    # base is a fixed test id (tests of the resolution itself clear/override these).
+    from tests.lora_env import lora_test_env
+
+    for _k, _v in lora_test_env(tmp_path).items():
+        monkeypatch.setenv(_k, _v)
+    # ...and never asks the live :8000 which model it serves (tests that need it patch it back in).
+    from factory.tuning import job as _lora_job
+
+    monkeypatch.setattr(_lora_job.LoRATrainingJob, "_live_served_ids", lambda self: [])
+    # ...and never writes the host's real KB (e.g. lora-serving-state.json via main()).
+    _lora_kb = Path(tmp_path).with_name(Path(tmp_path).name + "-lora") / "kb"
+    _lora_kb.mkdir(parents=True, exist_ok=True)
+    # (KB_MEMORY_ROOT only: python resolves it first, and the legacy name is read by shell scripts
+    # that tests run as subprocesses, which must keep resolving their own tmp trees.)
+    monkeypatch.setenv("KB_MEMORY_ROOT", str(_lora_kb))
     for _v in ("FACTORY_TOKEN_PROXY_URL", "FACTORY_CARD", "FACTORY_ROUND"):
         monkeypatch.delenv(_v, raising=False)
 

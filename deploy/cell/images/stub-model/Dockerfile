@@ -4,7 +4,7 @@
 # No weights, no network, no deps.  Local build only — never pushed.
 #
 #   docker build -f deploy/cell/images/stub-model/Dockerfile -t factory-stub-model:local .
-FROM python:3.12-slim
+FROM python:3.15-slim
 
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \

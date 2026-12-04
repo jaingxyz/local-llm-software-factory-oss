@@ -115,6 +115,8 @@ class FallbackDecision:
     escalated: bool = False  # factory-50: N failed local rounds => agy (claude if agy unusable) (escalation_route)
     escalation_reason: str = ""
     agy_preferred: bool = False  # agy was the first-choice coder for a failed local round; claude is the final fallback
+    scope_retry: bool = False  # empty local round with many scope denials => one local retry, strong reminder
+    scope_denials: int = 0
 
     @property
     def next_round(self) -> int:
@@ -473,7 +475,20 @@ def decide(
         d.reason = (f"{engine} {d.failure} -> Claude reviews partial work and splits "
                     "into sub-cards queued on hermes (hermes_timeout_split)")
         return d
-    if not local_path and not escalated:
+    # An empty local round that spent itself on refused reads outside the worktree (~/Library etc.)
+    # gets one more local round on the same engine with a stronger scope reminder, before any cloud
+    # coder (which class P cards refuse anyway). Once per card (scope_reminder.RETRY_MARK in a note).
+    scope_retry = False
+    if not local_path and oom_health.is_local(engine) and is_empty_round(status):
+        from factory.runner import scope_reminder
+        n_denied = scope_reminder.wants_local_retry(card, round, jobs_dir)
+        if n_denied:
+            scope_retry = True
+            d.scope_retry, d.scope_denials = True, n_denied
+            d.to_engine = (engine or "").lower()
+            escalated = d.escalated = d.agy_preferred = False
+            d.escalation_reason = ""
+    if not local_path and not escalated and not scope_retry:
         fb = auto_recovery.declared_coder_fallback(card, tasks_dir, engine)
         if fb:
             d.to_engine = fb
@@ -530,6 +545,13 @@ def decide(
             d.reason = f"{engine} {'OOM' if d.oom else 'low headroom'}: no usable fallback engine ({skipped})"
             return d
         d.to_engine = target
+    elif scope_retry:
+        why = (f"empty round with {d.scope_denials} scope denials: one local retry on {d.to_engine} "
+               "with a stronger scope reminder")
+        allow = auto_recovery.read_card_policy(card, tasks_dir).allowlist
+        if not _allowlisted(d.to_engine, allow):
+            d.reason = f"{why}: not in card engine allowlist"
+            return d
     elif escalated:
         why = f"escalation: {d.escalation_reason}"
     elif declared:
@@ -655,6 +677,10 @@ def queue(d: FallbackDecision, jobs_dir: str, scripts_dir: str,
                     f"{d.from_engine} r{d.prev_round}: {d.failure}).\n"
                     f"The previous round produced no usable result, so there may be no "
                     f"review for r{d.prev_round}; work from the card spec and the branch state.\n")
+            if d.scope_retry:
+                from factory.runner import scope_reminder
+                f.write(f"\n{scope_reminder.RETRY_MARK}: r{d.prev_round} had {d.scope_denials} refused reads "
+                        "outside the worktree.\n")
     except OSError:
         pass
     return True

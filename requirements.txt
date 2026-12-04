@@ -1,6 +1,6 @@
-strands-agents[openai]==1.61.1
-strands-agents-tools==0.8.9
-openai==2.54.0
+strands-agents[openai]==1.67.0
+strands-agents-tools==0.9.0
+openai==3.60.0
 mlx-lm==0.32.2
-pyyaml==6.0.3
+pyyaml==6.0.4
 ruamel.yaml==0.19.1

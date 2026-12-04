@@ -13,7 +13,7 @@
 #   4. Uses the fused copy the LoRA job evaluated, or fuses one now (fails
 #      closed on a failed fuse, plist untouched)
 #   5. Stops any candidate server, records the model :8000 serves now (for
-#      rollback), switches the com.example.rapidmlx LaunchAgent to the
+#      rollback), switches the configured LaunchAgent (serve_launchagent_label) to the
 #      fused copy and reloads it (bootout, wait for teardown, bootstrap)
 #   6. Checks health and that the RUNNING server shows the adapter; on any
 #      failure the previous plist is restored and reloaded
@@ -61,12 +61,20 @@ if ! echo "$ADAPTER_ID" | grep -qE '^adapter-[0-9]{8}-[0-9]+$'; then
 fi
 
 # Check if the adapter exists
+# Adapters live under <adapters>/<base slug>/<id> (older ones flat in <adapters>/<id>).
 ADAPTERS_BASE="${FACTORY_LORA_ADAPTERS_DIR:-$HOME/.cache/factory-lora/adapters}"
-ADAPTER_DIR="$ADAPTERS_BASE/$ADAPTER_ID"
-if [ ! -d "$ADAPTER_DIR" ]; then
-    echo "Error: adapter directory not found: $ADAPTER_DIR" >&2
+if ! ADAPTER_DIR="$(cd "$REPO_ROOT" && PYTHONPATH="$REPO_ROOT${PYTHONPATH:+:$PYTHONPATH}" \
+    "$PY" -m factory.tuning.job adapter-path "$ADAPTER_ID" 2>/dev/null)" || [ ! -d "$ADAPTER_DIR" ]; then
+    echo "Error: adapter directory not found for $ADAPTER_ID under $ADAPTERS_BASE" >&2
     exit 1
 fi
+# An adapter is only served on the base it was trained on.
+if ! BASE_WHY="$(cd "$REPO_ROOT" && PYTHONPATH="$REPO_ROOT${PYTHONPATH:+:$PYTHONPATH}" \
+    "$PY" -m factory.tuning.job base-ok "$ADAPTER_ID" 2>/dev/null)"; then
+    echo "Error: refusing to promote $ADAPTER_ID: $BASE_WHY" >&2
+    exit 1
+fi
+echo "Base gate: $BASE_WHY"
 FUSED_DIR="$FUSED_MODELS_DIR/$ADAPTER_ID"
 
 # factory-66: never serve an adapter as the default unless its recorded eval
@@ -109,7 +117,7 @@ fi
 
 # Update LaunchAgent plist args and reload via launchctl (no nohup / no second server)
 LA_DIR="${LA_DIR:-${LAUNCH_AGENTS_DIR:-$HOME/Library/LaunchAgents}}"
-PLIST="$LA_DIR/com.example.rapidmlx.plist"
+PLIST="$LA_DIR/$LABEL.plist"   # LABEL: serve_launchagent_label in config/lora.yaml
 
 # Fail closed before touching the plist.
 require_rapid_mlx_bin
@@ -145,6 +153,7 @@ if [ -n "$OLD_MODEL" ] && [ "$OLD_MODEL" != "$FUSED_DIR" ]; then
     serving_state_set previous_model "$OLD_MODEL"
 fi
 serving_state_set current_model "$FUSED_DIR"
+(cd "$REPO_ROOT" && PYTHONPATH="$REPO_ROOT${PYTHONPATH:+:$PYTHONPATH}" "$PY" -m factory.tuning.job record-base) || true
 
 # Record the promotion ONLY after healthy serve and verification
 "$PY" -c '

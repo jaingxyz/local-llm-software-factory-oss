@@ -207,7 +207,9 @@ The result (`pass` or `fail`) is written to `~/.hermes/state/oss-fresh-install.j
 
 **Running it on the Mac.** With the model server already up on :8000: `scripts/factory-fresh-install-check.sh` (add `--work DIR` to keep the files, `--dry-run` to see the steps without contacting the server). From pytest: `FACTORY_LIVE_E2E=1 python -m pytest -q tests/test_fresh_install.py -k live`. The default suite uses fixtures (fake chat and reviewer, stub CLIs, a local stand-in skills repo) and never contacts :8000; `FACTORY_NETWORK_TESTS=1` adds the real pinned skills fetch.
 
-**Weekly entry, disabled.** `ops/install.sh` creates the Hermes cron `factory-fresh-install-check` (`0 5 * * 0`, no agent) paused, and its wrapper does nothing until `~/.hermes/state/fresh-install-weekly.enabled` exists. Both stay off until the maintainer approves. Rollback: `hermes cron remove factory-fresh-install-check`.
+**Weekly entry, disabled.** `ops/install.sh` creates the Hermes cron `factory-fresh-install-check` (`0 5 * * 0`, no agent) paused, and its wrapper does nothing until `~/.hermes/state/fresh-install-weekly.enabled` exists. Both stay off until the maintainer approves that weekly job on its own. Rollback: `hermes cron remove factory-fresh-install-check`.
+
+**Daily OSS sync (enabled).** On 3 Dec 2026 the maintainer asked for a daily Hermes job to clean up and sync the export. `ops/install.sh` also creates `factory-oss-sync` (`0 1 * * *` PT, no agent, no catch-up). That job rebuilds the cleaned export, fails closed on scanner findings, and runs the live fresh-install e2e only when the factory is idle and `:8000` is already free; it never starts, stops or reconfigures the model server. After a pass it adds one new commit on the local public-repo clone and pushes only if `~/.hermes/state/oss-publish-approved` exists (the job never creates that file, never creates the public GitHub repo, and never force-pushes). Rollback: `hermes cron remove factory-oss-sync`.
 
 ### Merge-pending handling
 

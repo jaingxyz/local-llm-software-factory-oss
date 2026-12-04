@@ -19,9 +19,9 @@ def test_env_setting_wins_and_defaults_small_window():
     assert (sm.model_id, sm.context_length, sm.source) == ("qwen3.5-4b-4bit", 65536, "env")
 
 
-def test_env_default_model_keeps_131072():
+def test_env_qwen_keeps_its_131072_window():
     sm = served.resolve_served_model(env={"FACTORY_MODEL_ID": "qwen3.6-35b-4bit"})
-    assert sm.context_length == 131072 and sm.is_default
+    assert sm.model_id == "qwen3.6-35b-4bit" and sm.context_length == 131072
 
 
 @pytest.mark.parametrize("env", [
@@ -48,15 +48,17 @@ def test_server_window_below_floor_is_raised_to_floor():
 
 
 def test_server_default_listed_anywhere_wins():
+    mid, ctx = served.configured_served_default()
     sm = served.resolve_served_model(env={}, fetch=_fetch(
-        {"data": [{"id": "other"}, {"id": "mlx-community/Qwen3.6-35B-A3B-4bit", "context_length": 262144}]}))
-    assert sm.is_default and sm.context_length == 131072
+        {"data": [{"id": "other"}, {"id": mid, "context_length": 262144}]}))
+    assert sm.is_default and sm.model_id == mid and sm.context_length == ctx
 
 
 def test_unreachable_or_garbage_is_default():
     for listed in ([], served.parse_models("nope"), served.parse_models({"data": [{"x": 1}]})):
         sm = served.resolve_served_model(env={}, fetch=lambda _u, l=listed: l)
-        assert (sm.model_id, sm.context_length, sm.source) == ("qwen3.6-35b-4bit", 131072, "default")
+        mid, ctx = served.configured_served_default()
+        assert (sm.model_id, sm.context_length, sm.source) == (mid, ctx, "default")
 
 
 def test_fetch_models_is_loopback_only():
@@ -75,21 +77,19 @@ def test_fetch_models_reads_fake_endpoint():
     assert opener.call_args[0][0].full_url == "http://127.0.0.1:8000/v1/models"
 
 
-@pytest.mark.parametrize("model_id,default", [
-    ("qwen3.6-35b-4bit", True),
-    ("mlx-community/Qwen3.6-35B-A3B-4bit", True),
-    ("$HOME/fused-models/adapter-20261101-1", True),  # promoted LoRA of the 35B
-    ("mlx-community/Qwen3.5-4B-MLX-4bit", False),
-    ("qwen3.5-4b-4bit", False),
-])
-def test_is_default_model(model_id, default):
-    assert served.is_default_model(model_id) is default
+def test_is_default_model_follows_the_configured_endpoint():
+    mid = served.default_model()
+    assert served.is_default_model(mid)
+    assert served.is_default_model(mid.rsplit("/", 1)[-1])
+    assert served.is_default_model("$HOME/fused-models/adapter-20261101-1")
+    assert not served.is_default_model("qwen3.5-4b-4bit")
+    assert not served.is_default_model("mlx-community/Qwen3.5-4B-MLX-4bit")
 
 
 def test_fused_adapter_keeps_reference_window():
     sm = served.resolve_served_model(env={}, fetch=_fetch(
         {"data": [{"id": "$HOME/fused-models/adapter-20261101-1"}]}))
-    assert sm.is_default and sm.context_length == 131072
+    assert sm.is_default and sm.context_length == served.default_context()
 
 
 def test_setup_documents_small_model_and_single_setting():
@@ -109,3 +109,11 @@ def test_setup_documents_small_model_and_single_setting():
 def test_fetch_models_error_is_empty():
     assert served.fetch_models("http://127.0.0.1:8000/v1",
                                opener=MagicMock(side_effect=OSError("refused"))) == []
+
+def test_repo_inkling_default_window_is_65536():
+    """The configured Inkling :8000 model is planned at 65536, not the leftover 131072 yaml cap."""
+    assert served.default_model() == "mlx-community/Inkling-2-Mini-4bit"
+    assert served.default_context() == 65536
+    assert served.context_for_model_id("mlx-community/Inkling-2-Mini-4bit") == 65536
+    assert served.context_for_model_id("inkling-2-mini-4bit") == 65536
+    assert served.context_for_model_id("qwen3.6-35b-4bit") == 131072

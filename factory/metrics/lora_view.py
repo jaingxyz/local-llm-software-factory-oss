@@ -76,6 +76,14 @@ Runner = Callable[[list[str]], Any]
 
 # --------------------------------------------------------------------------- helpers
 
+def _min_pairs(job: Any) -> int:
+    """The configured pair gate; a broken config/lora.yaml must not take the whole view down."""
+    try:
+        return job.min_pairs()
+    except Exception:  # noqa: BLE001 -- LoraConfigError or unreadable file
+        return job.lora_config.DEFAULT_MIN_PAIRS
+
+
 def kb_root() -> str:
     return (os.environ.get("FACTORY_METRICS_LORA_KB_ROOT")
             or external_names.kb_root_from_env(external_names.DEFAULT_KB_ROOT))
@@ -564,7 +572,7 @@ def lora_view(runner: Optional[Runner] = None, probe: Optional[Probe] = default_
     except ValueError:
         from_env = False
     view: dict[str, Any] = {
-        "min_pairs": job.MIN_PAIRS,
+        "min_pairs": _min_pairs(job),
         "promotion_margin": margin,
         "margin_source": "FACTORY_LORA_PROMOTION_MARGIN" if from_env else "PROMOTION_MARGIN",
         "rollback_command": ROLLBACK_COMMAND,
@@ -573,7 +581,7 @@ def lora_view(runner: Optional[Runner] = None, probe: Optional[Probe] = default_
     }
     parts: list[tuple[str, Callable[[], Any]]] = [
         ("serving", lambda: serving_view(kb, probe, runner, probe_url, gap, redact)),
-        ("pairs", lambda: pairs_view(kb, job.MIN_PAIRS, gap)),
+        ("pairs", lambda: pairs_view(kb, _min_pairs(job), gap)),
         ("cron", lambda: cron_view(hh, gap)),
         ("runs", lambda: cron_runs(hh, gap, redact)),
         ("reports", lambda: report_runs(kb, hh, gap, redact)),

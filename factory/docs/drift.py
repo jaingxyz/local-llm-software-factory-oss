@@ -85,6 +85,7 @@ FLAG_ALLOWED: dict[str, tuple[str, ...]] = {
     "hermes_timeout_split": ("off", "on"),
     "vm_idle_stop": ("off", "on"),
     "card_intake_plan": ("off", "shadow", "on"),
+    "factory_kb_recall": ("off", "shadow", "on"),
 }
 
 

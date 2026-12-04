@@ -26,6 +26,8 @@ def _small_repo(tmp_path, ci_text="name: from-base\n"):
     (src / "run.sh").chmod(0o755)
     (src / "ops" / "oss").mkdir(parents=True)
     (src / "ops" / "oss" / "ci.yml").write_text(ci_text)
+    (src / "ops" / "oss" / "dependabot.yml").write_text("version: 2\n")
+    (src / "ops" / "oss" / "SECURITY.md").write_text("# Security Policy\n")
     _git(src, "add", "-A")
     _git(src, "-c", "user.name=t", "-c", "user.email=t@example.com", "commit", "-q", "-m", "init")
     return src
@@ -94,8 +96,10 @@ def test_dry_run_end_to_end(tmp_path, monkeypatch):
     assert _git(repo, "log", "-1", "--format=%an <%ae>|%cn <%ce>").strip().split("|") == [
         f"jaingxyz <{ep.EXPORT_AUTHOR_EMAIL}>"] * 2
     assert ep.EXPORT_AUTHOR_EMAIL == "256215159+jaingxyz@users.noreply.github.com"
-    # CI template is read from the base ref and placed only in the exported tree
+    # Public templates are read from the base ref and placed only in the exported tree
     assert (repo / ".github/workflows/ci.yml").read_text() == "name: from-base\n"
+    assert (repo / ".github/dependabot.yml").read_text() == "version: 2\n"
+    assert (repo / "SECURITY.md").read_text() == "# Security Policy\n"
     assert (repo / "run.sh").stat().st_mode & 0o111
     assert (repo / "LICENSE").read_text() == "MIT License\nCopyright (c) 2026 jaingxyz\n"
 
@@ -103,10 +107,27 @@ def test_dry_run_end_to_end(tmp_path, monkeypatch):
 def test_ci_template_comes_from_base_ref_not_worktree(tmp_path, monkeypatch):
     src = _small_repo(tmp_path)
     (src / "ops" / "oss" / "ci.yml").write_text("name: uncommitted-edit\n")
+    (src / "ops" / "oss" / "dependabot.yml").write_text("version: uncommitted\n")
+    (src / "ops" / "oss" / "SECURITY.md").write_text("# uncommitted\n")
     out = tmp_path / "out"
     _stub_scanners(monkeypatch)
     ep.main(["export", "--repo", str(src), "--out", str(out)])
     assert (out / "repo/.github/workflows/ci.yml").read_text() == "name: from-base\n"
+    assert (out / "repo/.github/dependabot.yml").read_text() == "version: 2\n"
+    assert (out / "repo/SECURITY.md").read_text() == "# Security Policy\n"
+
+
+def test_export_skips_missing_optional_templates(tmp_path, monkeypatch):
+    src = _small_repo(tmp_path)
+    _git(src, "rm", "-q", "ops/oss/dependabot.yml", "ops/oss/SECURITY.md")
+    _git(src, "-c", "user.name=t", "-c", "user.email=t@example.com", "commit", "-q", "-m", "drop optional templates")
+    out = tmp_path / "out"
+    _stub_scanners(monkeypatch)
+    rc = ep.main(["export", "--repo", str(src), "--out", str(out)])
+    assert rc == 0
+    assert (out / "repo/.github/workflows/ci.yml").is_file()
+    assert not (out / "repo/.github/dependabot.yml").exists()
+    assert not (out / "repo/SECURITY.md").exists()
 
 
 def test_missing_scanner_fails_export(tmp_path, monkeypatch):

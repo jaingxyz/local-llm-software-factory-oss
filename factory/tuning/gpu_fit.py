@@ -1,8 +1,8 @@
 """GPU fit for weekly LoRA training beside the live :8000 server (factory-99).
 
 Weekly training launches a second process (``python -m mlx_lm.lora``) that
-loads the same 35B-A3B 4-bit base model that Rapid-MLX already serves on
-:8000.  On 2026-11-26 that crashed at the first ``mx.eval`` with a Metal
+loads the same base model that Rapid-MLX already serves on :8000 (the configured
+base, see factory/tuning/lora_config.py; the 2026-11-26 numbers below are the 35B-A3B 4-bit one).  On 2026-11-26 that crashed at the first ``mx.eval`` with a Metal
 "Insufficient Memory" error: :8000 held 21 GB (20 GB IOAccelerator) of the
 48 GB Metal ceiling (``iogpu.wired_limit_mb`` = 49152), and the run used
 batch 4 x 2048 tokens on the top 8 layers.
@@ -101,8 +101,10 @@ OVERHEAD_MB = 1536                    # Metal allocator cache, Python, mlx runti
 OVERHEAD_FRACTION = 0.10              # of the non-weight terms
 DEFAULT_MARGIN_MB = 2048              # kept free beside :8000 (env FACTORY_LORA_GPU_MARGIN_MB)
 
-# Architecture fallbacks for mlx-community/Qwen3.6-35B-A3B-4bit when its
-# config.json is not in the HF cache (reported as defaults in the dry-run).
+# Architecture of the 35B-A3B reference model.  Only the *shape* of the estimate (key names) and
+# the unit tests use it: model_info() never falls back to it for another model (a base whose
+# config.json is missing or incomplete is reported "architecture unknown" and the fit check
+# fails closed instead of estimating with the wrong model's numbers).
 DEFAULT_ARCH = {
     "vocab_size": 248320,
     "hidden_size": 2048,
@@ -118,6 +120,7 @@ class ModelInfo:
     weights_source: str = "unknown"
     arch: Dict[str, int] = field(default_factory=lambda: dict(DEFAULT_ARCH))
     arch_source: str = "defaults (config.json not found)"
+    arch_known: bool = True  # False: config.json missing/incomplete; estimate_peak() returns None
 
 
 @dataclass
@@ -319,19 +322,50 @@ def model_info(base_model: str) -> ModelInfo:
             except (OSError, ValueError):
                 continue
             merged = dict(raw.get("text_config") or {}, **{k: v for k, v in raw.items() if k != "text_config"})
-            for key in DEFAULT_ARCH:
-                alt = {"num_experts": ("num_experts", "num_local_experts", "n_routed_experts")}.get(key, (key,))
-                for k in alt:
-                    v = merged.get(k)
-                    if isinstance(v, int) and v > 0:
-                        info.arch[key] = v
-                        break
-            info.arch_source = str(cfg)
+            arch, ok = _arch_from_config(merged)
+            info.arch.update(arch)
+            info.arch_known = ok
+            info.arch_source = str(cfg) if ok else f"{cfg} (incomplete: architecture unknown)"
+    if info.arch_source.startswith("defaults"):
+        info.arch_known = False  # no config.json for this base: never assume another model's shape
+        info.arch_source = "unknown (config.json not found for this base model)"
     return info
+
+
+def _pos_int(cfg: Dict[str, Any], *keys: str) -> Optional[int]:
+    for k in keys:
+        v = cfg.get(k)
+        if isinstance(v, int) and not isinstance(v, bool) and v > 0:
+            return v
+    return None
+
+
+def _arch_from_config(cfg: Dict[str, Any]) -> Tuple[Dict[str, int], bool]:
+    """Estimator terms from a HF config.json, for MoE (routed + optional shared experts) and dense
+    models alike. A dense MLP counts as one expert and no shared expert. (arch, complete)."""
+    hidden = _pos_int(cfg, "hidden_size", "n_embd", "d_model")
+    vocab = _pos_int(cfg, "vocab_size")
+    experts = _pos_int(cfg, "num_experts", "num_local_experts", "n_routed_experts")
+    inter = _pos_int(cfg, "moe_intermediate_size", "intermediate_size")
+    shared = _pos_int(cfg, "shared_expert_intermediate_size")
+    if shared is None and experts and inter and _pos_int(cfg, "n_shared_experts", "num_shared_experts"):
+        shared = inter * (_pos_int(cfg, "n_shared_experts", "num_shared_experts") or 0)
+    arch: Dict[str, int] = {}
+    if hidden:
+        arch["hidden_size"] = hidden
+    if vocab:
+        arch["vocab_size"] = vocab
+    if inter:
+        arch["moe_intermediate_size"] = inter
+    arch["num_experts"] = experts or 1  # dense: the one MLP
+    arch["shared_expert_intermediate_size"] = shared or 0
+    return arch, bool(hidden and vocab and inter)
 
 
 def estimate_peak(rung: Rung, info: ModelInfo, snap: Optional[GpuSnapshot] = None) -> Optional[Estimate]:
     """Estimated training peak for *rung*; None when the weights size is unknown."""
+    if not info.arch_known:
+        return None
     weights = info.weights_mb
     if weights is None and snap is not None and snap.server_gpu_mb:
         weights = snap.server_gpu_mb  # :8000 serves the same model (upper bound: includes its KV cache)
@@ -342,7 +376,7 @@ def estimate_peak(rung: Rung, info: ModelInfo, snap: Optional[GpuSnapshot] = Non
     per_layer = rung.rank * (
         4 * 2 * h                                                        # attention projections
         + a["num_experts"] * 3 * (h + a["moe_intermediate_size"])         # routed experts
-        + 3 * (h + a["shared_expert_intermediate_size"])                  # shared expert
+        + (3 * (h + a["shared_expert_intermediate_size"]) if a["shared_expert_intermediate_size"] else 0)  # shared expert
     )
     lora = per_layer * rung.num_layers * LORA_BYTES_PER_PARAM
     tokens = rung.batch_size * rung.max_seq_length
@@ -375,7 +409,9 @@ def check_fit(rung: Rung, snap: GpuSnapshot, info: ModelInfo, margin: Optional[i
                          snapshot=snap, margin_mb=m)
     est = estimate_peak(rung, info, snap)
     if est is None:
-        return FitResult(rung, False, False, "cannot estimate the training peak (base weights size unknown)",
+        why = (f"model architecture unknown: {info.arch_source}" if not info.arch_known
+               else "base weights size unknown")
+        return FitResult(rung, False, False, f"cannot estimate the training peak ({why})",
                          snapshot=snap, margin_mb=m)
     free = snap.free_mb or 0
     fits = est.peak_mb + m <= free

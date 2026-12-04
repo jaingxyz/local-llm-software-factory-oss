@@ -1,4 +1,4 @@
-"""factory.tuning — QLoRA fine-tuning of Qwen on review/fix pairs (card 38).
+"""factory.tuning — QLoRA fine-tuning of the served base model on review/fix pairs (card 38).
 
 Public API:
     LoRATrainingJob(kb_root, flags_path, jobs_dir, ...).run() -> TrainingReport
@@ -7,7 +7,6 @@ from __future__ import annotations
 
 from factory.tuning.job import (
     ADAPTERS_DIR,
-    BASE_MODEL,
     DEFAULT_KB_ROOT,
     LA_TZ,
     LORA_BATCH_SIZE,
@@ -19,7 +18,6 @@ from factory.tuning.job import (
     TrainingOOM,
     LORA_RANK,
     LORA_TARGET_MODULES,
-    MIN_PAIRS,
     PROMOTION_MARGIN,
     PROMOTION_STATE_FILE,
     REPORTS_DIR,
@@ -67,7 +65,6 @@ from factory.tuning.job import (
 
 __all__ = [
     "ADAPTERS_DIR",
-    "BASE_MODEL",
     "DEFAULT_KB_ROOT",
     "LA_TZ",
     "LORA_BATCH_SIZE",
@@ -79,7 +76,6 @@ __all__ = [
     "TrainingOOM",
     "LORA_RANK",
     "LORA_TARGET_MODULES",
-    "MIN_PAIRS",
     "PROMOTION_MARGIN",
     "PROMOTION_STATE_FILE",
     "REPORTS_DIR",
@@ -124,3 +120,13 @@ __all__ = [
     "promotion_margin",
     "LoRATrainingJob",
 ]
+
+
+def __getattr__(name: str):
+    # BASE_MODEL / MIN_PAIRS are read from config/lora.yaml on access (factory.tuning.lora_config),
+    # not frozen at import time.
+    if name in ("BASE_MODEL", "MIN_PAIRS"):
+        from factory.tuning import job
+
+        return getattr(job, name)
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")

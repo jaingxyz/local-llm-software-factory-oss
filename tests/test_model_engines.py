@@ -117,7 +117,8 @@ def test_flag_off_bench_gets_direct(reg):
     reg(flag="off")
     bench = _load(_REPO / "bench" / "s0-slots.py", "s0slots_off")
     assert bench.URL == "http://localhost:8000/v1"
-    assert bench.MODEL == "mlx-community/Qwen3.6-35B-A3B-4bit"
+    from factory.model.served import default_model
+    assert bench.MODEL == default_model()
 
 
 # ---------------------------------------------------------------------------

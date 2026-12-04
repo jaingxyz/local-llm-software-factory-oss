@@ -1,4 +1,4 @@
-"""factory.tuning — QLoRA fine-tuning of Qwen on review/fix pairs (card 38).
+"""factory.tuning — QLoRA fine-tuning of the served base model on review/fix pairs (card 38).
 
 Design:
   - Flag-gated: only runs when ``qwen_lora`` flag is ``on``.
@@ -71,6 +71,8 @@ from factory import external_names
 from factory.flags import REPO_ROOT, get_flag
 from factory.runner import lora_pause
 from factory.tuning import gpu_fit
+from factory.tuning import lora_config
+from factory.tuning.lora_config import LoraConfigError
 
 logger = logging.getLogger(__name__)
 
@@ -92,12 +94,14 @@ FUSED_MODELS_DIR = Path(
 )
 BENCHMARK_FILE = "lora-benchmark.jsonl"
 DEFAULT_BENCHMARK_PATH = Path(REPO_ROOT) / "bench" / "canary-cards"
-MIN_PAIRS = 133  # minimum new pairs to trigger training (the maintainer 2026-11-26)
+# The pair gate (default 133, the maintainer 2026-11-26) is `min_pairs` in config/lora.yaml:
+# use min_pairs() at runtime; job.MIN_PAIRS resolves to the same value on access.
 PROMOTION_MARGIN = 0.05  # 5% clear win required
 BENCHMARK_REGRESSION = 0.0  # no regression on benchmark allowed
 PORT = 8000
 CANDIDATE_PORT = 8001  # second port for candidate serving
-BASE_MODEL = "mlx-community/Qwen3.6-35B-A3B-4bit"
+# No base-model constant: the base is read from config at runtime (factory/tuning/lora_config.py,
+# resolve_base_model()). job.BASE_MODEL resolves to that id on access (raises LoraConfigError).
 LORA_RANK = 16
 LORA_TARGET_MODULES = ["q_proj", "v_proj", "k_proj", "o_proj",
                        "gate_proj", "up_proj", "down_proj"]
@@ -111,6 +115,26 @@ LORA_ITERS = gpu_fit.LADDER[0].iters
 LORA_BATCH_SIZE = gpu_fit.LADDER[0].batch_size  # 1
 LORA_MAX_SEQ_LENGTH = gpu_fit.LADDER[0].max_seq_length  # 768, always written to lora_config.yaml
 LORA_GRAD_CHECKPOINT = True
+
+
+
+def min_pairs() -> int:
+    """The pair gate, read from config/lora.yaml each call (default 133)."""
+    return lora_config.min_pairs()
+
+
+def resolve_base_model() -> str:
+    """The base model id to train on and evaluate against (LoraConfigError when not configured)."""
+    return lora_config.resolve_base_model().id
+
+
+def __getattr__(name: str) -> Any:  # PEP 562: read-through for the old constants
+    if name == "BASE_MODEL":
+        return resolve_base_model()
+    if name == "MIN_PAIRS":
+        return min_pairs()
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
 
 # State file for tracking promotions
 PROMOTION_STATE_FILE = "lora-promotion-state.json"
@@ -137,13 +161,21 @@ class TrainingConfig:
     train_path: str = ""
     valid_path: str = ""
     heldout_path: str = ""
-    base_model: str = BASE_MODEL
+    base_model: str = ""  # "" = read from config at creation (resolve_base_model)
     heldout_ids: List[str] = field(default_factory=list)
     details: List[str] = field(default_factory=list)
+    adapter_path: Optional[Path] = None  # an existing adapter's folder (eval-only); else derived
+
+    def __post_init__(self) -> None:
+        if not self.base_model:
+            self.base_model = resolve_base_model()
 
     @property
     def adapter_dir(self) -> Path:
-        return ADAPTERS_DIR / self.adapter_id
+        # <adapters>/<base slug>/<adapter id>: adapters for different bases never mix.
+        if self.adapter_path is not None:
+            return Path(self.adapter_path)
+        return lora_config.adapters_root(ADAPTERS_DIR, self.base_model) / self.adapter_id
 
     def apply_rung(self, rung: "gpu_fit.Rung") -> None:
         """Use one ladder rung's size (grad checkpointing always stays on)."""
@@ -819,7 +851,7 @@ def evaluate_adapter(
     adapter_path: Optional[Path],
     benchmark_path: Optional[Path] = None,
     heldout_path: Optional[Path] = None,
-    base_model: str = BASE_MODEL,
+    base_model: Optional[str] = None,
     evaluate_fn: Optional[Callable] = None,
 ) -> Tuple[Optional[float], float]:
     """Evaluate an adapter against the benchmark and held-out set.
@@ -829,6 +861,7 @@ def evaluate_adapter(
     applied (canary-card dir, missing or empty file); heldout_score is 0.0 if
     no held-out set is provided.
     """
+    base_model = base_model or resolve_base_model()
     if evaluate_fn is not None:
         try:
             res = evaluate_fn(adapter_path, benchmark_path, heldout_path)
@@ -960,7 +993,7 @@ def _score_predictions(
             continue
 
         cmd = [
-            sys.executable, "-m", "mlx_lm.generate",
+            lora_config.trainer_python(), "-m", "mlx_lm.generate",
             "--model", base_model,
             "--prompt", prompt,
             "--max-tokens", "512",
@@ -1200,10 +1233,17 @@ def promote_adapter(
 # Serve command builder
 # ---------------------------------------------------------------------------
 
+def _serve_context_length() -> int:
+    try:
+        return lora_config.serve_context_length()
+    except LoraConfigError:
+        return int(lora_config.DEFAULTS["serve_context_length"])
+
+
 def build_serve_invocation(
     adapter_id: Optional[str] = None,
     port: int = PORT,
-    base_model: str = BASE_MODEL,
+    base_model: Optional[str] = None,
     fused_model_path: Optional[str] = None,
 ) -> List[str]:
     """Build the Rapid-MLX command that serves the base or a fused model.
@@ -1225,7 +1265,7 @@ def build_serve_invocation(
     elif adapter_id:
         model = str(fused_model_dir(adapter_id))
     else:
-        model = base_model
+        model = base_model or resolve_base_model()
     return [
         "rapid-mlx",
         "serve",
@@ -1233,7 +1273,7 @@ def build_serve_invocation(
         "--port", str(port),
         "--host", "127.0.0.1",
         "--no-spec-decode",
-        "--context-length", "262144",
+        "--context-length", str(_serve_context_length()),
     ]
 
 
@@ -1291,7 +1331,7 @@ def _overlaps(a: Path, b: Path) -> bool:
 
 def fuse_adapter(
     adapter_id: str,
-    base_model: str = BASE_MODEL,
+    base_model: Optional[str] = None,
     runner: Optional[Callable[[List[str]], Any]] = None,
     fused_root: Optional[Path] = None,
     free_bytes_fn: Optional[Callable[[Path], Optional[int]]] = None,
@@ -1308,9 +1348,19 @@ def fuse_adapter(
     """
     if not validate_adapter_id(adapter_id):
         raise ValueError(f"invalid adapter id: {adapter_id!r}")
-    adapter_dir = ADAPTERS_DIR / adapter_id
-    if not adapter_dir.is_dir():
-        raise RuntimeError(f"adapter directory not found: {adapter_dir}")
+    base_model = base_model or resolve_base_model()
+    adapter_dir = lora_config.find_adapter_dir(ADAPTERS_DIR, adapter_id, base_model)
+    if adapter_dir is None:
+        raise RuntimeError(f"adapter directory not found: {ADAPTERS_DIR / adapter_id}")
+    recorded = lora_config.adapter_recorded_base(adapter_dir)
+    if not recorded:
+        raise RuntimeError(f"adapter {adapter_id} records no base model (lora_config.yaml 'model'); "
+                           f"it cannot be shown to match the live base {base_model}")
+    if not lora_config.bases_match(recorded, base_model):
+        raise RuntimeError(
+            f"adapter {adapter_id} was trained on {recorded}, but the live base model is {base_model}; "
+            "refusing to fuse or serve it"
+        )
 
     target = fused_model_dir(adapter_id, fused_root)
     partial = target.with_name(target.name + ".partial")
@@ -1338,7 +1388,7 @@ def fuse_adapter(
     target.parent.mkdir(parents=True, exist_ok=True)
 
     cmd = [
-        sys.executable, "-m", "mlx_lm.fuse",
+        lora_config.trainer_python(), "-m", "mlx_lm.fuse",
         "--model", base_model,
         "--adapter-path", str(adapter_dir),
         "--save-path", str(partial),
@@ -1378,7 +1428,16 @@ def _run_cmd(cmd: List[str], runner: Optional[Callable[[List[str]], Any]] = None
 # Candidate serving (second port, its own LaunchAgent)
 # ---------------------------------------------------------------------------
 
-MAIN_LABEL = "com.example.rapidmlx"
+
+
+def main_label() -> str:
+    """The LaunchAgent that serves :8000 (serve_launchagent_label in config/lora.yaml)."""
+    try:
+        cfg = lora_config.load_config()
+    except LoraConfigError:  # a broken lora.yaml must not stop the rollback guard finding the agent
+        cfg = lora_config.DEFAULTS
+    return str(cfg.get("serve_launchagent_label") or "")
+
 CANDIDATE_LABEL = "com.example.rapidmlx.candidate"
 BASE_ENDPOINT_NAME = "rapid-mlx-local"     # config/model-endpoints.yaml
 CANDIDATE_ENDPOINT_NAME = "lora-candidate"  # config/model-endpoints.yaml
@@ -1410,20 +1469,31 @@ def candidate_plist_path() -> Path:
     return _launch_agents_dir() / f"{CANDIDATE_LABEL}.plist"
 
 
-def _registry_endpoint(name: str, fallback_url: str, fallback_model: str) -> Any:
+def _registry_endpoint(name: str, fallback_url: str, fallback_model: Any) -> Any:
+    """The registry entry; when there is none, a loopback one for *fallback_model* (a string, or a
+    callable that gives it -- only called when the fallback is actually needed)."""
     from factory.model.registry import Endpoint, UnknownEndpointError, get_endpoint
 
     try:
         return get_endpoint(name)
     except UnknownEndpointError:
-        return Endpoint(name=name, base_url=fallback_url, model=fallback_model, local=True)
+        model = fallback_model() if callable(fallback_model) else fallback_model
+        return Endpoint(name=name, base_url=fallback_url, model=model, local=True)
 
 
 def base_endpoint() -> Any:
     """The live :8000 route from model_registry (what promotion would replace)."""
     from factory.model.registry import is_loopback_url
 
-    ep = _registry_endpoint(BASE_ENDPOINT_NAME, f"http://127.0.0.1:{PORT}/v1", "qwen3.6-35b-4bit")
+    # The registry entry (config/model-endpoints.yaml) is the source of truth; the fallback only
+    # names the configured base (a missing registry never reintroduces a hard-coded model id).
+    def _configured() -> str:
+        try:
+            return resolve_base_model()
+        except LoraConfigError:  # the rollback guard must not depend on the LoRA settings being valid
+            return ""
+
+    ep = _registry_endpoint(BASE_ENDPOINT_NAME, f"http://127.0.0.1:{PORT}/v1", _configured)
     if not is_loopback_url(ep.base_url):
         raise CandidateServeError(f"base endpoint {ep.base_url} is not loopback")
     return ep
@@ -1452,12 +1522,12 @@ def resolve_rapid_mlx_bin() -> Optional[str]:
     env_bin = os.environ.get("RAPID_MLX_BIN")
     if env_bin:
         return env_bin if os.access(env_bin, os.X_OK) else None
-    main_plist = _launch_agents_dir() / f"{MAIN_LABEL}.plist"
+    main_plist = _launch_agents_dir() / f"{main_label()}.plist"
     if main_plist.is_file():
         try:
             with open(main_plist, "rb") as f:
                 args = plistlib.load(f).get("ProgramArguments", [])
-            m = re.search(r"(\S*rapid-mlx)\s+serve\b", " ".join(str(a) for a in args))
+            m = re.search(r"(\S*rapid-mlx\S*)(?:\s+-[-\w]+)*\s+serve\b", " ".join(str(a) for a in args))
         except Exception:
             m = None
         if m and m.group(1).startswith("/"):
@@ -1528,7 +1598,7 @@ def wait_for_models(
 
 def serve_candidate(
     adapter_id: str,
-    base_model: str = BASE_MODEL,
+    base_model: Optional[str] = None,
     port: Optional[int] = None,
     runner: Optional[Callable[[List[str]], Any]] = None,
     jobs_dir: Optional[Path] = None,
@@ -1574,7 +1644,7 @@ def serve_candidate(
     if not rapid_bin:
         raise CandidateServeError("rapid-mlx binary not found")
     try:
-        fused_dir = fuse_adapter(adapter_id, base_model, runner=runner, fused_root=fused_root)
+        fused_dir = fuse_adapter(adapter_id, base_model or None, runner=runner, fused_root=fused_root)
     except (RuntimeError, ValueError, OSError) as e:
         raise CandidateServeError(f"fuse failed: {e}") from e
     why = busy()
@@ -1851,17 +1921,30 @@ class LoRATrainingJob:
         if not is_lora_enabled(self._flags_path):
             return self._skip("qwen_lora flag is off")
 
+        # 1b. Settings: base model and pair gate come from config (lora_config.py); an unusable
+        # config is a clear skip, never a guess.
+        try:
+            base = lora_config.resolve_base_model()
+            need_pairs = min_pairs()
+        except LoraConfigError as e:
+            return self._skip(f"LoRA config error: {e}")
+
         # 2. Check idle
         if not self._idle():
             return self._skip("factory is not idle (active round or cron)")
 
         # 3. Check data volume
         new_pairs = count_new_pairs(self._kb_root)
-        if new_pairs < MIN_PAIRS:
+        if new_pairs < need_pairs:
             return self._skip(
                 f"only {new_pairs} new pairs since last training "
-                f"(need >= {MIN_PAIRS})"
+                f"(need >= {need_pairs})"
             )
+
+        # 3b. Train only a base that :8000 serves and mlx_lm can load.
+        why = self._base_blocker(base)
+        if why:
+            return self._skip(why)
 
         # 4. Prepare dataset — read ALL review-fix files, not just today's
         datasets_dir = self._kb_root / DATASETS_DIR
@@ -1903,15 +1986,13 @@ class LoRATrainingJob:
 
         # 5. Generate adapter ID: adapter-YYYYMMDD-N
         date_compact = self._date_compact
-        existing_adapters = []
-        if ADAPTERS_DIR.exists():
-            existing_adapters = [d.name for d in ADAPTERS_DIR.glob(f"adapter-{date_compact}-*") if d.is_dir()]
-        seq = len(existing_adapters) + 1
+        seq = lora_config.next_adapter_seq(ADAPTERS_DIR, date_compact, self._fused_models_dir or FUSED_MODELS_DIR)
         adapter_id = f"adapter-{date_compact}-{seq}"
 
         config = TrainingConfig(
             adapter_id=adapter_id,
             date=self._date,
+            base_model=base.id,
             train_path=str(train_path),
             valid_path=str(valid_path),
             heldout_path=str(heldout_path),
@@ -2093,9 +2174,20 @@ class LoRATrainingJob:
 
         if not isinstance(adapter_id, str) or not validate_adapter_id(adapter_id):
             return bad(f"invalid adapter id: {adapter_id!r} (expected adapter-YYYYMMDD-N)")
-        adapter_dir = ADAPTERS_DIR / adapter_id
-        if not adapter_dir.is_dir():
-            return bad(f"adapter not found: {adapter_dir}")
+        try:
+            live_base = lora_config.resolve_base_model()
+        except LoraConfigError as e:
+            return bad(f"LoRA config error: {e}")
+        adapter_dir = lora_config.find_adapter_dir(ADAPTERS_DIR, adapter_id, live_base.id)
+        if adapter_dir is None:
+            return bad(f"adapter not found: {ADAPTERS_DIR / adapter_id}")
+        recorded = lora_config.adapter_recorded_base(adapter_dir)
+        if not recorded:
+            return bad(f"adapter {adapter_id} records no base model (lora_config.yaml 'model'); it cannot be "
+                       f"shown to match the live base {live_base.id}")
+        if not lora_config.bases_match(recorded, live_base.id):
+            return bad(f"adapter {adapter_id} was trained on {recorded}, but the live base model is "
+                       f"{live_base.id}; it is not served or evaluated against a different base")
         if not list(adapter_dir.glob("*adapters.safetensors")):
             return bad(f"adapter {adapter_id} has no trained weights (*adapters.safetensors) in {adapter_dir}")
         if not is_lora_enabled(self._flags_path):
@@ -2148,8 +2240,10 @@ class LoRATrainingJob:
         """TrainingConfig for an existing adapter, sized from its lora_config.yaml."""
         m = re.match(r"^adapter-(\d{4})(\d{2})(\d{2})-\d+$", adapter_id)
         date = f"{m.group(1)}-{m.group(2)}-{m.group(3)}" if m else self._date
-        config = TrainingConfig(adapter_id=adapter_id, date=date,
-                                heldout_ids=load_heldout_ids(self._kb_root))
+        live_base = resolve_base_model()
+        found = lora_config.find_adapter_dir(ADAPTERS_DIR, adapter_id, live_base)
+        config = TrainingConfig(adapter_id=adapter_id, date=date, base_model=live_base,
+                                heldout_ids=load_heldout_ids(self._kb_root), adapter_path=found)
         cfg_path = config.adapter_dir / "lora_config.yaml"
         try:
             import yaml
@@ -2252,20 +2346,42 @@ class LoRATrainingJob:
             idle = False
             logger.warning("idle check failed: %s", e)
         new_pairs = count_new_pairs(self._kb_root)
+        cfg_lines, base, need_pairs, base_blocker = self._config_lines()
         datasets = sorted((self._kb_root / DATASETS_DIR).glob("review-fix-*.jsonl"))
-        mlx_ok = importlib.util.find_spec("mlx_lm") is not None
+        try:
+            trainer_py = lora_config.trainer_python()
+        except LoraConfigError as e:
+            trainer_py = None
+            trainer_err = str(e)
+        else:
+            trainer_err = None
+        if trainer_py and os.path.abspath(trainer_py) != os.path.abspath(sys.executable):
+            try:
+                mlx_ok = subprocess.run(
+                    [trainer_py, "-c", "import mlx_lm"], capture_output=True, timeout=60
+                ).returncode == 0
+            except (OSError, subprocess.SubprocessError):
+                mlx_ok = False
+        else:
+            mlx_ok = importlib.util.find_spec("mlx_lm") is not None
         state = load_promotion_state(self._kb_root)
         serving = gate.serving_state(self._kb_root)
         serving_adapter = gate.serving_adapter_id(self._kb_root, self._fused_models_dir)
         gate_status = gate.l4_gate_status(self._kb_root)
-        fit_lines, fit_verdict, fit_rung = self.fit_check()
+        fit_lines, fit_verdict, fit_rung = (
+            self.fit_check() if base is not None else (["## GPU fit", "", "- skipped: no base model configured"],
+                                                       "UNKNOWN (no base model)", None))
 
         if not flag_on:
             verdict = "would skip: qwen_lora flag is off"
+        elif base is None:
+            verdict = f"would skip: {base_blocker}"
         elif not idle:
             verdict = "would skip (exit 2, retry): factory is not idle"
-        elif new_pairs < MIN_PAIRS:
-            verdict = f"would skip: only {new_pairs} new pairs since last training (need >= {MIN_PAIRS})"
+        elif new_pairs < need_pairs:
+            verdict = f"would skip: only {new_pairs} new pairs since last training (need >= {need_pairs})"
+        elif base_blocker:
+            verdict = f"would skip: {base_blocker}"
         elif not datasets:
             verdict = "would skip: no review-fix datasets"
         elif not mlx_ok:
@@ -2282,10 +2398,15 @@ class LoRATrainingJob:
             f"- Card: {gate.CARD}",
             "- Dry-run: no training, no fuse, no candidate server, no serving change, no promotion.",
             "",
+            "## Config (config/lora.yaml + config/model-endpoints.yaml)",
+            "",
+        ] + cfg_lines + [
+            "",
             "## Import fix",
             "",
             f"- `factory` imported from {Path(factory.__file__).resolve().parent.parent}",
             f"- Python: {sys.executable}",
+            f"- Trainer python (mlx_lm): {trainer_py or ('ERROR: ' + trainer_err)}",
             f"- cwd: {os.getcwd()}",
             f"- mlx_lm importable: {'yes' if mlx_ok else 'no'}",
             "",
@@ -2293,7 +2414,9 @@ class LoRATrainingJob:
             "",
             f"- qwen_lora flag: {'on' if flag_on else 'off'}",
             f"- Factory idle: {'yes' if idle else 'no'}",
-            f"- New pairs since last training: {new_pairs} (gate {MIN_PAIRS})",
+            f"- New pairs since last training: {new_pairs} (gate {need_pairs})",
+            f"- Pair source: {self._kb_root / DATASETS_DIR / 'manifest.json'} new_since_last_training, "
+            "counted from review-fix-*.jsonl",
             f"- review-fix datasets: {len(datasets)}",
             f"- Benchmark: {self._benchmark_path or 'none'}",
             "",
@@ -2326,7 +2449,7 @@ class LoRATrainingJob:
         touches :8000.  Returns (report lines, verdict, first fitting rung).
         """
         snap = self._gpu_snapshot()
-        info = gpu_fit.model_info(BASE_MODEL)
+        info = gpu_fit.model_info(resolve_base_model())
         rung, results = gpu_fit.first_fit(self._ladder, snap, info)
 
         def mb(v: Optional[int]) -> str:
@@ -2367,6 +2490,93 @@ class LoRATrainingJob:
         if note:
             lines.append(f"- Chosen config note: {note}")
         return lines, verdict, rung
+
+    def _config_lines(self) -> Tuple[List[str], Optional["lora_config.BaseModel"], int, Optional[str]]:
+        """Report lines + (base, pair gate, blocker) for the dry-run; never raises."""
+        lines: List[str] = [f"- LoRA config file: {lora_config.config_path()}"
+                            f"{'' if lora_config.config_path().is_file() else ' (absent: defaults)'}"]
+        try:
+            base = lora_config.resolve_base_model()
+            need = min_pairs()
+        except LoraConfigError as e:
+            lines.append(f"- **Config error:** {e}")
+            return lines, None, lora_config.DEFAULT_MIN_PAIRS, f"LoRA config error: {e}"
+        slug = lora_config.base_slug(base.id)
+        lines += [
+            f"- Base model: `{base.id}` (from {base.source})",
+            f"- Adapter output: {lora_config.adapters_root(ADAPTERS_DIR, base.id)}/adapter-YYYYMMDD-N (base slug `{slug}`)",
+            f"- Pair gate (min_pairs): {need}",
+        ]
+        try:
+            lines.append(f"- Trainer python (mlx_lm): {lora_config.trainer_python()}")
+        except LoraConfigError as e:
+            lines.append(f"- Trainer python (mlx_lm): ERROR: {e}")
+        served = self._live_served_id()
+        lines.append(f"- :{PORT} serves: {served or 'not answering'}")
+        mt = lora_config.model_type_of(base.id)
+        sup = lora_config.mlx_lm_supports(mt)
+        lines.append(f"- model_type {mt or 'unknown'}: installed mlx_lm "
+                     f"{'supports it' if sup else 'CANNOT load it' if sup is False else 'support unknown'}")
+        blocker = self._base_blocker(base)
+        lines.append(f"- Base check (live match + mlx_lm support): {'OK' if blocker is None else 'BLOCKED: ' + blocker}")
+        return lines, base, need, blocker
+
+    def _live_served_ids(self) -> List[str]:
+        """Every model id :8000 reports right now ([] = not answering / not measurable)."""
+        try:
+            ep = base_endpoint()
+            factory_ = self._client_factory or (lambda e: e.client(timeout=10.0))
+            return list(_list_models(factory_(ep)) or [])
+        except Exception as e:  # noqa: BLE001 -- unreachable/odd answer: unknown, never fatal
+            logger.info("could not read :%s models: %s", PORT, e)
+            return []
+
+    def _live_served_id(self) -> Optional[str]:
+        """What :8000 reports, for the report line (ids joined; None = not answering)."""
+        ids = self._live_served_ids()
+        return ", ".join(ids) if ids else None
+
+    def _live_mismatch(self, base: "lora_config.BaseModel") -> Optional[str]:
+        """Why the configured base is not what :8000 serves, else None (also None when :8000 is
+        not answering, or lists only fused adapters). Read-only: GET /v1/models."""
+        served = self._live_served_ids()
+        if served:
+            aliases = lora_config.configured_aliases(base)
+            verdicts = []  # True: serves our base, False: a different one, None: cannot tell
+            for i in served:
+                m = re.search(r"adapter-\d{8}-\d+", i)
+                if not m:
+                    verdicts.append(lora_config.bases_match(i, base.id, aliases))
+                    continue
+                found = lora_config.find_adapter_dir(ADAPTERS_DIR, m.group(0), base.id)  # a fused adapter: its own base
+                rec = lora_config.adapter_recorded_base(found) if found else None
+                verdicts.append(None if rec is None else lora_config.bases_match(rec, base.id, aliases))
+            if not any(v is not False for v in verdicts):
+                return (f"configured base model {base.id} (from {base.source}) is not what :{PORT} serves "
+                        f"({', '.join(served)}); training would produce an adapter that cannot be served. Change "
+                        f"model in config/model-endpoints.yaml (or base_model in {lora_config.config_path()}) "
+                        "to match the server, or list the server's name under base_aliases")
+        return None
+
+    def _base_blocker(self, base: "lora_config.BaseModel") -> Optional[str]:
+        """Why training this base is pointless or unsafe right now, else None.
+
+        * :8000 serves a different base than configured (the adapter could not be served);
+        * the installed mlx_lm cannot load the base's architecture.
+        Read-only; :8000 is never touched beyond GET /v1/models.
+        """
+        try:
+            lora_config.trainer_python()
+        except LoraConfigError as e:
+            return str(e)
+        why = self._live_mismatch(base)
+        if why:
+            return why
+        mt = lora_config.model_type_of(base.id)
+        if lora_config.mlx_lm_supports(mt) is False:
+            return (f"trainer mlx_lm cannot load {base.id} (model_type {mt!r} has no mlx_lm.models.{mt}); "
+                    "point trainer_python at a venv whose mlx_lm supports this architecture, or train a supported base")
+        return None
 
     def _skip(self, reason: str) -> TrainingReport:
         return TrainingReport(
@@ -2531,7 +2741,7 @@ class LoRATrainingJob:
             cfg_path.write_text(json.dumps(lora_cfg, indent=2))
 
         cmd = [
-            sys.executable, "-m", "mlx_lm.lora",
+            lora_config.trainer_python(), "-m", "mlx_lm.lora",
             "--config", str(cfg_path),
         ]
         out_text = ""
@@ -2583,7 +2793,7 @@ class LoRATrainingJob:
         """
         return evaluate_adapter(
             adapter_path, benchmark_path, heldout_path,
-            base_model=BASE_MODEL,
+            base_model=resolve_base_model(),
             evaluate_fn=self._evaluate_fn,
         )
 
@@ -2613,7 +2823,7 @@ class LoRATrainingJob:
 
     def _evaluate_candidate(
         self, adapter_id: str, heldout_path: Path, notes: List[str],
-        base_model: str = BASE_MODEL,
+        base_model: Optional[str] = None,
     ) -> Tuple[Optional[float], Optional[float], float, float]:
         """Serve the fused candidate, score both endpoints, always stop it.
 
@@ -2762,6 +2972,22 @@ def _default_subprocess_runner(cmd: List[str]) -> Any:
     return subprocess.run(cmd, capture_output=True, text=True, check=False)
 
 
+def _record_base(job: "LoRATrainingJob", kb_root: Path) -> str:
+    """Write base_model_id into lora-serving-state.json, but only when :8000 is not known to serve
+    something else (best effort; never raises). Returns a one-line note."""
+    from factory.tuning import promotion_gate as gate
+
+    try:
+        base = lora_config.resolve_base_model()
+        blocker = job._live_mismatch(base)
+        if blocker:
+            return f"serving base not recorded: {blocker}"
+        gate.record_serving_base(kb_root, base.id, base.source)
+        return f"serving base recorded: {base.id}"
+    except (LoraConfigError, OSError) as e:
+        return f"serving base not recorded: {e}"
+
+
 def main(argv: Optional[List[str]] = None) -> int:
     """CLI used by ops/tuning/lora-cron.sh.
 
@@ -2803,9 +3029,99 @@ def main(argv: Optional[List[str]] = None) -> int:
         return 0
     if args[:1] == ["fit-check"]:
         # factory-99: GPU fit only (read-only, no training). 0 fit, 1 no fit / unknown.
-        lines, verdict, rung = LoRATrainingJob(runner=_default_subprocess_runner).fit_check()
+        try:
+            lines, verdict, rung = LoRATrainingJob(runner=_default_subprocess_runner).fit_check()
+        except LoraConfigError as e:
+            print(f"LoRA config error: {e}")
+            return 1
         print("\n".join(lines))
         return 0 if rung is not None else 1
+    if args[:1] == ["config"]:
+        # `config` -> JSON of the resolved settings; `config get <key>` -> one value (shell scripts).
+        try:
+            try:
+                cfg = lora_config.load_config()
+            except LoraConfigError as e:
+                if not (len(args) == 3 and args[1] == "get" and args[2] != "base_model"):
+                    raise
+                # shell callers (promote/rollback) of a plain setting keep working on the defaults
+                print(f"warning: {e}; using the built-in default for {args[2]}", file=sys.stderr)
+                cfg = dict(lora_config.DEFAULTS)
+            if len(args) == 3 and args[1] == "get":
+                if args[2] == "base_model":
+                    print(lora_config.resolve_base_model().id)
+                elif args[2] == "trainer_python":
+                    try:
+                        print(lora_config.trainer_python(cfg))
+                    except LoraConfigError as e:
+                        print(f"Error: {e}", file=sys.stderr)
+                        return 1
+                elif args[2] == "serve_context_length":
+                    try:
+                        print(lora_config.serve_context_length(cfg))
+                    except LoraConfigError as e:  # never hand a raw bad value to the plist rewrite
+                        print(f"warning: {e}; using the built-in default", file=sys.stderr)
+                        print(lora_config.DEFAULTS["serve_context_length"])
+                elif args[2] in cfg:
+                    print(cfg[args[2]] if cfg[args[2]] is not None else "")
+                else:
+                    print(f"unknown LoRA setting: {args[2]}", file=sys.stderr)
+                    return 1
+                return 0
+            base = lora_config.resolve_base_model()
+            out = dict(cfg)
+            out.update(base_model=base.id, base_model_source=base.source, base_slug=lora_config.base_slug(base.id),
+                       adapters_root=str(lora_config.adapters_root(ADAPTERS_DIR, base.id)), config_path=str(lora_config.config_path()))
+            print(json.dumps(out, indent=2))
+            return 0
+        except LoraConfigError as e:
+            print(f"Error: {e}", file=sys.stderr)
+            return 1
+    if args[:1] == ["adapter-path"]:
+        # ops/tuning/promote-adapter.sh: where an adapter lives (grouped by base model).
+        if len(args) != 2 or not validate_adapter_id(args[1]):
+            print("usage: python -m factory.tuning.job adapter-path <adapter-id>", file=sys.stderr)
+            return 1
+        try:
+            live = lora_config.resolve_base_model().id
+        except LoraConfigError:
+            live = None
+        found = lora_config.find_adapter_dir(ADAPTERS_DIR, args[1], live)
+        if found is None:
+            print(f"adapter directory not found under {ADAPTERS_DIR}", file=sys.stderr)
+            return 1
+        print(found)
+        return 0
+    if args[:1] == ["base-ok"]:
+        # ops/tuning/promote-adapter.sh: exit 0 only if the adapter's recorded base is the live base.
+        if len(args) != 2 or not validate_adapter_id(args[1]):
+            print("usage: python -m factory.tuning.job base-ok <adapter-id>", file=sys.stderr)
+            return 1
+        try:
+            live = lora_config.resolve_base_model().id
+        except LoraConfigError as e:
+            print(f"LoRA config error: {e}")
+            return 1
+        found = lora_config.find_adapter_dir(ADAPTERS_DIR, args[1], live)
+        recorded = lora_config.adapter_recorded_base(found) if found else None
+        if recorded is None:
+            print(f"adapter {args[1]} records no base model; it cannot be shown to match {live}")
+            return 1
+        if not lora_config.bases_match(recorded, live):
+            print(f"adapter {args[1]} was trained on {recorded}, but the live base model is {live}")
+            return 1
+        print(f"adapter {args[1]} base {recorded} matches the live base {live}")
+        return 0
+    if args[:1] == ["record-base"]:
+        # Write the real base id into lora-serving-state.json (key base_model_id).
+        try:
+            base = lora_config.resolve_base_model()
+        except LoraConfigError as e:
+            print(f"Error: {e}", file=sys.stderr)
+            return 1
+        note = _record_base(LoRATrainingJob(runner=_default_subprocess_runner), kb_root)
+        print(note)
+        return 0 if note.startswith("serving base recorded") else 1
     if args[:1] == ["gate-status"]:
         print(json.dumps(gate.l4_gate_status(kb_root), indent=2))
         return 0
@@ -2844,6 +3160,7 @@ def main(argv: Optional[List[str]] = None) -> int:
             return 1
         return 0
     job = LoRATrainingJob(runner=_default_subprocess_runner)
+    print(_record_base(job, kb_root))  # keep lora-serving-state.json's base_model_id current
     # Before anything else: a promoted adapter that fails health is rolled back.
     g = job._guard(health_only=True)
     print(g.summary())

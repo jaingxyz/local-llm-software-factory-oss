@@ -233,7 +233,7 @@ def test_install_creates_orchestrator_cron_once(tmp_path):
     creates = _creates(hlog)
     # factory-104: factory-retro (agent job) is created last; its multi-line prompt spans several log lines,
     # so only its first line ("cron create 120m <prompt line 1>") shows up here - match it by prefix.
-    assert len(creates) == 9 and creates[-1].startswith("cron create 120m ")
+    assert len(creates) == 10 and creates[-1].startswith("cron create 120m ")
     assert "--name factory-retro --deliver local" in hlog.read_text()
     assert creates[:-1] == ["cron create 5m --name factory-kanban-orchestrator --no-agent "
                        "--script factory-kanban-orchestrator.sh --deliver local",
@@ -250,6 +250,9 @@ def test_install_creates_orchestrator_cron_once(tmp_path):
                        "cron create 0 5 * * 0 --name factory-fresh-install-check --no-agent "
                        "--script factory-fresh-install-check.sh --deliver local --paused --paused-reason "
                        "disabled pending the maintainer approval (factory-137)",
+                       "cron create 0 1 * * * --name factory-oss-sync --no-agent "
+                       "--script factory-oss-sync.sh --deliver local --timezone America/Los_Angeles "
+                       "--catch-up off --grace-minutes 0",
                        "cron create 5m --name factory-requests --no-agent "
                        "--script factory-requests.sh --deliver local"]
     wrapper = home / ".hermes" / "scripts" / "factory-kanban-orchestrator.sh"
@@ -265,7 +268,8 @@ def test_install_creates_orchestrator_cron_once(tmp_path):
                                        "pqr [active]\n  Name:      factory-requests\n"
                                        "stu [active]\n  Name:      factory-retro\n"
                                        "vwx [active]\n  Name:      factory-weekly-maintenance\n"
-                                       "uvw [paused]\n  Name:      factory-fresh-install-check\n")
+                                       "uvw [paused]\n  Name:      factory-fresh-install-check\n"
+                                       "xyz [active]\n  Name:      factory-oss-sync\n")
     res = subprocess.run(["bash", INSTALL_SH], env=env, capture_output=True, text=True, timeout=120)
     assert "Orchestrator cron: factory-kanban-orchestrator already exists" in res.stdout
     assert "Reaper cron: factory-status-reaper already exists" in res.stdout
@@ -274,7 +278,8 @@ def test_install_creates_orchestrator_cron_once(tmp_path):
     assert "Publish cron: factory-publish-retry already exists" in res.stdout
     assert "Weekly maintenance cron: factory-weekly-maintenance already exists" in res.stdout
     assert "Fresh-install cron: factory-fresh-install-check already exists" in res.stdout
-    assert len(_creates(hlog)) == 9
+    assert "OSS sync cron: factory-oss-sync already exists" in res.stdout
+    assert len(_creates(hlog)) == 10
 
 
 def test_install_dry_run_creates_no_cron(tmp_path):

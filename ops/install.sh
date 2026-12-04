@@ -519,6 +519,41 @@ exec "$HOME/code/local-llm-software-factory/scripts/factory-fresh-install-check.
   fi
 }
 
+# Daily OSS export sync, 01:00 PT (after midnight, before Sunday 02:00 LoRA and
+# the 03:00-05:30 Garvis dreaming window). the maintainer asked for this daily cleanup
+# and sync on 3 Dec 2026. Export + scan always run; the live fresh-install e2e
+# (the weekly factory-fresh-install-check cron stays paused on its own approval
+# marker) and a new local commit are deferred when the factory or :8000 is busy.
+# Push stays gated on ~/.hermes/state/oss-publish-approved (this cron never
+# creates that file, never creates the public repo, and never force-pushes).
+# Rollback: hermes cron remove factory-oss-sync
+# $1 = backup dir for an existing wrapper that would change (empty in dry-run).
+OSS_SYNC_CRON="factory-oss-sync"
+OSS_SYNC_SCHEDULE="0 1 * * *"
+setup_oss_sync_cron() {
+  local wrapper="$SCRIPTS_DIR/$OSS_SYNC_CRON.sh" content rc=0
+  if [ ! -x "$HERMES_BIN" ]; then echo "OSS sync cron: skipped (hermes not found at $HERMES_BIN)"; return 0; fi
+  cron_exists "$OSS_SYNC_CRON" || rc=$?
+  if [ $rc -eq 2 ]; then echo "OSS sync cron: skipped (hermes cron list failed)"; return 0; fi
+  if [ $rc -eq 0 ]; then echo "OSS sync cron: $OSS_SYNC_CRON already exists"; return 0; fi
+  content='#!/bin/bash
+exec "$HOME/code/local-llm-software-factory/scripts/factory-oss-sync.sh" "$@"'
+  if [ "$DRY_RUN" -eq 1 ]; then
+    echo "OSS sync cron: would write $wrapper and run: $HERMES_BIN cron create '$OSS_SYNC_SCHEDULE' --name $OSS_SYNC_CRON --no-agent --script $OSS_SYNC_CRON.sh --deliver local --timezone America/Los_Angeles --catch-up off --grace-minutes 0"
+    return 0
+  fi
+  mkdir -p "$SCRIPTS_DIR"
+  if [ -f "$wrapper" ] && [ "$(cat "$wrapper")" != "$content" ]; then
+    mkdir -p "$1/scripts" && cp -p "$wrapper" "$1/scripts/" && echo "Backed up $wrapper to $1/scripts/"
+  fi
+  printf '%s\n' "$content" > "$wrapper"; chmod +x "$wrapper"
+  if "$HERMES_BIN" cron create "$OSS_SYNC_SCHEDULE" --name "$OSS_SYNC_CRON" --no-agent --script "$OSS_SYNC_CRON.sh" --deliver local --timezone America/Los_Angeles --catch-up off --grace-minutes 0 >/dev/null; then
+    echo "OSS sync cron: created $OSS_SYNC_CRON at $OSS_SYNC_SCHEDULE PT (push gated on sign-off; missed runs do not catch up)"
+  else
+    echo "OSS sync cron: hermes cron create failed"
+  fi
+}
+
 # Request processor every 5 min (factory-104; section 4.5 of docs/SETUP.md). Created only if absent; on create,
 # writes the repo wrapper ops/hermes/factory-requests.sh to ~/.hermes/scripts/ (an existing different wrapper is
 # backed up first) and installs ops/hermes/factory-requests.py to ~/.hermes/bin/ only when none is there yet
@@ -615,6 +650,7 @@ if [ "$DRY_RUN" -eq 1 ]; then
   setup_publish_cron ""
   setup_weekly_maintenance_cron ""
   setup_fresh_install_cron ""
+  setup_oss_sync_cron ""
   setup_requests_cron ""
   setup_retro_cron
   "$REPO_ROOT/ops/setup/launchagents.sh" --dry-run ${LA_ARGS[@]+"${LA_ARGS[@]}"} || true
@@ -699,6 +735,7 @@ setup_stall_cron "$BACKUP_DIR"
 setup_publish_cron "$BACKUP_DIR"
 setup_weekly_maintenance_cron "$BACKUP_DIR"
 setup_fresh_install_cron "$BACKUP_DIR"
+setup_oss_sync_cron "$BACKUP_DIR"
 setup_requests_cron "$BACKUP_DIR"
 setup_retro_cron
 # factory-117: stream the LaunchAgents output (tee) and keep a copy for the checks below. Under set -e a failing

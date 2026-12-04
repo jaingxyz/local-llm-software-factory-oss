@@ -6,11 +6,20 @@
 # Per-request estimate: (prompt tokens + max new tokens) x kv_bytes_per_token, plus margin_mb.
 # qwen3.6-35b-4bit (hybrid attention: 10 full-attention layers x 2 KV heads x 256 dims x K+V x fp16
 # = ~20 KiB/token) rounded up for prefill activations. Override per model under models:.
+# Keys should include the served id and its short alias (see config/model-endpoints.yaml and
+# serve_model in config/lora.yaml); lookup also tries the basename of a repo id.
 kv_bytes_per_token: 32768
 margin_mb: 1536
 default_max_tokens: 4096      # when a request sets no max_tokens
 models:
   qwen3.6-35b-4bit:
+    kv_bytes_per_token: 32768
+  mlx-community/Qwen3.6-35B-A3B-4bit:
+    kv_bytes_per_token: 32768
+  # Inkling 2 Mini: no separate measurement yet; use the same conservative default.
+  mlx-community/Inkling-2-Mini-4bit:
+    kv_bytes_per_token: 32768
+  inkling-2-mini-4bit:
     kv_bytes_per_token: 32768
 
 # Single-flight: requests estimated at >= big_request_tokens run one at a time (FIFO); smaller ones

@@ -1,9 +1,10 @@
-# QLoRA Fine-Tuning of Qwen on Review/Fix Pairs (Cards 38, 40)
+# QLoRA Fine-Tuning of the Served Base Model on Review/Fix Pairs (Cards 38, 40)
 
 ## Overview
 
 This module provides a weekly overnight QLoRA fine-tuning pipeline for
-Qwen3.6-35B-A3B-4bit on review/fix pairs exported by factory-37.
+the base model the host serves on :8000 (configured, not hard-coded; see
+[Base model and settings](#base-model-and-settings)) on review/fix pairs exported by factory-37.
 
 **Everything runs local on the Mac with `mlx-lm`; $0, no cloud.**
 
@@ -34,7 +35,7 @@ factory-41 merges, by `python -m factory.memory.dreaming.job --backfill`
 comes from that run's report). After that, the nightly dreaming run adds
 new pairs. Pairs with
 class-P personal data, approvals and non-factory cards are left out, and
-nothing is padded or synthesized, so `MIN_PAIRS` (133) is reached only
+nothing is padded or synthesized, so `min_pairs` (30, in `config/lora.yaml`) is reached only
 through ongoing nightly collection. See
 [memory-dreaming.md](memory-dreaming.md#review--fix-sources).
 Pairs are:
@@ -48,7 +49,8 @@ Pairs are:
 
 A QLoRA adapter is trained on the 4-bit base model:
 
-- **Base model**: `mlx-community/Qwen3.6-35B-A3B-4bit`
+- **Base model**: read from config at run time, never from code (see
+  [Base model and settings](#base-model-and-settings)); it is whichever model `:8000` serves.
 - **Rank**: 16 (configurable)
 - **Target modules**: q_proj, v_proj, k_proj, o_proj, gate_proj, up_proj, down_proj
 - **Layers tuned**: top 4 layers (ladder rung `r0-default`)
@@ -154,7 +156,7 @@ The Hermes cron job (`ops/tuning/lora-cron.sh`) runs only when **all**
 of the following are true:
 
 1. `qwen_lora` flag is `on` in `config/factory-flags.yaml`.
-2. At least **133 new review/fix pairs** since the last training
+2. At least **`min_pairs` new review/fix pairs** (30 in `config/lora.yaml`) since the last training
    (tracked in `datasets/manifest.json`).
 3. The factory is **idle** (no active rounds, no `fj-` crons, no
    running status files, and dreaming is not actually running — a live
@@ -217,7 +219,7 @@ else `~/code/local-llm-software-factory`), `cd`s there, prepends it to
 (exit 1 with the error if that still fails). The installed wrapper only
 `exec`s the repo's `lora-cron.sh`, so the fix needs no re-copy.
 
-**Dry-run.** Checks the import, the gates (flag, idle, new pairs vs 133,
+**Dry-run.** Checks the import, the gates (flag, idle, new pairs vs `min_pairs`,
 datasets, `mlx_lm`), probes :8000 and `lora-candidate` (`/v1/models` only),
 and reads the serving / promotion / factory-54 gate state. Its **GPU fit**
 section (factory-99) reports the Metal ceiling, :8000's pid and IOAccelerator
@@ -349,7 +351,7 @@ health check. With `FACTORY_LORA_STANDING_APPROVAL=1` (set by
 `lora-cron-wrapper.sh`; takes effect once the wrapper is re-copied to
 `~/.hermes/scripts/`) a first promotion that passes the checks above is
 promoted instead of stopping at "candidate ready". Set it to `0` to restore
-the manual step. Training still waits for `MIN_PAIRS` (133) new pairs.
+the manual step. Training still waits for `min_pairs` (30 in `config/lora.yaml`) new pairs.
 
 ### 6. Recorded eval gate (factory-66)
 
@@ -425,11 +427,11 @@ Promotion switches :8000 to the fused copy. It uses the shared helpers in
 3. Stops any candidate server. It records the model :8000 serves now in
    `$KB_MEMORY_ROOT/reports/lora-serving-state.json` (`base_model` on
    the first switch, `previous_model` every time).
-4. Backs up the plist, then sets the `com.example.rapidmlx` model argument
-   to the fused directory. Any `--adapter-path` is dropped;
-   `--no-spec-decode` and `--context-length 262144` are kept.
+4. Backs up the plist, then sets the configured LaunchAgent's model argument
+   (`serve_launchagent_label`) to the fused directory. Any `--adapter-path` is dropped;
+   `--no-spec-decode` and the plist's `--context-length` (else `serve_context_length`) are kept.
 5. Reloads the service:
-   - runs `launchctl bootout gui/$UID/com.example.rapidmlx`;
+   - runs `launchctl bootout` on the configured label;
    - waits until `launchctl print` shows it gone (`BOOTOUT_WAIT_S`, default 30);
    - runs `launchctl bootstrap gui/$UID "$PLIST"`, retrying up to 3 times.
 6. Waits for `/v1/models` (`SERVER_TIMEOUT_S`, default 900). It then checks
@@ -445,7 +447,7 @@ Promotion switches :8000 to the fused copy. It uses the shared helpers in
 One command puts :8000 back on the base model and stops any candidate server:
 
 ```bash
-# Base model (what :8000 served before the first promotion; default qwen3.6-35b-4bit)
+# Base model (what :8000 served before the first promotion; default: serve_model in config/lora.yaml)
 bash ops/tuning/rollback-adapter.sh
 
 # The model :8000 served before the last switch
@@ -467,12 +469,45 @@ If any step fails, the previous plist is restored and reloaded. If the
 candidate wouldn't stop, :8000 is still restored, but the script exits
 non-zero and says so.
 
+## Base model and settings
+
+No model id lives in the LoRA code. `factory/tuning/lora_config.py` reads:
+
+| Setting | Where | Default |
+|---------|-------|---------|
+| base model | env `FACTORY_LORA_BASE_MODEL`, else `base_model` in `config/lora.yaml`, else `model` of the `rapid-mlx-local` endpoint in `config/model-endpoints.yaml` | the endpoint's model |
+| pair gate (`min_pairs`) | `min_pairs` in `config/lora.yaml` | 30 |
+| server aliases | `base_aliases` in `config/lora.yaml` | none |
+| LaunchAgent serving `:8000`, its base model argument, and the candidate's context window | `serve_launchagent_label`, `serve_model`, `serve_context_length` in `config/lora.yaml` | see the file |
+| Interpreter for `mlx_lm` (train / fuse / generate, architecture check) | `trainer_python` in `config/lora.yaml` (env `FACTORY_LORA_TRAINER_PYTHON`) | `~/.venvs/factory-lora/bin/python` |
+
+**To swap the base model:** change `model:` for `rapid-mlx-local` in `config/model-endpoints.yaml` (and
+serve that model on `:8000`). The value must be a Hugging Face repo id (`org/name`) or a local
+directory, because `mlx_lm` loads it; if the server uses a short alias, put the repo id in `base_model`
+in `config/lora.yaml`. If the new model is served by a different LaunchAgent (or under a different
+model argument), also change `serve_launchagent_label` / `serve_model` there. A missing or alias-only base stops the run with a message naming the setting.
+
+- Adapters are written to `<adapters dir>/<base slug>/adapter-YYYYMMDD-N` (slug of the base id, e.g.
+  `mlx-community--inkling-2-mini-4bit`), so adapters for different bases never mix. Ids stay unique
+  across bases. Adapters from before this change sit flat in `<adapters dir>/`; their base is read from
+  their `lora_config.yaml`.
+- Each adapter records its base (`lora_config.yaml` `model`). `fuse`, `--eval-only` and
+  `promote-adapter.sh` (`base-ok`) refuse an adapter whose base is not the live one.
+- `lora-serving-state.json` records the real base as `base_model_id` (each weekly run and every
+  promotion). `base_model` there stays the model argument rollback serves.
+- Before training, the run skips with a clear message when `:8000` serves a different model than the
+  configured base, or when the installed `mlx_lm` has no module for the base's `model_type`.
+- The GPU fit estimate reads the base's `config.json` (MoE with or without a shared expert, or
+  dense). If it is missing or incomplete the fit check fails closed (no training) instead of using
+  another model's numbers.
+- `python -m factory.tuning.job config` prints the resolved settings; `--dry-run` shows them too.
+
 ## Configuration
 
 | Parameter | Default | Description |
 |-----------|---------|-------------|
 | `qwen_lora` | `off` | Feature flag (must be `on` to run) |
-| `MIN_PAIRS` | 133 | Minimum new pairs to trigger training |
+| `min_pairs` (`MIN_PAIRS`) | 30 | Minimum new pairs to trigger training (`config/lora.yaml`) |
 | `PROMOTION_MARGIN` / `FACTORY_LORA_PROMOTION_MARGIN` | 0.05 | Clear win required on held-out set |
 | `LORA_RANK` | 16 | LoRA rank |
 | `LORA_ITERS` | 100 | Training iterations |

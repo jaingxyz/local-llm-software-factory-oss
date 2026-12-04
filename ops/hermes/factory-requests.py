@@ -146,7 +146,9 @@ def busy_reason():
             continue
         if re.search(r"/factory-job\.sh ", l) and "factory-wait-for-idle-then" not in l:
             return "factory-job.sh running"
-        if "strands_session.py" in l or re.search(r"(^|/)agy( |$)", l):
+        # A bare interactive `agy` (a person's TUI session) is not a factory engine; factory runs
+        # always pass arguments (agy -p ...), so only an agy with arguments counts as busy.
+        if "strands_session.py" in l or re.search(r"(^|/)agy\s+\S", l):
             return "local engine running"
         if re.search(r"factory-runners/(unstall-chain\S*\.sh|req-)", l):
             return "detached runner process alive"

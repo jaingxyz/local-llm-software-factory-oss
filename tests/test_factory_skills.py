@@ -433,7 +433,7 @@ def _reachable(url):
 
 def test_real_pinned_release_installs_validates_and_routes(tmp_path):
     """Fetches the release pinned in config/factory-skills.lock into a blank HOME and checks it end to end.
-    Opt-in (FACTORY_NETWORK_TESTS=1) so merge gates never depend on the network; also skipped when the (private)
+    Opt-in (FACTORY_NETWORK_TESTS=1) so merge gates never depend on the network; also skipped when the
     repository is not reachable from this machine. Run it whenever the lock changes."""
     if os.environ.get("FACTORY_NETWORK_TESTS") != "1":
         pytest.skip("opt-in network test: set FACTORY_NETWORK_TESTS=1")
@@ -441,7 +441,7 @@ def test_real_pinned_release_installs_validates_and_routes(tmp_path):
     if not _reachable(v["repo"]):
         pytest.skip("skills repository not reachable from here")
     home, env = _install_env(tmp_path)
-    # blank HOME for the factory's own state, but keep the developer's git/GitHub credentials so a private repo can be cloned
+    # blank HOME for the factory's own state, but keep the developer's git/GitHub credentials so the pin can be cloned
     real = Path(os.environ.get("HOME", "~")).expanduser()
     if (real / ".gitconfig").is_file():
         env["GIT_CONFIG_GLOBAL"] = str(real / ".gitconfig")
@@ -479,7 +479,7 @@ def test_real_pinned_release_installs_validates_and_routes(tmp_path):
 
 def test_oss_export_references_the_pinned_repo_and_does_not_copy_the_skills():
     doc = (REPO / "docs" / "design" / "skills-hub-and-spoke.md").read_text()
-    assert "config/factory-skills.lock" in doc and "OSS export" in doc and "private" in doc
+    assert "config/factory-skills.lock" in doc and "OSS export" in doc and "public" in doc
     assert LOCK.is_file() and not (REPO / "skills").exists()
     r = subprocess.run(["git", "-C", str(REPO), "check-ignore", "-q", "config/factory-skills.lock"], capture_output=True)
     assert r.returncode == 1  # the lock is tracked, so the export carries it

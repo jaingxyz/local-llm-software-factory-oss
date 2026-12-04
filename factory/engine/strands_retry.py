@@ -11,7 +11,7 @@ repeated.
 Policy (per model call):
   1. up to ``max_retries`` (3) retries with 2s / 4s / 8s backoff;
   2. still failing -> health-check ``http://127.0.0.1:8000/v1/models`` and, if it
-     is down, ``launchctl kickstart -k gui/<uid>/com.example.rapidmlx`` at most
+     is down, ``launchctl kickstart -k gui/<uid>/<serve_launchagent_label>`` at most
      ONCE per session, then one more resume attempt;
   3. still failing -> the exception propagates (the round fails as before).
 Non-transient errors are never retried. A successful call resets the counter.
@@ -20,7 +20,7 @@ Env knobs (same names as the host overlay ~/.hermes/python-overlays/factory_host
   FACTORY_ENGINE_RETRY_MAX     retries per call (default 3, clamped 0..5)
   FACTORY_MLX_ALLOW_RESTART    0/false/no/off disables the LaunchAgent restart
   FACTORY_MLX_HEALTH_URL       default http://127.0.0.1:8000/v1/models (loopback only)
-  FACTORY_MLX_LAUNCHAGENT      default com.example.rapidmlx
+  FACTORY_MLX_LAUNCHAGENT      default: serve_launchagent_label in config/lora.yaml
 """
 from __future__ import annotations
 
@@ -28,10 +28,30 @@ import os
 import subprocess
 import sys
 import time
-from typing import Any, Callable
+from typing import Any, Callable, Optional
 
 DEFAULT_HEALTH_URL = "http://127.0.0.1:8000/v1/models"
-DEFAULT_LAUNCHAGENT = "com.example.rapidmlx"
+
+
+def default_launchagent() -> str:
+    """The LaunchAgent that serves :8000 (config/lora.yaml, else the Inkling agent)."""
+    try:
+        from factory.tuning import lora_config
+
+        label = (lora_config.load_config().get("serve_launchagent_label") or "").strip()
+        if label:
+            return label
+    except Exception:  # noqa: BLE001 -- config missing: the live host's agent
+        pass
+    return "com.example.rapidmlx-inkling"
+
+
+def __getattr__(name: str):
+    if name == "DEFAULT_LAUNCHAGENT":
+        return default_launchagent()
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
 DEFAULT_MAX_RETRIES = 3
 
 _TRANSIENT_MARKERS = (
@@ -99,8 +119,9 @@ def health_check(url: str = DEFAULT_HEALTH_URL, timeout: float = 5.0) -> bool:
         return False
 
 
-def restart_launchagent(label: str = DEFAULT_LAUNCHAGENT) -> int:
+def restart_launchagent(label: Optional[str] = None) -> int:
     """``launchctl kickstart -k gui/<uid>/<label>``. Returns the exit code (-1 on error)."""
+    label = label or default_launchagent()
     try:
         return subprocess.call(["launchctl", "kickstart", "-k", f"gui/{os.getuid()}/{label}"],
                                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
@@ -147,7 +168,7 @@ class TransientRetryHook:
         self.sleep = sleep
         url = _loopback_health_url()
         self.health = health or (lambda: health_check(url))
-        label = os.environ.get("FACTORY_MLX_LAUNCHAGENT") or DEFAULT_LAUNCHAGENT
+        label = os.environ.get("FACTORY_MLX_LAUNCHAGENT") or default_launchagent()
         self.restart = restart or (lambda: restart_launchagent(label))
         if allow_restart is None:
             allow_restart = os.environ.get("FACTORY_MLX_ALLOW_RESTART", "1").strip().lower() not in (

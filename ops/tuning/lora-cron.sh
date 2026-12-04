@@ -112,8 +112,18 @@ fi
 
 # Verify mlx_lm imports in the chosen venv before attempting training
 # (the dry-run reports it instead of stopping).
-if [ "$DRY_RUN" = 0 ] && ! "$GARVIS_VENV_PYTHON" -c "import mlx_lm" >/dev/null 2>&1; then
-    echo "Skipped: mlx_lm module not importable in $GARVIS_VENV_PYTHON (required for QLoRA fine-tuning)"
+# mlx_lm lives in trainer_python when set (a dedicated venv); otherwise the job interpreter.
+if TRAINER_PY="$("$GARVIS_VENV_PYTHON" -m factory.tuning.job config get trainer_python)"; then
+    TRAINER_PY="${TRAINER_PY:-$GARVIS_VENV_PYTHON}"
+elif [ "$DRY_RUN" = 1 ]; then
+    echo "warning: trainer_python is missing or unusable; dry-run will report it" >&2
+    TRAINER_PY="$GARVIS_VENV_PYTHON"
+else
+    echo "Skipped: trainer_python is missing or unusable (config/lora.yaml)"
+    exit 0
+fi
+if [ "$DRY_RUN" = 0 ] && ! "$TRAINER_PY" -c "import mlx_lm" >/dev/null 2>&1; then
+    echo "Skipped: mlx_lm module not importable in $TRAINER_PY (trainer_python / required for QLoRA fine-tuning)"
     exit 0
 fi
 

@@ -37,7 +37,7 @@ from tests.test_qwen_lora import (  # noqa: E402
     mock_factory_report,
 )
 from factory.runner import lora_pause, memory_degrade  # noqa: E402
-from factory.tuning import gpu_fit  # noqa: E402
+from factory.tuning import gpu_fit, lora_config  # noqa: E402
 from factory.tuning import job as jmod  # noqa: E402
 
 __all__ = ["mock_factory_report"]  # autouse fixture re-used from test_qwen_lora
@@ -157,7 +157,7 @@ def test_written_yaml_has_explicit_max_seq_length_and_default_rung(tmp_path):
     assert cfg["max_seq_length"] == 768  # never mlx_lm's implicit 2048
     assert cfg["batch_size"] == 1 and cfg["num_layers"] == 4
     assert cfg["grad_checkpoint"] is True and cfg["lora_parameters"]["rank"] == 16
-    on_disk = yaml.safe_load((jmod.ADAPTERS_DIR / rep.adapter_id / "lora_config.yaml").read_text())
+    on_disk = yaml.safe_load((lora_config.adapters_root(jmod.ADAPTERS_DIR, "mlx-community/Qwen3.6-35B-A3B-4bit") / rep.adapter_id / "lora_config.yaml").read_text())
     assert on_disk["max_seq_length"] == 768
     assert any("Trained with r0-default" in d for d in rep.details)
 
@@ -309,7 +309,7 @@ def test_8000_never_sent_kill_or_unload(tmp_path, monkeypatch):
     for c in cmds:
         flat = " ".join(map(str, c))
         assert c[0] not in ("kill", "pkill", "killall", "launchctl", "rapid-mlx"), flat
-        assert "unload" not in flat and "bootout" not in flat and jmod.MAIN_LABEL not in flat, flat
+        assert "unload" not in flat and "bootout" not in flat and jmod.main_label() not in flat, flat
 
 
 # ---------------------------------------------------------------------------
@@ -797,12 +797,12 @@ EID = "adapter-20261127-1"
 
 
 def trained_adapter(tmp_path, aid=EID, weights=True):
-    d = tmp_path / "adapters" / aid
+    d = tmp_path / "adapters" / lora_config.base_slug("mlx-community/Qwen3.6-35B-A3B-4bit") / aid
     d.mkdir(parents=True, exist_ok=True)
     if weights:
         (d / "adapters.safetensors").write_text("w")
     (d / "lora_config.yaml").write_text(yaml.safe_dump({
-        "model": jmod.BASE_MODEL, "num_layers": 4, "batch_size": 1, "max_seq_length": 768,
+        "model": "mlx-community/Qwen3.6-35B-A3B-4bit", "num_layers": 4, "batch_size": 1, "max_seq_length": 768,
         "iters": 100, "lora_parameters": {"rank": 16}}))
     return d
 
