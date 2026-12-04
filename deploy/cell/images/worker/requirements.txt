@@ -5,4 +5,4 @@
 strands-agents[openai]==1.61.1
 strands-agents-tools==0.8.9
 openai==2.54.0
-pyyaml==6.0.3
+pyyaml==6.0.4
