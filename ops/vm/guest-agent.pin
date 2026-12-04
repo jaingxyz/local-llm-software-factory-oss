@@ -1,0 +1,11 @@
+# Pinned official Tart guest agent release (https://github.com/cirruslabs/tart-guest-agent/releases).
+# ops/vm/build-guest-agent-iso.sh and ops/vm/guest/install-guest-agent.sh both refuse to run unless the
+# downloaded archive's SHA-256 equals `sha256` below. Change these values only through a card, after checking
+# the hash against the release's published checksums.txt.
+#
+# Source (factory-101 r2): the release's published checksums.txt kept in the reference host's read-only
+# provisioning handoff (vm-provisioning-20261108/bootstrap/downloads); that release is 0.15.0.
+# `version` is the release tag given to `gh release download`.
+version=v0.15.0
+asset=tart-guest-agent-darwin-all.tar.gz
+sha256=eb47f402f18e742a8ea96344115ca776179f9c4c67494bc0c46a10a68db280b7

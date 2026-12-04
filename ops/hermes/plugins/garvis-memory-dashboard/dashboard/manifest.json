@@ -1,0 +1,14 @@
+{
+  "name": "garvis-memory",
+  "label": "Garvis memory",
+  "description": "Read-only view of the garvis memory KB: provider status, counts, recent writes, recalls, refusals and search (local only)",
+  "icon": "Database",
+  "version": "0.1.0",
+  "tab": {
+    "path": "/garvis-memory",
+    "position": "after:factory-metrics"
+  },
+  "entry": "dist/index.js",
+  "css": "dist/style.css",
+  "api": "plugin_api.py"
+}

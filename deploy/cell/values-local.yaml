@@ -1,0 +1,15 @@
+# Local image values for the cell (factory-46c-s8).  Helm-style values kept
+# beside the Kustomize base so a future Chart.yaml can read the same locals.
+# Local build only: no registry, nothing is pushed.  Keep in sync with
+# kustomization.yaml `images:` and factory/cell/images.py.
+images:
+  worker:
+    repository: factory-cell-worker
+    tag: local
+    pullPolicy: Never
+    dockerfile: deploy/cell/images/worker/Dockerfile
+  stubModel:
+    repository: factory-stub-model
+    tag: local
+    pullPolicy: Never
+    dockerfile: deploy/cell/images/stub-model/Dockerfile

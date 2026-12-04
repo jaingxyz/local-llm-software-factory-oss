@@ -1,0 +1,7 @@
+id: canary-03-palindrome
+title: Add palindrome check function
+data_class: O
+base_branch: main
+spec: |
+  Create palindrome.py with a function `is_palindrome(s: str) -> bool` returning True if s == s[::-1], False otherwise.
+  Create test_palindrome.py with a pytest test `test_is_palindrome()` verifying `is_palindrome("racecar") is True` and `is_palindrome("hello") is False`.

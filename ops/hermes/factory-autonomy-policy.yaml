@@ -1,0 +1,44 @@
+# Standing factory autonomy policy (factory-57). Repo copy of the policy part of
+# ~/.hermes/config/factory-autonomy-policy.yaml (host-only overlays such as the
+# stall watchdog and Strands compaction stay in the host file).
+# Enforced by code, not by this file:
+#   notify_gaurav_only_for -> factory/autonomy_policy.py (REASONS; a test keeps them equal)
+#   auto_merge / guest_tests -> factory/autonomy_guest.py, ops/hermes/factory-job.sh,
+#                               factory/kanban/cards.py, ops/hermes/factory-merge-pr.sh
+# See docs/autonomy-policy.md for rollback.
+version: 1
+source: t-ref/t-ref
+auto_merge:
+  when:
+    reviewer: claude
+    verdict: APPROVE
+    host_suite: pass
+    guest_suite: pass_when_relevant
+auto_advance: true
+guest_tests:
+  when_relevant: true
+  vm: factory-isolated-macos
+  mode: headless
+  isolation: discard-only-net-fd
+  notes: >
+    Relevant for toolchain, guest-agent, VM, or tart-exec changes, and whenever
+    a card or PR says "Guest suite: required". Use tart exec only. No NAT,
+    shares, clipboard, audio, USB, VNC, or copied credentials.
+notify_gaurav_only_for:
+  - new_spend
+  - security_or_isolation_changes
+  - round_cap_reached
+  - test_regressions
+  - queue_stalled
+  - factory_stalled   # factory-86: escalation / escalation-resolved (factory/runner/stall_escalate.py)
+repo_code_changes: factory_card_or_pr_not_straight_onto_main
+config_changes: backup_required
+suppress_events_unless_category_matches:
+  - started
+  - committed
+  - review
+  - queued
+  - done
+  - dreaming-done
+  - batch-finished
+  - auto-fixed        # factory-80: Hermes fixed it itself (e.g. auto round-cap raise); never pings

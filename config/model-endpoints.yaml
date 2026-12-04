@@ -1,0 +1,32 @@
+# Model endpoint registry (plan v3 strangler step S1).
+# Single source of truth for model endpoints used by factory and Hermes.
+MODEL_ENDPOINT: rapid-mlx-local
+
+endpoints:
+  rapid-mlx-local:
+    base_url: http://127.0.0.1:8000/v1
+    # Tracks the model the host serves on :8000 (factory.model.served.resolve_served_model).
+    model: mlx-community/Inkling-2-Mini-4bit
+    api_key_env: null
+    # factory-103: the window the reference host serves (`rapid-mlx serve ... --context-length 131072`).
+    # The model supports 262144, but on a 64 GB M1 Max the 128K window leaves KV/prefill headroom for one
+    # local agent plus the rest of the host (docs/oom-guard.md); Hermes is capped to the same value
+    # (factory.engine.hermes_context_cap). ops/setup/launchagents.sh --with-rapidmlx serves this value.
+    context_limit: 131072
+    local: true
+    supports:
+      - chat
+      - stream
+      - tools
+
+  # factory-40: a fused LoRA candidate, served only while the LoRA job
+  # evaluates it (ops/tuning, factory.tuning.serve_candidate).  Never the
+  # active MODEL_ENDPOINT.  The model id is read from /v1/models at eval time.
+  lora-candidate:
+    base_url: http://127.0.0.1:8001/v1
+    model: lora-candidate
+    api_key_env: null
+    context_limit: 262144
+    local: true
+    supports:
+      - chat

@@ -1,0 +1,11 @@
+{
+  "card_id": "trial-001-ok",
+  "data_class": "O",
+  "title": "Add helper function in math_utils",
+  "spec": "Add a simple add(a, b) function to math_utils.py",
+  "returncode": 0,
+  "tokens": 420,
+  "cost_usd": 0.0042,
+  "stdout": "{\"status\": \"ok\", \"tokens\": 420, \"cost_usd\": 0.0042, \"result\": \"Task completed: added add(a, b) in math_utils.py\"}",
+  "stderr": ""
+}

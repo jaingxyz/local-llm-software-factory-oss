@@ -1,0 +1,39 @@
+#!/bin/bash
+# ops/git-hooks/pre-commit — Block backup files from being committed.
+# factory-78: backup files (*.bak*, *.orig, *.moved-*) belong in ~/.hermes/backups/,
+# not in the repository tree. This hook prevents them from being staged/committed.
+#
+# Install (one-file, no live install.sh needed):
+#   hooks="$(git rev-parse --git-path hooks)"; mkdir -p "$hooks"
+#   [ -f "$hooks/pre-commit" ] && cp -p "$hooks/pre-commit" ~/.hermes/backups/pre-commit.$(date +%Y%m%d-%H%M%S)
+#   cp ops/git-hooks/pre-commit "$hooks/pre-commit" && chmod +x "$hooks/pre-commit"
+# (or: ops/install.sh --with-git-hooks, which backs up a different existing hook to its $BACKUP_DIR;
+#  the hook is opt-in because .git/hooks is shared by every worktree — install only after main stops
+#  tracking backup files, or commits on branches that still track them are blocked.)
+set -euo pipefail
+
+# Same text as BACKUP_PATTERNS in tests/test_no_backup_files_tracked.py and BAK_RE in ops/hermes/factory-job.sh
+# (tests/test_no_backup_files_tracked.py checks all three stay identical).
+BACKUP_PATTERNS='(\.bak([^a-zA-Z0-9][^/]*)?$|\.orig$|\.moved-[^/]*$)'
+
+if git diff --cached --name-only --diff-filter=ACMR | grep -qE "$BACKUP_PATTERNS"; then
+  echo "ERROR: Backup files are blocked from being committed (factory-78)."
+  echo "Backup files (*.bak*, *.orig, *.moved-*) belong in ~/.hermes/backups/, not in the repo."
+  echo ""
+  echo "Staged files matching backup patterns:"
+  git diff --cached --name-only --diff-filter=ACMR | grep -E "$BACKUP_PATTERNS" || true
+  echo ""
+  echo "To fix: remove them from the index with 'git rm --cached <file>'"
+  echo "and move useful copies to ~/.hermes/backups/ instead."
+  exit 1
+fi
+
+# Also check for already-tracked backup files that are still in the tree
+if git ls-files | grep -qE "$BACKUP_PATTERNS"; then
+  echo "ERROR: The repository still tracks backup files (factory-78)."
+  echo "Run 'git rm --cached' on these files and commit the removal:"
+  git ls-files | grep -E "$BACKUP_PATTERNS" || true
+  exit 1
+fi
+
+exit 0

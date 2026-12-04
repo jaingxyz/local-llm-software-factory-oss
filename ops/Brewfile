@@ -1,0 +1,7 @@
+# Homebrew dependencies for local-llm-software-factory
+brew "colima"
+brew "docker"
+brew "docker-compose"
+brew "gh"
+brew "git"
+brew "python@3.14"

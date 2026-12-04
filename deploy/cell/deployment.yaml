@@ -1,0 +1,45 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: factory-cell-controller
+  namespace: factory
+  labels:
+    app: factory-cell-controller
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: factory-cell-controller
+  template:
+    metadata:
+      labels:
+        app: factory-cell-controller
+    spec:
+      containers:
+        - name: factory-cell-controller
+          image: factory-cell-controller:stub
+          ports:
+            - containerPort: 8080
+              name: http
+          # Scale-to-zero: set replicas to 0 to drain all workers.
+          # The controller's scale_to_zero() maps to:
+          #   kubectl scale deployment/factory-cell-controller --replicas=0
+          # Re-scale with:
+          #   kubectl scale deployment/factory-cell-controller --replicas=1
+          # GPU node-pool scheduling is handled by factory-46e (not merged).
+          resources:
+            requests:
+              memory: "128Mi"
+              cpu: "100m"
+            limits:
+              memory: "512Mi"
+              cpu: "500m"
+          env:
+            - name: FACTORY_CELL_NAMESPACE
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.namespace
+            - name: FACTORY_CELL_REPLICAS
+              value: "1"
+            # GPU path: factory-46e will add a nodeSelector / affinity
+            # for NVIDIA GPU nodes.  This stub has none.

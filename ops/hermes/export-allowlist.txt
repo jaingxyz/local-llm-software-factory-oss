@@ -1,0 +1,45 @@
+# ops/hermes/export-allowlist.txt — leaf keys of ~/.hermes/config.yaml whose values are
+# safe to copy into ops/hermes/config.example.yaml (factory-77).
+#
+# One key name per line. export-config.sh refuses to export (exit 1) if the live config
+# has a leaf key that is not listed here and is not redacted anyway, and it prints the
+# key's path (never its value). Before adding a key, check that its value can never be
+# secret. Keys with secret words in their name (key, token, secret, password, auth, ...)
+# and anything under env/environment/headers are always REDACTED, whatever this file says.
+# Values under listed keys are still scanned and REDACTED if they look like a secret.
+
+# model / providers
+provider
+default
+base_url
+api
+name
+default_model
+models
+model
+context_length
+max_tokens
+temperature
+timeout
+# mcp_servers/<name>
+command
+args
+enabled
+cwd
+url
+transport
+# database / agent / terminal
+journal_mode
+max_turns
+verbose
+backend
+container_memory
+container_disk
+container_persistent
+lifetime_seconds
+# telemetry
+send
+offer_version
+# plugins / kanban
+_config_version
+auto_decompose

@@ -1,0 +1,8 @@
+=== Mon Nov  2 23:08:04 PST 2026 card=demo engine=strands round=1 mode=build
+cardsize=44.6
+ok
+stalled
+WATCHDOG stall detected exit 4 Mon Nov  2 23:28:06 PST 2026
+Terminated: 15
+exception=<APIError> | event loop cycle failed
+Session error: EventLoopException('The model ran out of memory during generation. Free up memory or choose a smaller model.')

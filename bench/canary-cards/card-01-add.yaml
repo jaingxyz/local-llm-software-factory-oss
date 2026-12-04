@@ -1,0 +1,7 @@
+id: canary-01-add
+title: Add math add function
+data_class: O
+base_branch: main
+spec: |
+  Create math_utils.py with a function `add(a: int, b: int) -> int` that returns a + b.
+  Create test_math_utils.py with a pytest test `test_add()` verifying that `add(2, 3) == 5` and `add(-1, 1) == 0`.

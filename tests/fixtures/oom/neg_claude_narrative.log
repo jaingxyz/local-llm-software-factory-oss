@@ -1,0 +1,7 @@
+=== Tue Nov  3 00:01:00 PST 2026 card=demo engine=claude round=2 mode=build
+ENGINE START engine=claude Tue Nov  3 00:01:05 PST 2026
+Built the classifier. Context: round 1 (strands) ran out of memory itself, was stall-killed by the watchdog.
+The r1 log ends with Session error: EventLoopException('The model ran out of memory during generation.')
+Rapid-MLX returned 500 Internal Server Error: the model ran out of memory
+libc++abi: terminating ... kIOGPUCommandBufferCallbackErrorOutOfMemory (quoted from the fixture)
+ENGINE EXIT 1 Tue Nov  3 00:30:00 PST 2026

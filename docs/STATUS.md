@@ -1,0 +1,27 @@
+# Factory status
+- 2026-10-24 00:05 PT: S0 guardrails scaffold. Flags all OFF, $0 caps. Backup: ~/factory-backups/20261024-000354 (read-only).
+- Queued Hermes tasks (start after bench): ~/.hermes/handoffs/tasks/factory-*.md via ~/.hermes/handoffs/run-factory-after-bench.sh
+- Nothing reads these files yet; pipeline behavior unchanged.
+- ~~2026-10-24 08:30 PT: S0 baseline table — claimed 4 slots / 47.38 GiB~~ RETRACTED 2026-10-24 16:23 PT: no measurement was made and the cited files did not exist.
+- 2026-10-24 16:23 PT — S0 baselines — TASK DONE (grok-reviewed, pending Claude re-review): measured with bench/s0-slots.py, raw bench/results/s0-slots-20261024-155644.jsonl, table docs/baselines/s0-memory-slots.md. RAM 64 GiB confirmed. Peak used GiB 32K: N1 39.3, N2 44.6, N3 51.4, N4 58.2; 64K: N1 45.5, N2 56.8. No swap growth. Aggregate decode flat (~52-63 tok/s at 32K, ~40 at 64K); per-agent at N=2 is 47-49% of N=1. Recommended slots: 1. 64K N=3/N=4 skipped: projected ~65/~74 GiB from the drifted ~40 GiB idle (~60 GiB for N=3 from a fresh idle) — over the 56 GiB headroom rule either way.
+- S1b (commit ee1fc23; line moved here from the S0 commit d788c30, which it did not belong to): factory/breaker, flag circuit_breaker stays off; proposed docs/s1b-pipeline-integration.patch not applied. The original "81/81" claim was unverified at the time.
+- 2026-10-24 PT — Claude-review fixes: S1b breaker (commit 1e7fa5e) and S0 bench/doc (commit 8332314). Test suite: 101 passed at those commits; 103 passed after round-1 review fixes (Hermes-bundled python3.14, pytest -q). All factory flags unchanged, $0 caps unchanged.
+- DECISION 2026-10-24 17:43 PDT (the maintainer): class-P (local-only) cards may be code-reviewed by Claude via the local Claude CLI. Class-P coding stays local; review routes to Claude; no Grok/local-Qwen review for class-P; if Claude is unavailable the card waits.
+- 2026-10-24 19:55 PDT — S0 guardrails (a-f) implemented:
+  (a) card-splitting planning rule + size estimator (factory/s0/cardsize.py, docs/card-splitting.md; advisory, module constants in code);
+  (b) escalate_after_one_round proposed flag (factory/s0/escalation.py; default off = 2 rounds);
+  (c) per-card Langfuse scores behind langfuse_scores flag with deterministic score IDs (trace_id:name), local spool fallback, loopback enforcement unless overridden (factory/s0/langfuse_scores.py);
+  (d) stall detection rule (15 min no commit/test progress) behind stall_detection flag off|shadow|on, StallTracker accepts initial head (factory/s0/stall.py);
+  (e) config/repos.yaml DRAFT class-P personal-data repos/paths awaiting the maintainer approval;
+  (f) kill switch wired into router (factory/s0/killswitch.py, factory/breaker/router.py; route + route_coding enforce local on kill, unreadable flag/caps file fails safe to killed, FACTORY_KILL_FILE env override, state/KILL in .gitignore); backup/restore drill script (scripts/backup_restore.sh) with installs/ excluded, directory boundary protections, and bundle errors shown; real ~/.hermes restore drill completed 2026-10-24 19:38 PDT into temp dir: verify ok, 701 MB archive in ~/factory-backups/20261024-193850-restore-drill.
+  Flags: kill_switch, stall_detection, escalate_after_one_round, langfuse_scores, circuit_breaker all off; $0 cost caps unchanged; engine remains strands (the maintainer decision, S3 decided default). Test suite: 127 passed.
+- 2026-10-25 15:20 PDT — S1 contract run + S1/S2 canary harness (factory-06-s1s2-canaries):
+  (1) Live S1 contract run executed once against Rapid-MLX (:8000) with raw output in bench/results/s1-contract-20261025-1516.txt (3 passed: models, completion, stream; 1 failed: tool call returned direct text); summary recorded in docs/s1-model-registry.md;
+  (2) check-hermes canary run on ~/.hermes/config.yaml exited 0 (matches DIRECT endpoint http://localhost:8000/v1);
+  (3) bench/s2_canary.py canary harness implemented with default --dry-run (fake runner, zero model calls), single local agent slot guard for --live (pgrep check refusing if agent running on 64 GB host), class-P refusal guard, throwaway git repo creation, and per-card JSONL output;
+  (4) 5 tiny class-O fixture cards in bench/canary-cards/ (pure function + test, acceptance pytest passes);
+  (5) test_s2_canary.py (10 tests) verifying dry-run end-to-end, JSONL schema, class-P refusal, and --live agent detection refusal;
+  (6) docs/s2-coding-engine.md §5 updated with exact canary commands. Flags unchanged (all off); no dependencies added; test suite: 185 passed.
+- 2026-10-26 05:10 PDT — S0/L0 approved flags enabled (the maintainer approval 2026-10-26): stall_detection: off -> on, langfuse_scores: off -> on, learning_log: off -> on; all other flags unchanged (kill_switch off, circuit_breaker off, grok_interim_review off, escalate_after_one_round off, engine strands, antigravity off, decider/controller/cloud_cell off, model_registry off, claude_rereview_queue on); cost caps $0 unchanged. Test suite: 328 passed.
+- 2026-11-05 PT — factory-56a: personal-memory adapter flag `off`, KB sweep flag `off`, `memory_provider: builtin` (the maintainer approved). Factory build/ship no longer depends on the external KB; factory-job path uses builtin memory provider and never imports or requires the personal agent.
+- factory-56b: personal-agent names scrubbed from the factory; flags renamed to `personal_memory: off`, `kb_sweep: off`, `memory_provider: builtin` (values `builtin|kb`). Hermes/personal-agent-owned ops still in this repo are listed in `ops/hermes/HERMES-OWNED.md`.

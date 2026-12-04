@@ -1,0 +1,13 @@
+name: garvis-memory
+label: Garvis memory
+kind: standalone
+version: 0.1.0
+author: local-llm-software-factory
+description: >
+  Dashboard-only plugin (factory-93): a read-only "Garvis memory" tab at /garvis-memory
+  showing the garvis memory provider's status, KB counts by kind / source / trust,
+  recent writes, recalls per session, refused writes, and a local search over the KB.
+  It registers no tools and no hooks; its API (dashboard/plugin_api.py) only reads the
+  KB and the provider's activity journal, behind the dashboard's normal session auth.
+provides_tools: []
+provides_hooks: []

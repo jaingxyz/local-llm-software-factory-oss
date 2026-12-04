@@ -1,0 +1,11 @@
+{
+  "card_id": "trial-002-tests-fail",
+  "data_class": "O",
+  "title": "Refactor string parser",
+  "spec": "Update tokenizer logic in parser.py",
+  "returncode": 1,
+  "tokens": 510,
+  "cost_usd": 0.0051,
+  "stdout": "{\"status\": \"failed\", \"error\": \"pytest failed: 1 failure in test_parser.py\", \"tokens\": 510, \"cost_usd\": 0.0051}",
+  "stderr": "FAILED tests/test_parser.py::test_parse_tokens - AssertionError"
+}

@@ -1,0 +1,19 @@
+# repos.yaml — data classification (plan v3 §5.4).
+# Approved by the maintainer on 2026-10-26.
+# Class P = personal data: ONLY folders and databases holding the maintainer's non-code
+# personal data; every repo's code itself is class O (open to both hermes and agy).
+# These entries never leave the Mac; local engines only; no cloud/Antigravity.
+# Claude may review code diffs via local CLI but never KB/message content.
+version: 1
+status: approved          # the maintainer approved 2026-10-26
+approved_by: the maintainer
+approved_on: "2026-10-26"
+default_class: O
+class_p:
+  repos: []
+  paths: []
+visibility:
+  public: [garvis, example-messages-mcp, example-mail-mcp, example-calendar-mcp, example-messages-app]
+  private: [local-llm-software-factory, example-android, example-app]
+open_questions:
+  - Verify exact runtime-data dir names in the personal agent repo / example-messages-mcp / gmail / outlook repos (listed names are guesses; verify).

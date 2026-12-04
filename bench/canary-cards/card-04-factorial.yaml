@@ -1,0 +1,7 @@
+id: canary-04-factorial
+title: Add factorial function
+data_class: O
+base_branch: main
+spec: |
+  Create math_fact.py with a function `factorial(n: int) -> int` returning n! where factorial(0) == 1.
+  Create test_math_fact.py with a pytest test `test_factorial()` verifying `factorial(0) == 1` and `factorial(5) == 120`.

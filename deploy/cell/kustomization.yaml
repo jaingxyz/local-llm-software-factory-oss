@@ -1,0 +1,31 @@
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+
+namespace: factory
+
+labels:
+  - pairs:
+      app: factory-cell-controller
+      cell: stub
+    includeSelectors: true
+
+resources:
+  - deployment.yaml
+  - job-template.yaml
+
+# --- Overlays ---
+# Local stub overlay (default): no GPU, replicas=1.
+# Production overlay (factory-46e): GPU node-pool, replicas configurable.
+
+# --- Local images (factory-46c-s8) ---
+# Built locally by scripts/cell-images-build.sh and loaded into kind/k3d;
+# never pushed to a registry (imagePullPolicy: Never in job-template.yaml).
+# Keep in sync with values-local.yaml and factory/cell/images.py
+# (tests/test_cell_images.py enforces this).
+images:
+  - name: factory-cell-worker
+    newName: factory-cell-worker
+    newTag: local
+  - name: factory-stub-model
+    newName: factory-stub-model
+    newTag: local

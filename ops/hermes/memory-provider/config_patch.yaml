@@ -1,0 +1,20 @@
+# Proposed Hermes config patch for the garvis memory provider (S6/M4).
+#
+# Applied by ops/hermes/install-memory-provider.sh (one-line edit of
+# $HERMES_HOME/config.yaml, backed up first; see README.md for install/rollback).
+#
+# Hermes selects one external memory provider via `memory.provider`
+# (hermes-agent/agent/agent_init.py:1344; "builtin"/""/"none" mean the core
+# store, agent/memory_provider.py:44). The value must equal the plugin
+# directory name: $HERMES_HOME/plugins/garvis/. The built-in MEMORY.md /
+# USER.md (memory.memory_enabled / user_profile_enabled) stay on.
+#
+# The installer also writes GARVIS_FACTORY_ROOT / GARVIS_KB_ROOT /
+# GARVIS_FLAGS_PATH / GARVIS_EXTRA_SITE into $HERMES_HOME/.env (the gateway
+# loads it at startup). Factory flags are NOT changed.
+#
+# Rollback: install-memory-provider.sh uninstall (restores the pre-install
+# config when unchanged, else reverts this one line).
+
+memory:
+  provider: garvis

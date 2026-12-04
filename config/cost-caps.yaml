@@ -1,0 +1,18 @@
+# cost-caps.yaml — plan v3 §8. Default: $0 paid cloud. Raising any cap requires the maintainer's explicit approval.
+version: 1
+currency: USD
+kill_switch: off   # mirror of factory-flags.yaml; either file set to on => kill
+caps:
+  per_card:   { max_paid_usd: 0, max_wall_minutes: 45 }
+  per_day:    { max_paid_usd: 0 }
+  per_project: {}   # name: { budget_usd: 0, deadline: YYYY-MM-DD }
+paid_paths:          # all disabled
+  antigravity_ai_credits_overage: off
+  cloud_cell: off
+  managed_adapters: off   # spend switch for the S9 adapter layer; read by factory/adapters (factory-47a); enables no adapter by itself
+alarms_pct: [50, 80, 100]   # single digest message, no per-event notifications
+policy:
+  refuse_paid_step_exceeding_cap: true
+  quota_exhaustion_opens_breaker_never_enables_overage: true
+# Note: included-subscription CLIs (Claude review, Grok fallback, and factory builder Engine: claude via the token-file route) are not "paid cloud" per today's setup;
+# their per-card spend is unmeasured and gets baselined in Phase 0 before caps are set. Do not raise max_paid_usd to start those rounds.

@@ -1,0 +1,4 @@
+#!/usr/bin/env bash
+# Print CURRENT, canary/watch state, and recent log. Requires the factory checkout on PYTHONPATH. Uses FACTORY_PYTHON if set.
+set -euo pipefail
+exec "${FACTORY_PYTHON:-python3}" -m factory.learn.local_factory_skill status "$@"

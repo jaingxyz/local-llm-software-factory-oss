@@ -1,0 +1,47 @@
+=== Tue Nov  3 00:01:00 PST 2026 card=demo engine=strands round=1 mode=build
+ENGINE START engine=strands Tue Nov  3 00:01:05 PST 2026
+The OOM fixtures look like this:
+> Session error: EventLoopException('The model ran out of memory during generation.')
+- `APIError('The model ran out of memory')` from Rapid-MLX
+`libc++abi: ... kIOGPUCommandBufferCallbackErrorOutOfMemory`
+Round 1 ran out of memory, so I will keep the context small.
+tool: file_read tests/fixtures/oom/factory25_r3_stall.log
+Session error: EventLoopException('The model ran out of memory during generation. Free up memory or choose a smaller model.')
+tool: edit factory/x.py step 1
+tool: edit factory/x.py step 2
+tool: edit factory/x.py step 3
+tool: edit factory/x.py step 4
+tool: edit factory/x.py step 5
+tool: edit factory/x.py step 6
+tool: edit factory/x.py step 7
+tool: edit factory/x.py step 8
+tool: edit factory/x.py step 9
+tool: edit factory/x.py step 10
+tool: edit factory/x.py step 11
+tool: edit factory/x.py step 12
+tool: edit factory/x.py step 13
+tool: edit factory/x.py step 14
+tool: edit factory/x.py step 15
+tool: edit factory/x.py step 16
+tool: edit factory/x.py step 17
+tool: edit factory/x.py step 18
+tool: edit factory/x.py step 19
+tool: edit factory/x.py step 20
+tool: edit factory/x.py step 21
+tool: edit factory/x.py step 22
+tool: edit factory/x.py step 23
+tool: edit factory/x.py step 24
+tool: edit factory/x.py step 25
+tool: edit factory/x.py step 26
+tool: edit factory/x.py step 27
+tool: edit factory/x.py step 28
+tool: edit factory/x.py step 29
+tool: edit factory/x.py step 30
+tool: edit factory/x.py step 31
+tool: edit factory/x.py step 32
+tool: edit factory/x.py step 33
+tool: edit factory/x.py step 34
+tool: edit factory/x.py step 35
+exception=<APIError> | event loop cycle failed
+Session error: EventLoopException('Connection refused: http://localhost:8000/v1')
+ENGINE EXIT 1 Tue Nov  3 00:20:00 PST 2026

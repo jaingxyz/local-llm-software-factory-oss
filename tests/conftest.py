@@ -1,0 +1,174 @@
+"""Pytest configuration and test isolation fixtures."""
+from __future__ import annotations
+
+from datetime import datetime
+from pathlib import Path
+
+import pytest
+
+
+LIVE_DREAMING_MARKER = "live_dreaming_probes"
+
+
+def pytest_configure(config: pytest.Config) -> None:
+    config.addinivalue_line(
+        "markers",
+        f"{LIVE_DREAMING_MARKER}: opt out of the autouse fixture that pins the dreaming "
+        "clock outside 03:00-05:30 PT and stubs the live dreaming pgrep probe",
+    )
+
+
+@pytest.fixture(autouse=True)
+def _no_live_dreaming_probes(request: pytest.FixtureRequest,
+                             monkeypatch: pytest.MonkeyPatch) -> None:
+    """factory-125: keep the LoRA idle gate independent of the host clock/processes.
+
+    ``factory_busy_reason`` -> ``_is_dreaming_busy`` reads the wall clock
+    (``in_dreaming_window(None)``), runs a real ``pgrep`` when no runner is
+    given, and checks ``$HERMES_HOME/logs/dreaming-state/running.lock``.  Run
+    between 03:00 and 05:30 PT, every ``serve_candidate`` test was refused.
+
+    Only the *defaults* are pinned, so tests stay in control:
+    - ``in_dreaming_window(None)`` uses 12:00 PT; an explicit ``now`` passes through.
+    - ``_is_dreaming_running(None)`` (real pgrep) reports "not running"; a stub
+      runner passed by the test is still consulted.
+    - running.lock already lives under the tmp ``HERMES_HOME`` set by
+      ``isolate_factory_state``, so it is absent unless a test creates it.
+    Mark a test ``@pytest.mark.live_dreaming_probes`` to opt out.
+    Production code is untouched.
+    """
+    if request.node.get_closest_marker(LIVE_DREAMING_MARKER):
+        return
+    import factory.tuning.job as jmod
+
+    safe_now = datetime(2026, 11, 26, 12, 0, tzinfo=jmod.LA_TZ)
+    real_in_window = jmod.in_dreaming_window
+    real_running = jmod._is_dreaming_running
+
+    def in_window(now=None):
+        return real_in_window(safe_now if now is None else now)
+
+    def running(runner=None):
+        return False if runner is None else real_running(runner)
+
+    monkeypatch.setattr(jmod, "in_dreaming_window", in_window)
+    monkeypatch.setattr(jmod, "_is_dreaming_running", running)
+
+
+@pytest.fixture(autouse=True)
+def isolate_factory_state(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Ensure test runs never pollute the repository's real state/ directory."""
+    test_state_dir = tmp_path / "factory_test_state"
+    test_state_dir.mkdir(parents=True, exist_ok=True)
+    test_learn_dir = test_state_dir / "learn"
+    test_learn_dir.mkdir(parents=True, exist_ok=True)
+    test_stall_dir = test_state_dir / "stall"
+    test_stall_dir.mkdir(parents=True, exist_ok=True)
+    test_spool_path = test_state_dir / "langfuse-spool.jsonl"
+    engine_health_path = test_state_dir / "engine_health.json"
+    engine_health_path.write_text("{}")
+    breaker_events_path = test_state_dir / "breaker-events.jsonl"
+    outbox_path = test_state_dir / "notify-outbox.jsonl"
+    queue_path = test_state_dir / "rereview-queue.jsonl"
+    kill_path = test_state_dir / "KILL"
+
+    # Decisions / learning log
+    import factory.learn.decisions
+    monkeypatch.setattr(factory.learn.decisions, "_DEFAULT_STATE_DIR", str(test_learn_dir))
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path / "hermes"))
+    # factory-93: the garvis activity journal defaults under HERMES_HOME; never a real override
+    monkeypatch.delenv("GARVIS_ACTIVITY_LOG", raising=False)
+    # factory-59 token ledger / metrics files
+    monkeypatch.setenv("FACTORY_METRICS_STATE_DIR", str(test_state_dir))
+    # factory-92: never read the host's ~/.claude transcripts from tests
+    monkeypatch.setenv("FACTORY_METRICS_CLAUDE_PROJECTS", str(tmp_path / "no-claude-projects"))
+    # factory-98: the metrics LoRA view never reads the host KB or probes the live :8000 from tests
+    monkeypatch.setenv("FACTORY_METRICS_LORA_KB_ROOT", str(tmp_path / "no-lora-kb"))
+    monkeypatch.setenv("FACTORY_METRICS_LORA_PROBE_URL", "off")
+    monkeypatch.delenv("FACTORY_LORA_PROMOTION_MARGIN", raising=False)
+    for _v in ("FACTORY_TOKEN_PROXY_URL", "FACTORY_CARD", "FACTORY_ROUND"):
+        monkeypatch.delenv(_v, raising=False)
+
+    # Langfuse spool & network stubs
+    import factory.s0.langfuse_scores
+    monkeypatch.setattr(factory.s0.langfuse_scores, "SPOOL", str(test_spool_path))
+    monkeypatch.setattr(factory.s0.langfuse_scores, "_create_trace", lambda *a, **kw: True)
+    monkeypatch.setattr(factory.s0.langfuse_scores, "_post", lambda *a, **kw: True)
+
+    # Stall state
+    import factory.runner.stall
+    monkeypatch.setattr(factory.runner.stall, "_DEFAULT_STATE_DIR", str(test_stall_dir))
+    # factory-60: the host exports FACTORY_STALL_MINUTES=50 into rounds; tests use the repo default.
+    monkeypatch.delenv("FACTORY_STALL_MINUTES", raising=False)
+
+    # Breaker store & paths
+    import factory.breaker.store
+    monkeypatch.setattr(factory.breaker.store, "_STATE_DIR", str(test_state_dir))
+    monkeypatch.setattr(factory.breaker.store, "ENGINE_HEALTH_PATH", str(engine_health_path))
+    monkeypatch.setattr(factory.breaker.store, "BREAKER_EVENTS_PATH", str(breaker_events_path))
+
+    # Notifications & review queue
+    import factory.breaker.notifications
+    monkeypatch.setattr(factory.breaker.notifications, "_OUTBOX_PATH", str(outbox_path))
+    import factory.breaker.review
+    monkeypatch.setattr(factory.breaker.review, "_QUEUE_PATH", str(queue_path))
+
+    # Killswitch
+    import factory.s0.killswitch
+    monkeypatch.setattr(factory.s0.killswitch, "KILL_FILE", str(kill_path))
+    monkeypatch.setenv("FACTORY_KILL_FILE", str(kill_path))
+
+    # agy headless probe: never run the real agy binary from tests
+    import factory.runner.agy_probe
+    monkeypatch.setattr(
+        factory.runner.agy_probe, "probe",
+        lambda *a, **kw: factory.runner.agy_probe.ProbeResult(False, "stubbed in tests"),
+    )
+
+    # factory-62 parallel slots: shadow rows to tmp; never run the host memgate (missing => refuse)
+    import factory.kanban.parallel_slots
+    monkeypatch.setattr(factory.kanban.parallel_slots, "SHADOW_PATH",
+                        str(test_state_dir / "controller" / "shadow.jsonl"))
+    monkeypatch.setattr(factory.kanban.parallel_slots, "MEMGATE", str(tmp_path / "no-memgate.sh"))
+
+    # factory-52 decider model: never reach a real d3 endpoint (unreachable => heuristic);
+    # tests that exercise the model pass their own transport.
+    import factory.decider.model
+
+    def _no_decider_network(*_a, **_kw):
+        raise ConnectionRefusedError("decider model endpoint stubbed in tests")
+
+    monkeypatch.setattr(factory.decider.model, "_http_json", _no_decider_network)
+    monkeypatch.delenv("FACTORY_DECIDER_CONFIG", raising=False)
+
+    # factory-119: the builder profile install never asks the live :8000 which model it serves
+    # (unreachable => the 35B default); tests that exercise discovery pass their own fetch.
+    for _v in ("FACTORY_MODEL_ID", "FACTORY_MODEL_CONTEXT", "STRANDS_MODEL"):
+        monkeypatch.delenv(_v, raising=False)
+    import factory.runner.hermes_builder
+    monkeypatch.setattr(factory.runner.hermes_builder, "_fetch_served", lambda _url: [])
+    import factory.engine.strands_session
+    monkeypatch.setattr(factory.engine.strands_session, "_served_models", lambda _url: [])
+
+
+@pytest.fixture
+def baseline_flags_off(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    """Point every flag reader at a temp copy of the repo flags with the
+    opt-in flags (model_registry, circuit_breaker, qwen_lora) forced off.
+
+    Tests that exercise flag-OFF behaviour use this so they stay valid
+    whatever the committed production values are.
+    """
+    import yaml
+    import factory.flags
+    import factory.breaker.flags
+    import factory.model.registry
+
+    data = factory.flags.load_flags()
+    data.update({"model_registry": "off", "circuit_breaker": "off", "qwen_lora": "off"})
+    cfg = tmp_path / "factory-flags-baseline-off.yaml"
+    cfg.write_text(yaml.safe_dump(data))
+    monkeypatch.setattr(factory.flags, "FLAGS_PATH", str(cfg))
+    monkeypatch.setattr(factory.breaker.flags, "_CONFIG_PATH", str(cfg))
+    monkeypatch.setattr(factory.model.registry, "FLAGS_PATH", str(cfg))
+    return cfg

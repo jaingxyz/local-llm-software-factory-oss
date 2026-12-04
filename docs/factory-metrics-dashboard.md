@@ -1,0 +1,201 @@
+# Factory metrics tab in the Hermes dashboard (factory-58, factory-82, factory-89, factory-98)
+
+A **Factory metrics** tab next to Kanban at `http://127.0.0.1:9119/factory-metrics`.
+It shows live factory metrics computed only from local records. It is the live
+version of the 15 Nov 2026 snapshot.
+
+The page shows:
+
+- a headline and stat tiles (merged, in progress, held, queued, median round, tests)
+- charts for merges per week (Monday weeks, PT) and test growth (max passed per day)
+- a sortable, filterable card table: id, PR link, state, rounds, engine, verdict, hours to merge, merged time (PT), lines +/−
+- builder engines: rounds, reviewed, approved, approval rate, failed, median wall-clock
+- reviews by reviewer
+- interventions: empty/stalled/watchdog rounds, cap raises, human reruns, cloud-assist PRs
+- cost as run counts ($0 local / subscription / paid cloud; dollars only if a record exists)
+- models: serve.log tok/s and TTFT per model, OOM events, the 24 Oct S0 bench
+- **tokens per card and round** (factory-82): local Qwen vs Claude vs agy, builder vs reviewer, with efficiency tiles (tokens per merged card, tokens per approved round, approval rate, median hours to merge, local share of tokens). Rows rebuilt from job logs are marked "(backfilled)". See [token-ledger.md](token-ledger.md#tokens-view-and-backfill-factory-82)
+- factory-59 tokens and authorship survival
+- **Memory headroom (local MLX)** (factory-91): current headroom, available RAM, Metal headroom, free %, swap, in-flight and queued model requests, 24 h counts of queued / refused / OOM / DEGRADE events, pending rounds while the factory is paused for memory, and the latest events. As of now, not filtered by the time window. See [oom-guard.md](oom-guard.md#memory-admission-and-graceful-degrade-factory-91)
+- **LoRA (weekly QLoRA, :8000 serving)** (factory-98): see [LoRA section](#lora-section-factory-98). As of now, not filtered by the time window
+- a **Notes and gaps** list
+
+All times are America/Los_Angeles.
+
+## Time windows (factory-89)
+
+A **Time range** bar at the top filters the whole tab:
+
+- presets **Last 1h / 6h / 24h / 7d / 30d / All**
+- a custom **From / To** pair of date-time pickers (Pacific wall time) plus **Apply**
+
+The selection is stored in the page URL, so a view can be bookmarked or shared. Back and forward also work. Examples:
+
+- `/factory-metrics?range=24h`
+- `/factory-metrics?from=2026-11-20T09:00&to=2026-11-22T18:00`
+
+A **Showing:** line names the active window, for example "Last 24 hours: Nov 21, 2026 15:00 PST to Nov 22, 2026 15:00 PST". With no parameters, the tab shows all time, as before.
+
+What is filtered:
+
+| Figure | Counts when |
+|---|---|
+| rounds, approvals, empty/failed rounds, engines, reviews, round wall-clock, interventions, cost run counts, test growth | the round ended in the window (`.status` mtime; its start if it never ended) |
+| merged PRs/cards, lines, start-to-merge, rounds per merged card | the merge commit time is in the window |
+| tokens view (ledger + backfilled rows) | the row's `ts` is in the window (backfilled rows: the job log's mtime) |
+| human reruns, cap raises | the `req-*` / cap-raise backup file's mtime is in the window |
+| in progress / held / queued | always **as of now** (current state), whatever the window |
+| card table | only cards with a round or merge in the window; adds `rounds_in_window` and `merged_in_window`. `time_to_merge_h` and `rounds_per_card` still use all of the card's rounds (the whole history of a merge that landed in the window) |
+
+Windows are half-open `[from, to)`. An event exactly at `to` belongs to the next window. Some sources have no per-event times, so they stay all-time; a `window` gap says so. These are serve.log tok/s and TTFT, the S0 bench, OOM counts, the factory-59 token summary and authorship survival, and kanban counts.
+
+Windowed responses add two blocks:
+
+- `window`: `range`, `from`/`to` in PT ISO-8601, `from_utc`/`to_utc`, `timezone`, `label`, `granularity`
+- `series`: rounds, merges, approvals, failed rounds and tokens per **hour** for windows up to 48 h, per **day** up to about 13 months, otherwise per **week**. Buckets are Pacific time. The tab draws them as "Rounds per hour/day" and "Merges per hour/day" charts.
+
+### How it is computed
+
+On every refresh, the collector writes `state/metrics/factory-metrics-events.json` next to the snapshot. This file holds the per-event rows the snapshot came from: rounds with start/end times, merges with commit times, token rows with `ts`, and rerun/cap-raise times. A window is computed by `python -m factory.metrics.window --events <path> [--range R] [--from T] [--to T]`. It filters those rows and reruns the same `compute()` as the snapshot, so no log is re-parsed per request.
+
+The plugin API runs that command with the factory venv python. It caches each result per window until the events file changes. Windows that end "now" (presets, open-ended custom) are also recomputed after 60 s.
+
+## Pieces
+
+| Piece | Path |
+|---|---|
+| Collector (CLI + library) | `factory/metrics/collector.py` — `python -m factory.metrics.collector refresh [--print]` |
+| Snapshot it writes | `state/metrics/factory-metrics.json` (gitignored; `$FACTORY_METRICS_STATE_DIR` overrides `state/`) |
+| Incremental cache | `state/metrics/factory-metrics-cache.json`: parsed job files keyed by mtime+size, shortstat per merge sha, serve.log byte offset + inode + aggregates |
+| Dashboard plugin (source) | `ops/hermes/plugins/factory-metrics/` (`plugin.yaml`, `dashboard/manifest.json`, `dashboard/dist/index.js`, `dashboard/plugin_api.py`) |
+| Install helper | `ops/hermes/install-factory-metrics-plugin.sh` |
+
+The plugin follows the bundled Kanban plugin's shape:
+
+- `manifest.json` has `tab.path=/factory-metrics` and `position=after:kanban`.
+- The bundle calls `window.__HERMES_PLUGINS__.register("factory-metrics", …)` and only talks to its API through `__HERMES_PLUGIN_SDK__.fetchJSON`.
+- `plugin_api.py` exports a FastAPI `router`, which the host mounts at `/api/plugins/factory-metrics/`.
+
+`plugin_api.py` imports nothing from this repo, so it loads in the dashboard's own Python (cwd `/`). It only reads the snapshot JSON. When the snapshot is older than `refresh_after_s` (300 s) it starts **one** background `python -m factory.metrics.collector refresh` with the factory venv python. That run reads local files only and is throttled to one at a time, at least 30 s apart. This is the light local timer: the open page polls every 60 s.
+
+## Install and enable
+
+```sh
+cd ~/code/local-llm-software-factory
+ops/hermes/install-factory-metrics-plugin.sh install
+# copies the plugin to ~/.hermes/plugins/factory-metrics, writes factory-metrics.json there
+# (repo_dir, python, state_dir, snapshot_path), runs one collector refresh, then:
+#   hermes plugins enable factory-metrics
+launchctl kickstart -k gui/$(id -u)/com.example.hermes-dashboard   # reload the dashboard
+open http://127.0.0.1:9119/factory-metrics
+```
+
+`hermes plugins enable factory-metrics` adds the plugin to `plugins.enabled`. User plugins that are not listed there, or that are listed in `plugins.disabled`, get a 404 from the API. Use `--no-enable` to copy the files without enabling, and `--no-refresh` to skip the first collector run.
+
+Do not use `./.hermes/plugins` in a checkout. Project plugins are opt-in (`HERMES_ENABLE_PROJECT_PLUGINS`), and the host never imports their Python API.
+
+### Going live (factory-82 checklist, run while the factory is idle)
+
+1. `ops/hermes/install-factory-metrics-plugin.sh install` (idempotent; safe to re-run after every merge that changes the plugin).
+2. `launchctl kickstart -k gui/$(id -u)/com.example.hermes-dashboard`.
+3. Verify: `open http://127.0.0.1:9119/factory-metrics` renders. An unauthenticated `curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:9119/api/plugins/factory-metrics/snapshot` returns 401. The page itself (authenticated `fetchJSON`) shows data, and `state/metrics/factory-metrics.json` exists.
+4. `ops/hermes/install-token-proxy.sh install`, then `ops/hermes/install-token-proxy.sh status` shows `listening on 127.0.0.1:18000`.
+5. Copy the updated `ops/hermes/factory-job.sh` to `~/.hermes/bin` only when no job is running (backup + md5 + `bash -n`).
+6. Optional: route Hermes through the proxy (docs/token-ledger.md, "Hermes").
+
+After the next rounds, the Tokens section shows live (non-backfilled) local rows from the proxy and Claude rows from the CLI usage records.
+
+## Disable or remove
+
+```sh
+hermes plugins disable factory-metrics          # tab and API go away after a dashboard reload
+ops/hermes/install-factory-metrics-plugin.sh uninstall   # disable + remove ~/.hermes/plugins/factory-metrics
+```
+
+`uninstall` deletes the plugin directory only if this helper created it (marker file `.factory-metrics-installed`). The snapshot and cache under `state/metrics/` are left in place; delete them by hand if you want to.
+
+## Auth
+
+Plugin routes sit under `/api/`, so the dashboard's normal session auth applies:
+
+- loopback: the session token, which `fetchJSON` sends
+- gated bind: the session cookie and `/login`
+
+An unauthenticated call such as `curl http://127.0.0.1:9119/api/plugins/factory-metrics/snapshot` returns **401** `{"detail":"Unauthorized"}`. Nothing is added to `PUBLIC_API_PATHS`, and the plugin has no auth scheme of its own.
+
+API routes:
+
+- `GET /snapshot`: the all-time snapshot, plus `_served` (path, age, refresh state). Unchanged for existing callers.
+- `GET /snapshot?range=1h|6h|24h|7d|30d|all`: last N, ending now. `range=all` is the all-time snapshot.
+  - `range` with exactly one of `from`/`to` anchors the window at that time.
+- `GET /snapshot?from=<ISO8601>&to=<ISO8601>`: a custom window. Either end may be omitted.
+  - A time without an offset (`2026-11-22T09:00`) is America/Los_Angeles; `Z`/`+00:00` are honoured.
+  - In a hand-typed URL, write a `+` offset as `%2B` (`...T17:00:00%2B00:00`) or use `Z`. A bare `+` in a query string decodes to a space and gets a 400. The tab's own links are already encoded.
+- Bad input returns **400**. Examples: an unknown range, an unparseable time, `from` ≥ `to`, `range=all` with `from`/`to`, or `range` with both `from` and `to`.
+- `POST /refresh`: start a background refresh
+- `GET /health`
+
+## What it reads
+
+The collector only reads local records. It never contacts GitHub or any paid API.
+
+| Source | Used for |
+|---|---|
+| `~/.hermes/handoffs/jobs/<card>.rN.status` | state, engine, verdict, review route per round |
+| `…/<card>.rN.tests.log` | last pytest summary (test growth) |
+| `…/<card>.rN.prompt` mtime → `.status` mtime | round wall-clock |
+| `…/<card>.rN.review.md.<reviewer>` | reviewer fallback |
+| `…/req-*` | human-requested reruns |
+| `~/.hermes/handoffs/tasks/factory-*.md` / `.done` / `.failed` / `.hold` / `.hold-note` | queued / done / failed / held |
+| `…/*cap-raise*` backups | round-cap raises |
+| `~/.hermes/kanban/boards/software-factory/kanban.db` | board status counts (opened read-only, `mode=ro`) |
+| `git log --merges --first-parent main` and `git diff --shortstat <sha>^1 <sha>` | merges, PR numbers, lines, time to merge |
+| `/tmp/rapidmlx/serve.log` (`FACTORY_METRICS_SERVE_LOG`) | tok/s, TTFT, starts, OOM events per model; read incrementally from a byte offset |
+| `bench/results/s0-slots-*.jsonl` | 24 Oct S0 bench |
+| `$FACTORY_METRICS_HEALTH_LOG` (optional), `state/breaker-events.jsonl` | OOM and restart counts |
+| `state/metrics/token-summary.json`, `state/metrics/authorship-survival.json` | factory-59 contract (`factory/metrics/api.py`), read as files |
+| `state/engine-token-ledger.jsonl` (proxy + Claude/agy CLI rows) and `…/jobs/<card>.rN.log` `Session complete` lines, `<card>.rN.claude.json` (backfill) | `tokens.view`: per card/round/engine/role tokens and efficiency (`factory/metrics/tokens_view.py`) |
+| `state/metrics/github-prs.json` (optional) | cached PR additions/deletions; overrides shortstat. Never fetched by this code |
+
+**Gaps.** Any missing or unparseable source is listed under `gaps`, and its figures stay `null`; they are never estimated or zero-filled. Examples: no serve.log, no 27B/4B model in serve.log, no health log, no factory-59 files, git failure.
+
+**Metric definitions:**
+
+- Approval rate = APPROVE verdicts ÷ rounds that got any verdict. Empty, stalled and aborted rounds count toward `rounds` and `failed`, not the denominator.
+- First-round approval = cards whose r1 verdict was APPROVE ÷ cards with an r1 verdict.
+- Start-to-merge = earliest round prompt → merge commit time.
+- Engine classes:
+  - `local`: strands, hermes
+  - `subscription`: claude, agy
+  - `paid_cloud`: any engine or branch containing cloud, cursor, managed, gpu or codex
+
+**Serve-log rotation.** If serve.log's inode changes, or the file shrinks below the stored offset, parsing restarts at byte 0. Aggregates already collected are kept. Only whole lines are consumed, so a half-written last line is read on the next pass.
+
+## LoRA section (factory-98)
+
+`factory/metrics/lora_view.py` builds this section on each collector refresh. It is the `lora` block of the snapshot and of `factory-metrics-events.json`, and windowed views pass it through unchanged. It is read-only: nothing here trains, fuses, serves, promotes or rolls back. See [qwen-lora-tuning.md](qwen-lora-tuning.md).
+
+| Item | Source (`$KB` = `$KB_MEMORY_ROOT`, `$HH` = `$HERMES_HOME` or `~/.hermes`) |
+|---|---|
+| Serving state of :8000 | Recorded: `$KB/reports/lora-serving-state.json` `current_model`. Live: a loopback `GET http://127.0.0.1:8000/v1/models`, plus `ps -axo args` for the running `rapid-mlx serve … --port 8000`. Each is shown as the base model or a fused adapter id. If they disagree, both are shown with a `DISAGREE` note; nothing is guessed |
+| Training pairs vs the gate | `$KB/datasets/manifest.json` `new_since_last_training` / `last_training_at`. This is the same counter as `count_new_pairs` in `python -m factory.tuning.job`, compared with `MIN_PAIRS` (133). A missing manifest is a gap, not 0. No dataset file or pair text is opened |
+| Last / next weekly run | `$HH/cron/jobs.json`, job `16583f8854d4` (`qwen-lora-weekly`). Only id, name, enabled, state, schedule, `last_run_at`, `next_run_at` and `last_status` are read out. The job's `script`, `prompt` and env never are |
+| Training runs (status, duration) | `$HH/cron/output/16583f8854d4/*`, one file per run. Start = the `Run Time` header (else the file-name stamp); end = the file mtime. Prompt/script sections are skipped. A run that printed `SKIPPED — training failed`, or an OOM / Metal `Insufficient Memory` line, is **FAILED (training)** even when the wrapper exited 0 (for example the 26 Nov 2026 8:47 PM PT run). `$KB/reports/lora-*.md` and `$HH/handoffs/reports/*qwen-lora*` are listed as reports |
+| Candidate vs base eval | `$KB/reports/lora-evals/<adapter-id>.json`: benchmark and held-out scores, the margin, and whether the candidate would promote under `compute_promotion_decision` with `PROMOTION_MARGIN` (0.05) or `FACTORY_LORA_PROMOTION_MARGIN`. A missing score shows "gap", never 0. A missing benchmark means the job refuses promotion. A rolled-back adapter never would promote |
+| Promotion / rollback history | `$KB/reports/lora-promotion-state.json` (`promotions`, `rollbacks`, `l4_gate`) and `$HH/handoffs/reports/*l4-auto-rollback*` |
+| One-command rollback | `bash ops/tuning/rollback-adapter.sh`, shown as text to copy. The dashboard never runs it, and the plugin API has no route for it |
+
+Missing or unparseable sources go under `gaps` with a `lora_*` source, and their figures stay `null`. In displayed detail lines, the KB path is replaced by `$KB_MEMORY_ROOT` and the home directory by `~`. Overrides:
+
+- `FACTORY_METRICS_LORA_KB_ROOT`: the KB root for this view only.
+- `FACTORY_METRICS_LORA_PROBE_URL`: `off` disables the :8000 probe. Only loopback URLs are probed, with a 3 s timeout.
+
+## Manual or cron refresh
+
+```sh
+cd ~/code/local-llm-software-factory && ~/.venvs/factory/bin/python -m factory.metrics.collector refresh
+```
+
+A warm refresh (nothing changed) takes well under a second on the real records. A cold one takes about 2 s.
+
+While weekly LoRA training holds its pause (factory-99, `factory/runner/lora_pause.py`), `refresh` prints `refresh paused (LoRA training in progress …)`, exits 0 and leaves the snapshot alone. The page keeps serving the last snapshot. The next refresh after training ends runs as normal. The dashboard process is never stopped. See [qwen-lora-tuning.md](qwen-lora-tuning.md#fitting-beside-8000-factory-99).

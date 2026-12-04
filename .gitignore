@@ -1,0 +1,72 @@
+__pycache__/
+.pytest_cache/
+*.pyc
+# breaker runtime state (engine_health.json is committed as the empty initial state)
+state/*.jsonl
+state/*.tmp
+state/*.lock
+state/*.tmp.*
+state/KILL
+# factory-91 memory admission / pause runtime state
+state/memory-admission.json
+state/memory-pause.json
+state/memory-events.jsonl.1
+state/learn/
+state/stall/
+state/escalations/
+# factory-59 token ledger summaries / authorship-survival (raw JSONL covered by state/*.jsonl)
+state/metrics/
+# coding engine adapter output
+.factory/
+# personal memory / dreaming outputs must never be committed (card 37)
+garvis-memory/
+datasets/
+review-fix-*.jsonl
+# S7 controller shadow log (runtime output, factory-42b)
+state/controller/
+# factory-83b Hermes memory backfill: export snapshots, source backups, report (class P)
+state/memory/
+
+# factory-106: this checkout's own frontier CLI choice (python -m factory.runner.frontier_cli choose)
+config/frontier-cli.local.yaml
+config/.frontier-cli.local.yaml.part
+
+# Rust build artifacts
+controller/target/
+
+# Local pre-edit backups of Rust sources
+controller/src/*.rs.bak
+
+# Backup files — these belong in ~/.hermes/backups/, never in the repo tree
+# factory-78: git add -A must not stage *.bak*, *.orig, *.moved-* files
+# (*.bak or .bak + a non-alphanumeric suffix, so source names like foo.bakery.py stay visible)
+*.bak
+*.bak[!a-zA-Z0-9]*
+*.orig
+*.moved-*
+# factory-56a: round WIP diffs (e.g. .r5-wip.patch) must never be auto-committed
+.r*-wip.patch
+*.wip.patch
+*-wip.patch
+# factory-107: local debug/repro scratch files must never be auto-committed
+.f[0-9]*dbg
+.repro_*.py
+tests/test_zz_repro_*.py
+# factory-108: stray junk (tests/test_no_junk_files.py fails if any is tracked or unignored)
+.f*dbg
+-*
+*~
+*.rej
+*.sw[po]
+.DS_Store
+/*.tar
+/*.tar.gz
+/*.tgz
+/*.zip
+
+# factory-141: untracked standalone PR title/body artifacts written by the engine
+/PR_TITLE
+/PR_BODY.md
+
+# accidental factory-job commit-message scratch files
+.commit-msg.tmp

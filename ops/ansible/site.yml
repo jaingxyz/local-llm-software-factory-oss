@@ -1,0 +1,304 @@
+---
+# factory-25: minimal Ansible prototype for factory ops on macOS localhost.
+#
+# Covers:
+#   1. Homebrew packages from ops/Brewfile.
+#   2. Hermes scripts deployment (copy + chmod), matching ops/install.sh layout.
+#   3. LaunchAgent plist generation from templates (placeholder substitution via replace).
+#   4. Rapid-MLX and the chosen model's :8000 LaunchAgent (factory-132), the same
+#      way ops/setup/launchagents.sh --with-rapidmlx and docs/SETUP.md section 3 do.
+#
+# IMPORTANT: This playbook MUST be run with --check.
+#   ansible-playbook -i hosts site.yml --check [--diff]
+#
+# Do NOT run without --check on a live machine.
+
+# ── Check-mode guard ──────────────────────────────────────────────────────
+# Enforces --check at the playbook level. Override with --extra-vars
+# override_check_mode=1 if you really need to run without --check (not recommended).
+- name: Enforce check mode
+  hosts: localhost
+  vars:
+    override_check_mode: false
+  pre_tasks:
+    - name: Fail when not in check mode
+      ansible.builtin.fail:
+        msg: >-
+          This playbook MUST be run with --check.
+          Usage: ansible-playbook -i hosts site.yml --check [--diff]
+          To override (dangerous), use --extra-vars override_check_mode=1
+      when: not ansible_check_mode and not (override_check_mode | bool)
+
+# ── Brewfile packages ─────────────────────────────────────────────────────
+- name: Install Homebrew packages from Brewfile
+  hosts: localhost
+  vars:
+    brewfile: "{{ playbook_dir }}/../Brewfile"
+  tasks:
+    - name: Ensure Homebrew is available
+      ansible.builtin.command: brew --version
+      register: brew_version
+      changed_when: false
+      failed_when: false
+      ignore_errors: true
+      # Must run even in --check so we can fail early if brew is missing.
+      check_mode: false
+
+    - name: Fail if Homebrew is not installed
+      ansible.builtin.fail:
+        msg: >-
+          Homebrew is not installed. Install it first:
+          /bin/bash -c "$(/usr/bin/curl -fsSL https://raw.githubusercontent.com/Homebrew/install/HEAD/install.sh)"
+      when: brew_version is failed
+
+    - name: Read Brewfile packages
+      ansible.builtin.slurp:
+        src: "{{ brewfile }}"
+      register: brewfile_content
+
+    - name: Parse Brewfile package names
+      ansible.builtin.set_fact:
+        brew_packages: "{{ brewfile_content.content | b64decode | regex_findall('brew \"([^\"]+)\"') }}"
+
+    - name: Install Homebrew packages
+      community.general.homebrew:
+        name: "{{ brew_packages }}"
+        state: present
+        no_upgrade: true
+      when: brew_packages | length > 0
+
+# ── Hermes scripts (matching ops/install.sh layout) ───────────────────────
+# install.sh installs:
+#   ops/hermes/factory-job.sh       -> ~/.hermes/scripts/factory-job.sh
+#   ops/hermes/factory-merge-pr.sh  -> ~/.hermes/bin/factory-merge-pr.sh
+#   ops/hermes/factory-report.sh    -> ~/.hermes/bin/factory-report.sh
+#   (factory-kanban-sync.sh is not installed here: while kanban_claim_lane is off, factory-report.sh
+#    copies the maintained ops/hermes/factory-kanban-sync.sh into ~/.hermes/bin/ (factory-75))
+#   ops/hermes/factory-boot-recover.sh -> ~/.hermes/bin/factory-boot-recover.sh
+#   ops/hermes/new-round.sh         -> ~/.hermes/bin/new-round.sh
+#   ops/hermes/new-round.sh         -> ~/.hermes/scripts/new-round.sh
+# (factory-kanban-orchestrator.sh lives in scripts/ at repo root, not in ops/hermes/)
+- name: Deploy Hermes scripts
+  hosts: localhost
+  vars:
+    hermes_dir: "{{ ansible_env.HOME }}/.hermes"
+    scripts_dir: "{{ hermes_dir }}/scripts"
+    bin_dir: "{{ hermes_dir }}/bin"
+  tasks:
+    - name: Create destination directories
+      ansible.builtin.file:
+        path: "{{ item }}"
+        state: directory
+        mode: '0755'
+      loop:
+        - "{{ scripts_dir }}"
+        - "{{ bin_dir }}"
+
+    # Scripts that go into ~/.hermes/scripts/ (factory-job.sh, new-round.sh)
+    - name: Deploy scripts to scripts/
+      ansible.builtin.copy:
+        src: "{{ playbook_dir }}/../hermes/{{ item }}"
+        dest: "{{ scripts_dir }}/{{ item }}"
+        mode: '0755'
+        backup: true
+      loop:
+        - factory-job.sh
+        - new-round.sh
+
+    # Scripts that go into ~/.hermes/bin/ (merge-pr, report, boot-recover, new-round)
+    - name: Deploy scripts to bin/
+      ansible.builtin.copy:
+        src: "{{ playbook_dir }}/../hermes/{{ item }}"
+        dest: "{{ bin_dir }}/{{ item }}"
+        mode: '0755'
+        backup: true
+      loop:
+        - factory-merge-pr.sh
+        - factory-report.sh
+        - factory-boot-recover.sh
+        - new-round.sh
+
+# ── LaunchAgent plists ────────────────────────────────────────────────────
+# The templates use @PLACEHOLDER@ style (not Jinja). We use `copy` with
+# `content` from `lookup('file', ...)` + `replace()` instead of the
+# `template` module, because the templates are designed for
+# launchagents.sh's text.replace() substitution, not Jinja rendering.
+#
+# factory-boot-recover is generated here; the chosen model's :8000 Rapid-MLX
+# agent has its own play below. rapidmlx-chotu (needs the single
+# :8001 endpoint parsed from base_url in config/model-endpoints.yaml, plus
+# serve_args safety checks) and factory-page (needs serve.py discovery under
+# ~/.hermes or the repo) are intentionally left out; see
+# docs/ansible-evaluation.md "LaunchAgents not covered by the prototype".
+- name: Generate LaunchAgent plists from templates
+  hosts: localhost
+  vars:
+    la_dir: "{{ ansible_env.HOME }}/Library/LaunchAgents"
+    templates_dir: "{{ playbook_dir }}/../setup/launchagents"
+  tasks:
+    - name: Create LaunchAgents directory
+      ansible.builtin.file:
+        path: "{{ la_dir }}"
+        state: directory
+        mode: '0755'
+
+    - name: Generate factory-boot-recover LaunchAgent
+      ansible.builtin.copy:
+        content: "{{ lookup('file', templates_dir + '/com.example.factory-boot-recover.plist.template') | replace('@HOME@', ansible_env.HOME) }}"
+        dest: "{{ la_dir }}/com.example.factory-boot-recover.plist"
+        mode: '0644'
+        backup: true
+
+# ── Rapid-MLX and the chosen model's LaunchAgent (factory-132) ────────────
+# Mirrors ops/setup/launchagents.sh --with-rapidmlx (factory-131) and the
+# install steps in docs/SETUP.md sections 3 and 3.2:
+#   - chosen model: FACTORY_MODEL_ID / FACTORY_MODEL_CONTEXT from the env
+#     (both from the env when either is set), else ~/.hermes/factory-model.env,
+#     else the single config/model-endpoints.yaml endpoint on :8000
+#     (MODEL_ENDPOINTS overrides the path, as in the helper);
+#   - an id containing "inkling" picks Inkling 2 Mini: Rapid-MLX 1.1.3 in
+#     ~/.rapid-mlx-1.1.3, launcher ~/.local/bin/rapid-mlx-inkling, label
+#     com.example.rapidmlx-inkling; anything else picks Qwen: Rapid-MLX 0.15.7
+#     in ~/.rapid-mlx, launcher ~/.local/bin/rapid-mlx, label com.example.rapidmlx;
+#   - context: the chosen context when numeric, else 65536 for Inkling, else
+#     the :8000 endpoint's context_limit; a missing or unsafe model/context
+#     stops the play instead of guessing.
+# Only the chosen model's plist path is ever written, and only when it does
+# not exist yet (copy force: false); another model's plist is never touched.
+# Nothing is loaded with launchctl here: run ops/setup/launchagents.sh or
+# bootstrap the agent by hand after an apply.
+- name: Install Rapid-MLX and the chosen model's LaunchAgent
+  hosts: localhost
+  vars:
+    la_dir: "{{ ansible_env.HOME }}/Library/LaunchAgents"
+    local_bin: "{{ ansible_env.HOME }}/.local/bin"
+    model_env_file: "{{ ansible_env.HOME }}/.hermes/factory-model.env"
+    env_model_id: "{{ lookup('env', 'FACTORY_MODEL_ID') | trim }}"
+    env_model_ctx: "{{ lookup('env', 'FACTORY_MODEL_CONTEXT') | trim }}"
+    model_endpoints_file: "{{ lookup('env', 'MODEL_ENDPOINTS') or (playbook_dir + '/../../config/model-endpoints.yaml') }}"
+    model_endpoints: "{{ lookup('file', model_endpoints_file) | from_yaml }}"
+    rapidmlx_template: "{{ lookup('file', playbook_dir + '/../setup/launchagents/rapidmlx.plist.template') }}"
+    rapidmlx_python: /opt/homebrew/bin/python3.12
+    rapidmlx_port: 8000
+    safe_arg_re: '^[A-Za-z0-9._:/=@+,-]+$'
+    rapidmlx_services:
+      qwen:
+        label: com.example.rapidmlx
+        launcher: rapid-mlx
+        log_file: serve.log
+        venv: .rapid-mlx
+        version: 0.15.7
+        default_context: ''
+      inkling:
+        label: com.example.rapidmlx-inkling
+        launcher: rapid-mlx-inkling
+        log_file: serve-inkling.log
+        venv: .rapid-mlx-1.1.3
+        version: 1.1.3
+        default_context: '65536'
+  tasks:
+    - name: Read the installer's model choice file, if any
+      ansible.builtin.slurp:
+        src: "{{ model_env_file }}"
+      register: model_env
+      failed_when: false
+
+    - name: Decode the model choice file
+      ansible.builtin.set_fact:
+        model_env_text: "{{ (model_env.content | b64decode) if model_env.content is defined else '' }}"
+
+    - name: Parse FACTORY_MODEL_ID / FACTORY_MODEL_CONTEXT from the choice file
+      ansible.builtin.set_fact:
+        file_model_id: >-
+          {{ ((model_env_text | regex_findall('(?m)^[ \t]*FACTORY_MODEL_ID=(.*)$')) or [''])[-1].strip().strip('"' ~ "'") }}
+        file_model_ctx: >-
+          {{ ((model_env_text | regex_findall('(?m)^[ \t]*FACTORY_MODEL_CONTEXT=(.*)$')) or [''])[-1].strip().strip('"' ~ "'") }}
+
+    - name: Pick the chosen model (env first, then the choice file; both values from one source)
+      ansible.builtin.set_fact:
+        chosen_model_id: "{{ env_model_id if (env_model_id or env_model_ctx) else file_model_id }}"
+        chosen_model_ctx: "{{ env_model_ctx if (env_model_id or env_model_ctx) else file_model_ctx }}"
+
+    - name: Pick the chosen model's Rapid-MLX service and the single :8000 endpoint
+      ansible.builtin.set_fact:
+        rapidmlx: "{{ rapidmlx_services['inkling' if 'inkling' in (chosen_model_id | string | lower) else 'qwen'] }}"
+        main_endpoints: >-
+          {%- set ns = namespace(hits=[]) -%}
+          {%- for ep in ((model_endpoints | default({}, true)).endpoints | default({}, true)).values() -%}
+          {%- if ep is mapping and (ep.base_url | default('') | string | urlsplit('port')) == rapidmlx_port -%}
+          {%- set ns.hits = ns.hits + [ep] -%}
+          {%- endif -%}
+          {%- endfor -%}
+          {{ ns.hits }}
+
+    - name: Resolve the served model id and context length
+      ansible.builtin.set_fact:
+        rapidmlx_model: >-
+          {{ (chosen_model_id or ((main_endpoints[0].model | default('', true)) if main_endpoints | length == 1 else '')) | string }}
+        rapidmlx_context: >-
+          {{ (chosen_model_ctx if (chosen_model_ctx | string).isdigit()
+              else (rapidmlx.default_context
+                    or ((main_endpoints[0].context_limit | default('', true)) if main_endpoints | length == 1 else ''))) | string }}
+
+    - name: Refuse a missing or unsafe model id or context (never guessed)
+      ansible.builtin.assert:
+        that:
+          - rapidmlx_model | string | length > 0
+          - rapidmlx_model | string is match(safe_arg_re)
+          - (rapidmlx_context | string).isdigit()
+        fail_msg: >-
+          Chosen model and context are missing or contain unsupported characters; set
+          FACTORY_MODEL_ID and FACTORY_MODEL_CONTEXT or fix the :8000 endpoint in
+          config/model-endpoints.yaml.
+
+    - name: Render the chosen model's LaunchAgent
+      ansible.builtin.set_fact:
+        rapidmlx_plist: >-
+          {{ rapidmlx_template
+             | replace('@HOME@', ansible_env.HOME)
+             | replace('@LABEL@', rapidmlx.label)
+             | replace('@PORT@', rapidmlx_port | string)
+             | replace('@LAUNCHER@', rapidmlx.launcher)
+             | replace('@LOG_FILE@', rapidmlx.log_file)
+             | replace('@SERVE_ARGS@', [rapidmlx_model | string, '--port', rapidmlx_port | string, '--no-spec-decode',
+                                        '--context-length', rapidmlx_context | string] | join(' ')) }}
+
+    - name: Refuse a plist with an unfilled placeholder
+      ansible.builtin.assert:
+        that:
+          - rapidmlx_plist is not search('@[A-Z_]+@')
+
+    - name: Ensure Homebrew python@3.12 for the Rapid-MLX venv
+      community.general.homebrew:
+        name: python@3.12
+        state: present
+        no_upgrade: true
+
+    - name: Install the chosen Rapid-MLX version into its own venv
+      ansible.builtin.pip:
+        name: "rapid-mlx=={{ rapidmlx.version }}"
+        virtualenv: "{{ ansible_env.HOME }}/{{ rapidmlx.venv }}"
+        virtualenv_command: "{{ rapidmlx_python }} -m venv"
+
+    - name: Create ~/.local/bin and the LaunchAgents directory
+      ansible.builtin.file:
+        path: "{{ item }}"
+        state: directory
+        mode: '0755'
+      loop:
+        - "{{ local_bin }}"
+        - "{{ la_dir }}"
+
+    - name: Link the chosen model's launcher (ln -sf, as in docs/SETUP.md)
+      ansible.builtin.file:
+        src: "{{ ansible_env.HOME }}/{{ rapidmlx.venv }}/bin/rapid-mlx"
+        dest: "{{ local_bin }}/{{ rapidmlx.launcher }}"
+        state: link
+        force: true
+
+    - name: Write the chosen model's LaunchAgent only when it is missing
+      ansible.builtin.copy:
+        content: "{{ rapidmlx_plist }}\n"
+        dest: "{{ la_dir }}/{{ rapidmlx.label }}.plist"
+        mode: '0644'
+        force: false

@@ -1,0 +1,9 @@
+#!/usr/bin/env bash
+# Roll back the local-factory skill.
+# Uses the factory checkout and ~/.venvs/factory/bin/python (or FACTORY_PYTHON /
+# FACTORY_ROOT). Does not call system python3.
+set -euo pipefail
+# shellcheck source=_factory_env.sh
+. "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/_factory_env.sh"
+_factory_load
+exec "$PY" -m factory.learn.local_factory_skill rollback "$@"

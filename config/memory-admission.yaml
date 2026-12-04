@@ -1,0 +1,43 @@
+# factory-91 memory admission control (docs/oom-guard.md "Memory admission and graceful degrade").
+# Read by factory/runner/memory_admission.py (token proxy :18000) and factory/runner/memory_degrade.py
+# (factory-job.sh gate, orchestrator tick). Missing file/keys => the defaults in memory_admission.DEFAULTS.
+# On/off: flags memory_admission (off|shadow|on) and memory_degrade (off|on) in config/factory-flags.yaml.
+
+# Per-request estimate: (prompt tokens + max new tokens) x kv_bytes_per_token, plus margin_mb.
+# qwen3.6-35b-4bit (hybrid attention: 10 full-attention layers x 2 KV heads x 256 dims x K+V x fp16
+# = ~20 KiB/token) rounded up for prefill activations. Override per model under models:.
+kv_bytes_per_token: 32768
+margin_mb: 1536
+default_max_tokens: 4096      # when a request sets no max_tokens
+models:
+  qwen3.6-35b-4bit:
+    kv_bytes_per_token: 32768
+
+# Single-flight: requests estimated at >= big_request_tokens run one at a time (FIFO); smaller ones
+# pass whenever they fit.
+big_request_tokens: 8192
+
+# Bounded wait before a request that does not fit is refused with 503 "busy: low memory".
+queue_timeout_s: 300
+poll_interval_s: 2.0
+# An admitted request reserves its full estimate until a probe can see its prefill (this long after
+# admission); after that only its not-yet-generated output share stays reserved, so the probe and the
+# reservation do not count the same KV memory twice.
+reservation_settle_s: 30
+
+# Headroom floor: refuse/queue while memory_pressure free% is below this, or swap use is above
+# max_swap_mb (0 = ignore swap).
+min_free_pct: 5
+max_swap_mb: 16384
+
+# Factory pause (memory_degrade): pause new rounds after memory stays short for pause_after_s
+# with a refusal or OOM in the last event_window_s; resume once headroom >= resume_headroom_mb.
+pause_after_s: 600
+event_window_s: 900
+resume_headroom_mb: 8192
+gate_wait_s: 300              # factory-job.sh waits this long on a paused factory before deferring
+gate_interval_s: 30
+
+# Round-level degrade (scope.run_hermes): fresh sessions after an OOM, per round.
+max_degrades: 2
+headroom_wait_s: 600          # wait for headroom before each fresh session

@@ -1,0 +1,128 @@
+# Worker Job template (factory-46c-s8): one card harness round per Job.
+#
+# Pod layout:
+#   - factory-stub-model  native sidecar (initContainers + restartPolicy:
+#                         Always, k8s >= 1.29) serving an OpenAI-compatible
+#                         stub on 127.0.0.1:8000.  The harness only calls
+#                         loopback model URLs, so the model must share the
+#                         pod network namespace.  factory-46e swaps this for
+#                         vLLM on a GPU node pool.
+#   - factory-cell-job    worker image; runs factory/engine/strands_session.py
+#                         on CARD_WORKDIR with CARD_PROMPT_FILE.
+#
+# Images are local-only (built by scripts/cell-images-build.sh, loaded into
+# kind/k3d) and imagePullPolicy is Never, so nothing is pulled from or pushed
+# to any registry.  Image names/tags are pinned in kustomization.yaml
+# `images:` and values-local.yaml.
+#
+# The Job stays suspended (`suspend: true`); it runs only after someone
+# unsuspends it on a local cluster.  Default args are `--dry-run` (validate
+# args + model config, no model calls) against the smoke prompt below.
+# The /work volume is an emptyDir: a real round mounts the card worktree
+# there instead.  Never mount personal data (class P) or a KB into this pod.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: factory-cell-job-prompt
+  namespace: factory
+  labels:
+    app: factory-cell-controller
+    type: batch-job
+data:
+  prompt.md: |
+    factory-46c stub smoke prompt. Reply "pong". No personal data here.
+---
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: factory-cell-job
+  namespace: factory
+  labels:
+    app: factory-cell-controller
+    type: batch-job
+spec:
+  suspend: true
+  backoffLimit: 0
+  activeDeadlineSeconds: 3600
+  ttlSecondsAfterFinished: 600
+  template:
+    metadata:
+      labels:
+        app: factory-cell-controller
+        type: batch-job
+    spec:
+      restartPolicy: Never
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        seccompProfile:
+          type: RuntimeDefault
+      initContainers:
+        - name: factory-stub-model
+          image: factory-stub-model:local
+          imagePullPolicy: Never
+          restartPolicy: Always
+          env:
+            - name: STUB_MODEL_HOST
+              value: "127.0.0.1"
+            - name: STUB_MODEL_PORT
+              value: "8000"
+          # Probes exec inside the container: the stub binds loopback only,
+          # so a kubelet httpGet to the pod IP would never succeed.
+          startupProbe:
+            exec:
+              command:
+                - python
+                - -c
+                - "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/healthz', timeout=2)"
+            periodSeconds: 1
+            failureThreshold: 30
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          resources:
+            requests:
+              memory: "32Mi"
+              cpu: "10m"
+            limits:
+              memory: "128Mi"
+              cpu: "100m"
+      containers:
+        - name: factory-cell-job
+          image: factory-cell-worker:local
+          imagePullPolicy: Never
+          args: ["--dry-run"]
+          env:
+            - name: CARD_WORKDIR
+              value: /work
+            - name: CARD_PROMPT_FILE
+              value: /prompt/prompt.md
+            - name: STUB_MODEL_WAIT
+              value: "30"
+            - name: FACTORY_DATA_CLASS
+              value: "O"
+          volumeMounts:
+            - name: work
+              mountPath: /work
+            - name: prompt
+              mountPath: /prompt
+              readOnly: true
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
+          resources:
+            requests:
+              memory: "256Mi"
+              cpu: "100m"
+            limits:
+              memory: "1Gi"
+              cpu: "1"
+      volumes:
+        - name: work
+          emptyDir: {}
+        - name: prompt
+          configMap:
+            name: factory-cell-job-prompt

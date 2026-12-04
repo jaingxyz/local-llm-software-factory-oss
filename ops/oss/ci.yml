@@ -1,0 +1,29 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  non-live-tests:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install deps
+        run: pip install -r requirements.txt -r requirements-dev.txt
+      # Live, VM and model-server tests skip themselves unless their opt-in
+      # env vars are set, so the default run is the non-live suite.
+      - name: Non-live tests
+        run: python -m pytest -q -p no:cacheprovider tests

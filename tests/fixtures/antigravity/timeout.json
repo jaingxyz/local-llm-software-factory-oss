@@ -1,0 +1,11 @@
+{
+  "card_id": "trial-003-timeout",
+  "data_class": "O",
+  "title": "Compute intensive matrix multiplication",
+  "spec": "Run large matrix benchmark",
+  "returncode": 124,
+  "tokens": null,
+  "cost_usd": 0.0,
+  "stdout": "",
+  "stderr": "Command timed out after wall-clock limit 2700s"
+}

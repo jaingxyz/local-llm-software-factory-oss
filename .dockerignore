@@ -1,0 +1,12 @@
+# Allowlist build context for deploy/cell/images/* (factory-46c-s8).
+# Everything is excluded unless re-included below, so personal data
+# (class P), state/, KB/memory outputs, .git and secrets never reach an image.
+*
+!factory/
+!config/factory-flags.yaml
+!config/model-endpoints.yaml
+!config/cost-caps.yaml
+!deploy/cell/images/
+**/__pycache__
+**/*.pyc
+**/.pytest_cache

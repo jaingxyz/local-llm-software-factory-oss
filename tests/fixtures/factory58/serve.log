@@ -1,0 +1,10 @@
+INFO:rapid_mlx.model_auto_config:Resolved alias profile for 'qwen3.6-35b-4bit' → tool_call_parser=qwen3_coder_xml, reasoning_parser=qwen3, is_hybrid=True, supports_spec_decode=False, suffix_tier=unknown, pflash_tier=verified, turboquant_tier=k8v4_verified
+INFO:rapid_mlx.server:Model 'mlx-community/Qwen3.6-35B-A3B-4bit' auto-downgraded to the text-only lane because the optional vision runtime is not installed. Pass --mllm to request the vision lane explicitly, or --no-mllm to select text-only serving explicitly.
+INFO:rapid_mlx.routes.chat:Chat completion: 2 tokens in 0.46s (4.4 tok/s)
+INFO:rapid_mlx.routes.chat:Chat completion (stream): 61 tokens in 3.34s (18.3 tok/s)
+INFO:rapid_mlx.routes.chat:Chat completion (stream): 75 tokens in 1.72s (43.7 tok/s)
+INFO:rapid_mlx.engine_core:[stream_outputs] 76e5a627-790 first token after 0.4s
+INFO:rapid_mlx.engine_core:[stream_outputs] chatcmpl-f8e first token after 2.6s
+ERROR:rapid_mlx.scheduler:Error in batch generation step: [METAL] Command buffer execution failed: Insufficient Memory (00000008:kIOGPUCommandBufferCallbackErrorOutOfMemory).
+RuntimeError: [METAL] Command buffer execution failed: Insufficient Memory (00000008:kIOGPUCommandBufferCallbackErrorOutOfMemory).
+INFO:rapid_mlx.routes.chat:Chat completion (stream): 61 tokens in 3.34s (18.3 tok/s)

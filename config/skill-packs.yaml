@@ -1,0 +1,27 @@
+# Factory skills (docs/design/skills-hub-and-spoke.md). Installed copy: ~/.hermes/config/skill-packs.yaml
+# (wins over this file; ops/install.sh creates it only when absent). FACTORY_SKILL_PACKS=off switches
+# everything off for one run.
+skill_packs: on            # on | off   off => no skill text in any prompt
+chooser: hermes            # hermes | rules   hermes = the local model picks spokes once per card and the
+                           # choice + reasons are recorded; rules = deterministic only. Rules are always the fallback.
+chooser_timeout_sec: 30    # one small request to the local model server (loopback only); on timeout, rules decide
+max_spokes: 2              # spokes per card, on top of the always-on hub
+hub_max_tokens: 450        # ceilings below are checked by tests/test_factory_skills.py (chars/3.6, conservative)
+spoke_max_tokens: 900
+builder_max_tokens: 2100   # local builder: hub + spokes
+claude_builder_max_tokens: 6000
+reviewer_max_tokens: 6000
+context_share: 0.04        # never more than this share of the served model's context window
+# Per-skill switches; a missing skill is on. The hub is always loaded when skill_packs is on and it is on.
+skills:
+  factory-hub: on
+  factory-ui-web: on
+  factory-mobile: on
+  factory-security-build: on
+  factory-python: on
+  factory-rust: on
+  factory-ops: on
+  factory-debugging: on
+  factory-review-core: on
+  factory-diff-security: on
+  factory-ui-review: on

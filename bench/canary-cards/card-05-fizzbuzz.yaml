@@ -1,0 +1,7 @@
+id: canary-05-fizzbuzz
+title: Add fizzbuzz function
+data_class: O
+base_branch: main
+spec: |
+  Create fb.py with a function `fizzbuzz(n: int) -> str` returning "FizzBuzz" if n is divisible by 3 and 5, "Fizz" if divisible by 3, "Buzz" if divisible by 5, or str(n) otherwise.
+  Create test_fb.py with a pytest test `test_fizzbuzz()` verifying `fizzbuzz(15) == "FizzBuzz"`, `fizzbuzz(9) == "Fizz"`, `fizzbuzz(10) == "Buzz"`, and `fizzbuzz(7) == "7"`.

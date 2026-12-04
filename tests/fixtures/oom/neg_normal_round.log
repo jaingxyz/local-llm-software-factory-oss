@@ -1,0 +1,7 @@
+=== Mon Nov  2 23:08:04 PST 2026 card=demo engine=strands round=1 mode=build
+ENGINE START engine=strands Mon Nov  2 23:08:10 PST 2026
+tool: shell pytest -q tests/test_memory_dreaming.py
+429 passed, 2 skipped in 12.3s
+note: memory usage 41GB free; the job ran out of time budget? no, finished early
+tool: edit factory/memory/provider.py (out of band memory flush)
+ENGINE EXIT 0 Mon Nov  2 23:20:01 PST 2026

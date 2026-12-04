@@ -1,0 +1,4 @@
+=== Mon Nov  2 23:08:04 PST 2026 card=demo engine=hermes round=1 mode=build
+ENGINE START engine=hermes Mon Nov  2 23:08:10 PST 2026
+libc++abi: terminating due to uncaught exception of type std::runtime_error: [METAL] Command buffer execution failed: Insufficient Memory (00000008:kIOGPUCommandBufferCallbackErrorOutOfMemory)
+ENGINE EXIT 134 Mon Nov  2 23:11:42 PST 2026

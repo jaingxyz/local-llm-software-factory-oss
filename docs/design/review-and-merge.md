@@ -1,0 +1,243 @@
+# Review and Merge
+
+Claude review, PR workflow, and the merge script.
+
+## Overview
+
+After a coding engine completes a round and tests pass, the factory creates a PR to `origin/main` and requests Claude's review. If Claude approves with green tests, `factory-merge-pr.sh` merges the PR into `main`. If Claude requests changes, the orchestrator queues a fix round.
+
+## The flow
+
+```
+Engine run completes → git push to branch → PR created → Claude reviews
+       │                                         │
+       │                    ┌────────────────────┘
+       ▼                    ▼
+   Tests run           VERDICT: APPROVE or CHANGES REQUESTED
+       │                    │
+       ▼                    └──→ Fix round queued (r+1)
+   PR to main
+       │
+       ▼ (APPROVE + green tests)
+   factory-merge-pr.sh
+       │
+       ▼
+   Merge into main (normal merge, no force-push)
+       │
+       └──→ .merged marker created, kanban → done
+```
+
+## PR title and body (factory-141)
+
+Every factory PR stands on its own: the title says what changed, and the body covers what changed and why, how it works, tests run, and risks. Visible text has no card numbers, no `~/.hermes` or `/Users/` paths, and no engine or round details. The card id appears only in a hidden comment, `<!-- factory-card: <card> -->` (factory-skills v1.0.3 hub rule 8).
+
+- **Engine files first.** The build prompt asks the engine to write two untracked files in the worktree root, `PR_TITLE` and `PR_BODY.md` (both in `.gitignore`).
+- **Checker.** `factory/pr_description.py` holds the checker (`check`, CLI `python -m factory.pr_description check`, exit 2 when invalid). It rejects an empty or short title, a `factory-<n>` id or local path in visible text, and a missing or wrong hidden comment.
+- **Fail-closed template.** If the files are missing or fail the checker, the body comes from a template built only from the spec header text after the em dash, the totals line of `git diff --stat` (never hunks), and the pytest summary line parsed from the round's test log (`tests: 5 failed, 5523 passed, …`), or `tests: not recorded` when no summary line is found. The template is clean by construction. The title is the spec header text, or a fixed default when that text is missing or leaky.
+- **Wiring.** `factory-job.sh` makes one call, `python -m factory.pr_description prepare`, which writes `<card>.r<N>.pr.title` and `.pr.body`, then runs `gh pr create --title … --body-file …`. The publish retrier (`factory/publish/retrier.py`) uses the same `build` function with the card's worktree, spec and latest test log.
+- **Later rounds.** The generated prose sits between `<!-- factory-pr-generator: v1 -->` and `<!-- /factory-pr-generator -->`. When an open PR still has both markers, `prepare` replaces only that block: it uses the engine files if they pass the checker (and then updates the title too), otherwise the template. It keeps everything outside the block (human edits, `Design impact:` / `Plan update:` exemption lines) and the hidden comment. To freeze a body, delete the markers.
+- **Matching.** PRs are found by branch (`gh pr list --head card/<card>`), never by title, so a descriptive title cannot match a card name. `extract_card_id` reads the hidden comment first, then the old visible `Factory card <card>` wording, for PRs opened before this change.
+- **Later rounds, legacy stubs.** If an open PR was opened by an older `factory-job.sh` with the auto-opened stub body (`Factory card <card> (auto-opened by factory-job.sh …)`), the next `prepare` call replaces the title and body in full. A human-edited body that has had the generator markers removed stays frozen.
+- **Merge gate.** `factory-merge-pr.sh` runs `python -m factory.pr_description check` on the live PR title and body (card id required in the hidden comment) and refuses the merge when the check fails. This is the backstop when a stale installed `factory-job.sh` still opens stub PRs.
+- **Install drift.** After a successful merge, `python -m factory.install_drift` compares the host copies in `~/.hermes/scripts/` and `~/.hermes/bin/` to the `ops/install.sh` FILES table. It never overwrites a host file. A mismatch is a `needs-action` report (`stale`, `missing`, or `host-diverged` when the host copy is newer and different). `factory-merge-pr.sh` does not copy the PR body or hidden comment into the merge commit message.
+
+## Claude review
+
+After each round, Claude reviews the PR and returns a verdict:
+
+- **APPROVE** — Card is ready to merge (tests pass, no blocking issues)
+- **CHANGES REQUESTED** — Issues found; fix round queued
+- **NONE** — No verdict yet (provisional)
+
+The verdict line in the review file is `VERDICT: CHANGES REQUESTED` (with a space, not an underscore or hyphen). See `factory-job.sh:422` (VERDICT extraction) and `:495` (echo verdict reported to user).
+
+Read-only review prompt is constructed in `factory-job.sh:380-385` with `ALLOW`/`DENY` tool lists. The review output (with `VERDICT:` line) is written to `<card>.r<N>.review.md` in `~/.hermes/handoffs/jobs/`. If the PR exists, the review is posted as a GitHub comment (`factory-job.sh:509`).
+
+Review findings are written to `<card>.r<N>.review.md` in `~/.hermes/handoffs/jobs/`. Findings are categorized as:
+
+- **BLOCKING** — Must fix before merge
+- **MAJOR** — Should fix
+- **MINOR** — Nice to have
+
+Finding headers follow the pattern `*BLOCKING*` or `*MAJOR*` or `*MINOR*` followed by a description. Sub-bullets provide context (file:line references).
+
+Claude's verdict is extracted from the review file (`VERDICT:` line) and the status file (`verdict=` field).
+
+## Code review (read-only Claude)
+
+The review prompt is constructed in `factory-job.sh:380-385` and includes:
+
+- A list of allowed tools (read-only) — the prompt specifies `ALLOW` and `DENY` tool lists to constrain Claude to read-only review operations
+- The PR diff and the job's test results: the test step's mode (`affected` or `full`), rc and seconds, its log `<card>.r<N>.tests.log` and the affected-file list `<card>.r<N>.tests.affected`. The reviewer does not rerun the full suite; it may run targeted test files through the sandboxed `review-tests` step (factory-81, see `docs/batched-testing.md`). The merge gate still runs the full suite.
+  - factory-108: a docs-only diff runs just the docs checks (`affected … docs only`). Stray junk files (`-cf`, `.f107dbg`, `*~`, root archives) are flagged instead of forcing a full run. The selector adds `tests/test_no_junk_files.py`, so the test step fails fast and the mapper line in the test log starts with `junk: <file> (<why>)`. The reviewer treats that as BLOCKING (remove the files). The same guard runs in the merge gate's full suite. Unmappable code still runs the full suite.
+- Instructions to categorize findings as BLOCKING, MAJOR, or MINOR
+- The factory-97 design-impact rule: no `docs/design/` change and no `Design impact: none — <reason>` line is BLOCKING (see [Design-impact gate](#design-impact-gate-factory-97))
+
+The review output is written to `<card>.r<N>.review.md` in `~/.hermes/handoffs/jobs/`. If the PR exists on GitHub, the review is posted as a GitHub comment (`factory-job.sh:509`).
+
+## Frontier CLIs are optional; Claude stays the merge reviewer (factory-106)
+
+The factory installs and runs on the local engine alone. A frontier CLI (claude, agy, or another CLI behind an adapter) is opt-in, chosen per role (`coding`, `review`) in `config/frontier-cli.yaml` (committed default: none) or the checkout's untracked `config/frontier-cli.local.yaml`, written by `python -m factory.runner.frontier_cli choose`. `ops/install.sh` installs and signs in to none of them. It prints the choice (`frontier CLI: none configured (optional)` on a fresh install) and runs `ops/setup/agy-review.sh` only when agy is chosen or already installed.
+
+The adapter contract lives in `factory/runner/frontier_cli.py`: `name`, binary lookup, a `probe()` that sends no prompt, `needs_login()`, `argv(prompt, mode)` with a read-only `review` mode, `run()`, and `login_hint`. Sign-in is lazy. It is checked on the first real `run()`, or by `python -m factory.runner.frontier_cli test <name>`. A CLI that isn't signed in stops that turn with `sign in to <cli>: <hint>` and never crashes local work. Adapters never read credentials.
+
+The claude and agy adapters mirror the existing command lines (`factory/runner/scope.py` for the Claude build, `ops/hermes/factory-job.sh` for the Claude review and agy). `tests/test_frontier_cli.py` pins them. `factory-job.sh` keeps its own calls. It reads the selection in one place only: to decide whether a round is local-only (next section). A host with `claude` or `agy` installed never counts as local-only, so rounds on the reference host are unchanged.
+
+The merge gate is unchanged: `factory-review-merge-gate.sh` and `factory-merge-pr.sh` still accept only a Claude review route. Reviews from agy or any other CLI are advisory. A local-only install can build, test and open PRs, but it can't merge without a Claude review. Changing the merge-authorizing reviewer is an owner decision for a separate card.
+
+## Local-advisory review (factory-121)
+
+Before this card, a local-only install had no reviewer at all after the coding round: the merge gate needs a Claude route, and nothing else reviewed. The obvious substitute, `hermes -z "<review prompt>"`, is unsafe. Hermes is a tool-using agent. During a measured "review" (2026-11-29, fresh-install VM, 4B model) it tried `write_file` on the reviewed file, `execute_code` and web tools. A plain chat completion with no tools gave a useful review, but the small model looped and never printed a `VERDICT:` line.
+
+**When it runs.** Before the review, `ops/hermes/factory-job.sh` runs `python -m factory.runner.local_review is-local-only`. The answer is yes only when the frontier-CLI selection is empty for both roles **and** no `claude` or `agy` binary is found. Then the round makes no Claude, agy or Hermes call for the review. Otherwise the existing Claude/agy review path runs unchanged, including the factory-85 quota window.
+
+**What it does** (`factory/runner/local_review.py`, the `review` subcommand):
+
+* One POST to `<base>/chat/completions` on a **loopback** URL: `http://127.0.0.1:8000/v1`, or `$FACTORY_LOCAL_REVIEW_BASE_URL`. Any other host is refused, so the diff stays on the machine. The model id is `$FACTORY_MODEL_ID`, else what the server lists (`factory.model.served`).
+* **No tools.** The body has no `tools`, `tool_choice` or `functions` keys, and `post_completion` refuses a body that has them. It sends `temperature 0`, `max_tokens` 2048 and `stream false`: a system message and one user message with the card spec (capped at 20k characters) and `git diff <base>..HEAD` (capped at 120k characters).
+* **Repetition guard.** When a line, or a block of up to 8 lines, first repeats 3 times in a row, the answer is cut after its first copy, and the review header says `truncated=yes`. `<think>` blocks are dropped.
+* **Verdict.** The `VERDICT:` line is parsed with the same pattern as the job's grep; the last match wins, giving `APPROVE` or `CHANGES_REQUESTED`. No line means `advisory_verdict=none`. In the saved review the line is rewritten to `ADVISORY VERDICT (local, not merge-authorizing): …`, so nothing that greps review files can mistake it for a real verdict.
+* The review goes to `<card>.r<N>.review.md` under a header saying it is advisory and not merge-authorizing, and is posted on the PR like any review. If the endpoint is down or the answer is empty, the command exits 1 and the file says why. The round still finishes, with `advisory_verdict=none`.
+
+**What the round records.** The status is `done … review_route=local-advisory verdict=none local_advisory=<APPROVE|CHANGES_REQUESTED|none> hold=merge-reviewer-required`, followed by one `needs-action` report. No fix round is queued, because an advisory verdict does not drive rounds. The status token is `local_advisory=`, not `advisory_verdict=`, because several status readers (kanban card state, card memory, history, `factory-requests.py`) match `verdict=`; those readers now also only accept `verdict=` as a whole token, and the kanban board shows a local-advisory round as `blocked` (needs a merge-authorizing reviewer), never as approved or as a queued fix round. If `local_review` crashes without writing its review file, the job writes a one-line failure note there so the PR comment explains the round.
+
+**The merge gate is unchanged.** `factory-review-merge-gate.sh` accepts only `hermes-cron-claude-native`, `hermes-cron-claude-tokenfile-fallback` and the factory-85 class-O `hermes-cron-agy-quota-window` route (which `factory-merge-pr.sh` re-checks). `local-advisory` falls into the catch-all and holds (rc 10). `factory-merge-pr.sh` refuses it too, even with `verdict=APPROVE`; `tests/test_local_review.py` runs both scripts against such statuses. Who can authorize a merge is still the owner decision above.
+
+## Circuit breaker: Claude unavailable
+
+When `circuit_breaker` flag is on (or shadow), and Claude is unavailable:
+
+1. The router (`factory/breaker/router.py`) checks if `grok_interim_review` flag is on
+2. If on, Grok performs interim review (not allowed for class-P cards)
+3. Grok-reviewed PRs are tagged with a `[grok-reviewed]` label and queued for mandatory Claude re-review (`claude_rereview_queue` flag, on by default)
+4. If neither Claude nor Grok is available, the card waits — nothing merges unreviewed
+
+## Review queue
+
+`factory/breaker/review.py:ReviewQueue` manages the Claude re-review pipeline:
+
+- `enqueue(pr, merge_commit, card, engine, grok_verdict)` — adds a Grok-reviewed PR to the queue
+- `drain(process_func, max_items)` — processes queued entries; `process_func` returns verdict (pass/changes/serious)
+- States: `pending` → `passed` (claude-rereviewed), `changes_requested` (with fix card), or `reverted` (with revert PR)
+- Serious issues (critical bugs) trigger a `mark_as_reverted` — the PR is reverted via `git revert` (never history rewrite) and a fix card is created
+
+## The merge script
+
+`factory-merge-pr.sh` (at `~/.hermes/bin/factory-merge-pr.sh`) handles the merge:
+
+```bash
+~/.hermes/bin/factory-merge-pr.sh <card-id>
+```
+
+Steps:
+
+1. Runs the factory-71 hard Claude APPROVE gate before any GitHub call (lines 38-81): only the latest round counts; its status must be `done` with `tests=0` (or only the two tolerated live Strands flakes, `FLAKES`), and either the status has a Claude `review_route` with `verdict=APPROVE`, or a separate Claude review file for that round (`<card>.r<N>.review.md.claude`, or a newer `<card>.claude-review.md`) ends with `VERDICT: APPROVE`. agy reviews never satisfy the gate, with one exception: an agy APPROVE recorded under `review_route=hermes-cron-agy-quota-window` while the Claude quota window was active, for a class O card whose review file says "reviewed by agy (Claude quota out)" (factory-85, `python -m factory.runner.engine_quota merge-ok`; a read-only Claude re-review is queued for after the window, see [engine-fallback.md](../engine-fallback.md#claude-quota-window-factory-85)). Missing/unknown routes fail closed
+2. Checks that the repo is private (via `gh api` confirming *this* repo is private — not checked against `config/repos.yaml` visibility; repos.yaml `visibility` is metadata only, no enforcement, line 84)
+3. Finds the PR for the card (or accepts a PR URL as argument, line 87)
+4. Creates a git bundle backup (`~/.hermes/backups/lsf-premerge-...`) before merging (line 89 — NOT via `scripts/backup_restore.sh`)
+5. Retargets the old base branch (e.g. `factory/s0-guardrails`) to `main` if needed (line 90)
+6. Checks that the PR base is `main` and there are no merge conflicts (lines 93-94)
+7. Refuses the merge if the latest round's guest-suite gate is red (`guest=fail|blocked` in its status; factory-57, line 96)
+8. Fetches `origin/$B` and `pull/<n>/head` and checks the fetched head equals the PR `headRefOid` (lines 100-106)
+9. Runs the factory-141 standalone PR description gate (lines 118-125; `python -m factory.pr_description check` on the live title and body, including the hidden card comment). A failed check, or a title that cannot be read, refuses the merge, before the design-impact gate, the smoke gate, pytest, and `gh pr merge`
+10. Runs the factory-97 design-impact gate (lines 126-128; the PR body and title are read at lines 110-117; see [Design-impact gate](#design-impact-gate-factory-97)): the PR diff must touch `docs/design/` (and the Current plan section, or carry `Plan update: none — <reason>`), or the PR body or a merged commit must carry `Design impact: none — <reason>`. Fails closed, before any test or merge
+10b. Runs the factory-143 live smoke gate (lines 129-137; see [Live smoke gate](#live-smoke-gate-factory-143)): the changed paths (`git diff --name-only origin/$B...<head>`, passed one per line through `--diff-file`) are checked, and a PR touching the model, planning or intake paths needs one real read-only call to the model served on :8000 to pass. A failed diff or a failed smoke call refuses the merge
+11. Runs pre-merge pytest on a detached worktree checked out from `origin/$B` with the PR head merged in (line 193 — factory-71: tests run BEFORE `gh pr merge` at line 202, fails closed). The suite runs with `FACTORY_SKIP_LIVE=1` (factory-122), so `tests/test_strands_session_live.py` is skipped and never talks to the model on :8000 (those tests are also opt-in for the host suite and any other pytest run: they run only when `FACTORY_RUN_LIVE=1`); the flake retry below sets it too. Note: this skip only applies once the merge helper actually running is the post-factory-122 script — a later merge of #167 (using the then-installed helper, which had not yet picked up factory-122) still showed the tolerated `1 failed` retry of the live test; that is expected, not a regression. As a backstop, if the only failures are the two known live Strands flakes, they are retried once in the same worktree (`_tolerate_live_flakes`, line 154; pytest rc 1 only, the retry marker is flushed before the child runs — PRs #138/#140) and tolerated if still the only failures; any other rc or failure refuses the merge
+12. Performs `gh pr merge --merge --match-head-commit` (line 202) — no force-push, no squash, no branch delete
+13. Fast-forwards the local `main` checkout (or its tracking branch) with `git merge --ff-only` (line 206)
+14. Runs post-merge pytest on the updated `$B` (line 209, also with `FACTORY_SKIP_LIVE=1`, same flake retry) and reports `done` via `factory-report.sh` (line 220). A failure there is also recorded as a merged-path failure (`python -m factory.health_watch --record-failure`, line 216, signature = the failing test ids) for the [post-merge health watch](#post-merge-health-watch-factory-143)
+15. Runs the factory-143 stale-artifact check (line 224, `python -m factory.stale_artifacts`; see [Stale installed artifacts](#stale-installed-artifacts-factory-143)); a non-zero rc sends `needs-action`
+16. Runs the install-drift check (lines 228-233, `python -m factory.install_drift`; see below in this file and `factory/install_drift.py`). It compares the host copies of the factory scripts to the repo and only reports differences (stale, missing, or host-diverged); it never overwrites a host file. A non-zero rc sends `needs-action` with the summary line
+
+Any failed check reports `needs-action` via `factory-report.sh` and exits 1 (line 20). A GitHub step that fails as github-unavailable exits 75 instead (factory-94, `docs/github-outage.md`). The script does not write `.failed` or `.merged` markers (those are handled by the orchestrator).
+
+### Design-impact gate (factory-97)
+
+Every PR must keep `docs/design/` current, including the living work plan. A PR passes when **either**
+
+- its diff (`origin/main...<PR head>`) touches at least one file under `docs/design/`, **and** it either changes the Current plan section in `docs/design/factory-design-consolidated.md` or carries a line `Plan update: none — <reason>`, **or**
+- its PR body or one of the commits being merged (`origin/main..<PR head>`) has a line of its own: `Design impact: none — <reason>`.
+
+The dash may be `—`, `–`, `--` or `-`; the label is case-insensitive and may carry a list or bold prefix. An empty reason, the literal `<reason>` (or any unfilled `<...>`), and filler such as `n/a` or `tbd` do not count, and neither does the phrase in the middle of a sentence.
+
+Checker: `ops/hermes/design-impact-check.sh` (wraps `python -m factory.docs.cli design-impact`, `factory/docs/design_impact.py`). The same checker also requires a Current plan section change (or `Plan update: none — <reason>`) when the PR touches `docs/design/`. The builder can add a Done line with `python -m factory.docs.cli plan-update --item '...'`. The CLI defaults to `--plan-mode advisory` (or `FACTORY_PLAN_UPDATE_GATE`) so an older installed `factory-merge-pr.sh` will not refuse in-flight PRs the moment this lands; the repo merge helper passes `--plan-mode enforce`, which takes effect once that helper is reinstalled with `factory-job.sh` (same install window). Read-only, no network. Exit codes: **0** OK (or an advisory plan warning), **1** usage error (factory python missing, unreadable input, a git command failed), **2** no `docs/design/` change and no valid exemption line, or (enforce mode) a design touch with no Current plan update and no plan exemption.
+
+Where it is enforced:
+
+- **Builder prompt** (`factory-job.sh`, build mode): states the rule, so the engine updates `docs/design/` or writes the exemption line in a commit message. Factory-opened PR bodies are generated, so for factory cards the exemption normally lives in a commit message.
+- **Claude review prompt** (`factory-job.sh:380-385`): the reviewer checks `git diff --name-only` and `git log` for the branch and must report a missing design touch plus missing exemption line as BLOCKING (so the verdict cannot be APPROVE), and a design-doc change that leaves the Current plan section untouched without a `Plan update: none — <reason>` line as BLOCKING, and a design doc left stale by the change as MAJOR.
+- **`factory-merge-pr.sh`** (step 10 above): reads the PR body with `gh pr view --json body` and runs the checker on the fetched PR head. Any non-zero rc, or a PR body that cannot be read, refuses the merge before pytest and before `gh pr merge`.
+
+This gate is separate from the factory-55b docs↔code drift gate (`ops/hermes/docs-drift-check.sh`, [docs-code-drift.md](../docs-code-drift.md)), which checks that specific doc claims still match the code. The drift gate runs on every round; the design-impact gate runs per PR.
+
+### Live smoke gate (factory-143)
+
+Mocked tests can miss a live model or intake failure, so a PR that touches `factory/model/`, `factory/inbox/`, `factory/s0/card_intake_plan.py` or `factory/s0/intake_plan_apply.py` must also pass one real call to the model served on :8000 before merge (`factory/smoke_gate.py`). The model id comes from the factory's served-model resolution (`factory/model/served.py`); a pinned `FACTORY_MODEL_ID` must appear in the server's `/v1/models` list. The call is a single read-only chat completion (`max_tokens` 16) to a loopback URL; the gate never starts, stops or restarts the server. If :8000 is unreachable, answers with no usable model, or returns an empty completion, the gate fails (exit 1) and the merge is refused; it never skips and never falls back to the default model id. PRs that touch none of those paths pass without a call. Tests: `tests/test_smoke_gate.py` (including the merge-helper fragment with a failing gate refusing the merge).
+
+### Post-merge health watch (factory-143)
+
+`factory/health_watch.py` runs on every 5-minute `factory-status-reaper.sh` tick once any `jobs/<card>.merged` marker exists (output to `jobs/health-watch.log`; a revert or a failed revert sends one `needs-action`). It fires on either trigger:
+
+- **Idle with queue:** at least one queued card that is not held and not merged, 30 minutes have passed since the later of the newest `.merged` marker and the oldest live queue entry's `ts` (so a card queued after a quiet period is not a stall), and no `jobs/*.rN.status` was written since the merge. The offending card is that newest merge.
+- **Repeated merged-path failure:** the same failure signature was recorded twice (`--record-failure`; the merge helper records post-merge pytest failures with the failing test ids). The offending card is the card of the first failure with that signature, i.e. the merge after which it first appeared.
+
+On a trigger it reads `merge_commit=` from `jobs/<card>.merged` (written by `factory-review-merge-gate.sh`), creates `revert/<card>-<ts>` from `origin/main` in a temporary worktree (the main checkout is not switched), runs `git revert -m 1 --no-edit <merge_commit>`, pushes the branch normally, runs `gh pr create` and `gh pr merge <branch> --merge --match-head-commit <revert commit>` inside that worktree, then removes the worktree. No force-push, no squash, no branch delete. Then it holds the offending card through the inbox hold path (`apply_decision`, which also drops it from `queue.json` so the rest of the queue resumes) and appends `reason: ...` to `tasks/<card>.hold`. A `jobs/<card>.reverted` marker (or `.revert-failed` when the revert could not complete, including a marker with no `merge_commit`) stops later ticks from acting on that card again. Other cards are never held or released. Tests: `tests/test_health_watch.py`.
+
+### Stale installed artifacts (factory-143)
+
+After every merge, `factory-merge-pr.sh` runs `python -m factory.stale_artifacts`. The installed `~/.hermes/bin/factory-cell-controller` carries a `<binary>.build-stamp` with the last `origin/main` commit that touched `controller/` (`git log -1 --format=%H origin/main -- controller/`). If the stamp is missing or differs, the binary is rebuilt with `cargo build --release` in a clean detached worktree of `origin/main`, the old binary is backed up to `~/.hermes/backups/factory-cell-controller.bak-before-stale-rebuild-<ts>`, and the new one is installed atomically with a new stamp. If the rebuild fails, the merged card is held through the inbox hold path with the reason and the helper sends `needs-action`. That card has already merged, so this hold is a marker and alert, not a queue stop; the `needs-action` report is what asks for a person. Exit codes: 0 fresh or rebuilt, 1 rebuild failed (hold written), 2 `origin/main` could not be resolved (nothing changed). This is the check that would have caught the 2026-12-02 stall (a Nov 24 binary missing the Dec 1 eligibility fix). Tests: `tests/test_stale_artifacts.py`.
+
+### Fresh-install gate for the OSS export (factory-137)
+
+The OSS export (`python -m factory.export_pipeline`) is publication-ready only when a clean install of the exported tree has been shown to plan, build, review and merge a tiny app on the local model. `factory/fresh_install.py` does that check; `scripts/factory-fresh-install-check.sh` is the entry point.
+
+**What the live check does** (`run`):
+
+1. Exports the tree with the export pipeline (dry-run artifact, never pushed) and takes the squashed commit's tree hash (`git rev-parse HEAD^{tree}`; the same content gives the same hash on every export).
+2. Clones the artifact into an isolated directory and refuses it if private config came along: `.env` files, `config/*.local.yaml`, a `.hermes` directory, class-P entries in `config/repos.yaml`, or a symlink out of the tree.
+3. Runs the isolated tree's own `ops/install.sh` with a throw-away `HOME`, a scrubbed environment (no host tokens or settings), and stub `hermes`, `brew` and `launchctl`, so no host cron, package or LaunchAgent changes. The skills step runs as on any fresh install (`factory skills: installed`, or `NOT installed` with exit 0 when the skills repo is unreachable).
+4. From the isolated tree, `app-job`: the local model writes a plan, builds `app.py` and `test_app.py` (a to-do app with `/`, `/about` and a JSON API) on a branch, the branch's tests run, the local reviewer (`factory.runner.local_review`, no tools) reviews the diff, and only an `APPROVE` is merged into `main`. Failing tests or a change request feed the next round (3 rounds).
+5. Passes only when the merged app's tests pass **and** an HTTP smoke check loads `/` and `/about` from the app on a free loopback port.
+
+The result (`pass` or `fail`) is written to `~/.hermes/state/oss-fresh-install.json` (`FACTORY_FRESH_INSTALL_RECORD` overrides) against the tree hash.
+
+**How the export uses it.** By default (`--fresh-install-result auto`) the export looks up its own tree hash. A pass recorded in the last 7 days makes it publication-ready; a recorded failure makes the export unsuccessful (exit 1, `export UNSUCCESSFUL`); no recent result leaves it not publication-ready. There is no manual "pass" value, only a recorded run counts, and the slow live check is not run inline on each export. `--push` is refused unless the artifact already under `--out` has a recent pass (and is refused anyway without the maintainer's sign-off). The leak report shows the tree hash and the gate result.
+
+**Model server invariant.** The check only reads `GET /v1/models` and POSTs chat completions to the already-running loopback server (`FACTORY_MODEL_BASE`, default `http://127.0.0.1:8000/v1`; any other host is refused). It never kills, starts, restarts or reconfigures :8000 or a co-host model and never calls `launchctl`; the app it smoke-tests runs on its own free port and is the only process it stops. `tests/test_fresh_install.py` checks this.
+
+**Running it on the Mac.** With the model server already up on :8000: `scripts/factory-fresh-install-check.sh` (add `--work DIR` to keep the files, `--dry-run` to see the steps without contacting the server). From pytest: `FACTORY_LIVE_E2E=1 python -m pytest -q tests/test_fresh_install.py -k live`. The default suite uses fixtures (fake chat and reviewer, stub CLIs, a local stand-in skills repo) and never contacts :8000; `FACTORY_NETWORK_TESTS=1` adds the real pinned skills fetch.
+
+**Weekly entry, disabled.** `ops/install.sh` creates the Hermes cron `factory-fresh-install-check` (`0 5 * * 0`, no agent) paused, and its wrapper does nothing until `~/.hermes/state/fresh-install-weekly.enabled` exists. Both stay off until the maintainer approves. Rollback: `hermes cron remove factory-fresh-install-check`.
+
+### Merge-pending handling
+
+When the merge script exits 0 but `git log --merges main` does not yet show the merge, the orchestrator (not the merge script) writes a `<card>.merge-pending` marker in `~/.hermes/handoffs/jobs/` (`factory/kanban/orchestrator.py:454-458`). On later ticks, an approved card with that marker is skipped (`orchestrator.py:447-449`); there is no timeout that turns it into `.failed`. Once the merge is visible in git log, the orchestrator writes `<card>.merged` and moves the card to `done` (`orchestrator.py:472-477`).
+
+### Safety guarantees
+
+- **No force-push** — The script never uses `--force` or `--force-with-lease`
+- **No history rewrite** — Merge commits are linear; no rebase/amend on main
+- **No branch delete** — The script does not delete any branches (no `--delete-branch` flag on `gh pr merge`)
+- **Private repo check** — Checks via `gh api` that *this* repo (local-llm-software-factory) is private (line 84); `config/repos.yaml` visibility is metadata only, no enforcement
+- **Bundle backup** — `git bundle create` to `~/.hermes/backups/` (line 89), NOT via `scripts/backup_restore.sh`
+- **Design docs kept current** — The factory-97 design-impact gate refuses a PR with no `docs/design/` change and no `Design impact: none — <reason>` line, and refuses a design-doc change that does not update the Current plan section and has no `Plan update: none — <reason>` line
+- **No kill switch check** — The script has no kill switch integration
+
+The script is at `~/.hermes/bin/factory-merge-pr.sh` (external to this repo).
+
+## Post-pr checklists
+
+After a successful merge, the following post-merge tasks are performed:
+
+1. The card is marked merged (`.merged` marker created by the orchestrator)
+2. The kanban board is updated to `done` (by the orchestrator, not the merge script)
+3. The review file (`<card>.r<N>.review.md`) remains as an artifact for learning
+
+No Langfuse score is posted at merge time; when `langfuse_scores` is on, scores are emitted per round from `factory/runner/postflight.py:61`.
+
+---
+
+See also:
+- [Card Lifecycle](card-lifecycle.md) — states, markers, rounds
+- [Flags & Kill Switch](flags-and-kill-switch.md) — circuit_breaker, grok_interim_review, claude_rereview_queue flags
+- [Architecture](architecture.md) — CircuitBreaker, Router, ReviewQueue modules

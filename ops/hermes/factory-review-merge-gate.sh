@@ -1,0 +1,112 @@
+#!/bin/bash
+# factory-review-merge-gate.sh <card> <round>
+# After a factory-job.sh round: if status says verdict=APPROVE and tests pass (tests=0, or the only
+# failures are tolerated live flakes), merge via factory-merge-pr.sh (no squash/force) and write
+# jobs/<card>.merged + tasks/<card>.done, retiring tasks/<card>.failed with a backup.
+# Otherwise do nothing (factory-job.sh already reported the verdict). Exit 0 merged, 10 held, 1 merge failed.
+# Generalised from fj-factory-50-escalate-after-one-round-claude-r4-run.sh (2026-11-16).
+# Repo source of truth since factory-63 (ops/hermes; installed to ~/.hermes/bin by ops/install.sh). docs/runner-wrappers.md.
+set -u
+export PATH="$HOME/.local/bin:/opt/homebrew/bin:$PATH"
+CARD=$1; RN=$2
+J="$HOME/.hermes/handoffs/jobs"; T="$HOME/.hermes/handoffs/tasks"; R="$HOME/code/local-llm-software-factory"
+# Tolerated live flakes (local-model smoke tests; they skip when :8000 is down but can fail when the model is busy).
+FLAKES="tests/test_strands_session_live.py::test_strands_session_live_edit_one_line tests/test_strands_session_live.py::test_strands_session_live_create_hello"
+TS=$(date +%Y%m%d-%H%M%S)
+st=$(head -1 "$J/$CARD.r$RN.status" 2>/dev/null || true)
+echo "$(date '+%F %T %Z') gate $CARD r$RN status='$st'"
+echo "$st" | grep -q '^done' || { echo "not done; holding"; exit 10; }
+# Exact space-delimited tokens only: an agy_advisory APPROVE token / the claude review-retry hold never count (factory-71).
+echo " $st " | grep -q ' verdict=APPROVE ' || { echo "verdict not APPROVE; holding"; exit 10; }
+# factory-71: Claude review gate — must be a Claude session (hermes-cron-claude-native or
+# hermes-cron-claude-tokenfile-fallback).  agy/missing/unknown routes hold the merge.
+_route=$(echo " $st " | grep -oE ' review_route=[a-zA-Z0-9_-]+' | head -1 | sed 's/^ review_route=//')
+if [ -n "$_route" ]; then
+  case "$_route" in
+    hermes-cron-claude-native|hermes-cron-claude-tokenfile-fallback) ;;
+    # factory-85 quota window: class O agy APPROVE; factory-merge-pr.sh re-checks class O + review marker (engine_quota merge-ok).
+    hermes-cron-agy-quota-window) echo "review_route=$_route (agy during Claude quota window); factory-merge-pr.sh verifies the class O exception" ;;
+    *) echo "review_route=$_route is not a Claude session; holding (factory-71 hard merge gate)"; exit 10 ;;
+  esac
+else
+  echo "no review_route in status; holding (factory-71 hard merge gate)"
+  exit 10
+fi
+tests_ok=0
+if echo " $st " | grep -q ' tests=0 '; then tests_ok=1
+else
+  python3 - "$J/$CARD.r$RN.tests.log" "$FLAKES" <<'PY' && tests_ok=1
+import re, sys
+from pathlib import Path
+p, flakes = Path(sys.argv[1]), set(sys.argv[2].split())
+if not p.exists(): sys.exit(1)
+t = p.read_text(errors="replace")
+failed = re.findall(r"^(?:FAILED|ERROR) (\S+)", t, re.M)
+sys.exit(0 if failed and all(n in flakes for n in failed) else 1)
+PY
+fi
+[ $tests_ok = 1 ] || { echo "tests not acceptable; holding"; exit 10; }
+WT="$HOME/code/factory-wt/$CARD"
+if [ -d "$WT" ]; then git -C "$WT" push -q origin "card/$CARD:refs/heads/card/$CARD" && echo "pushed card/$CARD (fast-forward only, no force)" || echo "push of card/$CARD failed or not fast-forward; merging the PR as it is on GitHub"; fi
+# factory-136: non-blocking leak-check warning (forbid-list over the merge head; never fails the merge).
+_LEAK_TMP=$(mktemp -d)
+_LEAK_OUT="$_LEAK_TMP/tree"
+if command -v python3 >/dev/null 2>&1; then
+  _PY="$HOME/.venvs/factory/bin/python"; [ -x "$_PY" ] || _PY="python3"
+  _leak_base="origin/card/$CARD"
+  git -C "$R" rev-parse --verify -q "$_leak_base" >/dev/null 2>&1 || _leak_base="HEAD"
+  _leak_out=$(cd "$R" && PYTHONPATH="$R" "$_PY" -m factory.export_pipeline leak-check --repo "$R" --base "$_leak_base" --out "$_LEAK_OUT" 2>&1)
+  _leak_rc=$?
+  echo "leak-check (non-blocking, base=$_leak_base) rc=$_leak_rc: $(printf '%s' "$_leak_out" | tail -1)"
+  if [ $_leak_rc -ne 0 ]; then
+    if printf '%s\n' "$_leak_out" | grep -qE '^(ModuleNotFoundError|ImportError|Traceback|usage:)'; then
+      echo "leak-check warning: could not run the leak-check (import/usage error; see above). This is not a forbid-list hit."
+    else
+      echo "leak-check warning: forbid-list hits in the merge head (review the exported tree before any OSS push):"
+      printf '%s\n' "$_leak_out" | grep -E '^LEAK ' | head -20
+    fi
+  fi
+fi
+rm -rf "$_LEAK_TMP"
+echo "$(date '+%F %T %Z') APPROVE + acceptable tests -> factory-merge-pr.sh $CARD"
+"$HOME/.hermes/bin/factory-merge-pr.sh" "$CARD"; mrc=$?
+echo "factory-merge-pr.sh rc=$mrc"
+murl=$(gh pr list --head "card/$CARD" --state merged --json url --jq '.[0].url' 2>/dev/null)
+mc=$(gh pr list --head "card/$CARD" --state merged --json mergeCommit --jq '.[0].mergeCommit.oid' 2>/dev/null)
+# Fallback (2026-11-16, emergency fix approved): `gh pr list --state merged` can come back empty right
+# after a merge (46b PR #87 merged at 6d2f2b2 but the gate said "not merged"). Before declaring a miss,
+# check the PR with `gh pr view` and the merge commit on origin/main.
+if [ -z "$murl" ] || [ -z "$mc" ]; then
+  sleep 15
+  git -C "$R" fetch -q origin main 2>/dev/null || echo "fallback: git fetch failed; using local origin/main"
+  prn=$(gh pr list --head "card/$CARD" --state all --json number --jq '.[0].number' 2>/dev/null)
+  if [ -n "$prn" ]; then
+    pv=$(gh pr view "$prn" --json state,mergedAt,url,mergeCommit --jq 'select(.state=="MERGED") | .url+" "+.mergeCommit.oid+" "+.mergedAt' 2>/dev/null)
+    if [ -n "$pv" ]; then
+      set -- $pv; murl=$1; mc=$2; echo "fallback: gh pr view #$prn says MERGED at $3 ($mc)"
+    fi
+  fi
+  if [ -z "$murl" ] || [ -z "$mc" ]; then
+    gl=$(git -C "$R" log origin/main --merges -n1 --grep="^Merge pull request #[0-9]* from [^ ]*/card/$CARD\$" --format='%H %s' 2>/dev/null)
+    if [ -n "$gl" ]; then
+      mc=${gl%% *}; prn=$(printf '%s\n' "$gl" | sed -n 's/.*Merge pull request #\([0-9][0-9]*\) from .*/\1/p')
+      murl="https://github.com/jaingxyz/local-llm-software-factory/pull/$prn"
+      echo "fallback: origin/main has merge commit ${mc:0:7} for card/$CARD (PR #$prn)"
+    fi
+  fi
+fi
+if [ -z "$murl" ] || [ -z "$mc" ]; then
+  echo "PR not merged on GitHub; leaving .failed"
+  [ -f "$T/$CARD.failed" ] || printf 'merge failed for %s r%s (%s)\n' "$CARD" "$RN" "$TS" > "$T/$CARD.failed"
+  "$HOME/.hermes/bin/factory-report.sh" "$CARD" needs-action "r$RN approved but merge failed (factory-merge-pr rc=$mrc)" || true
+  exit 1
+fi
+git -C "$R" fetch -q origin main 2>/dev/null
+mlog=$(ls -1t "$J/$CARD".merge-*.log 2>/dev/null | grep -v tests | head -1)
+when=$(date '+%Y-%m-%d %H:%M:%S %Z')
+printf 'PR=%s\nmerge_commit=%s\nshort=%s\nwhen=%s\nhelper=factory-review-merge-gate.sh -> factory-merge-pr.sh rc=%s (%s)\n' \
+  "$murl" "$mc" "${mc:0:7}" "$when" "$mrc" "$(basename "${mlog:-none}")" > "$J/$CARD.merged"
+printf 'merged %s into main at %s\nwhen: %s\nsee %s\n' "$murl" "${mc:0:7}" "$when" "${mlog:-jobs/$CARD.merge-*.log}" > "$T/$CARD.done"
+if [ -f "$T/$CARD.failed" ]; then cp -p "$T/$CARD.failed" "$T/$CARD.failed.cleared-$TS"; rm -f "$T/$CARD.failed"; fi
+echo "$(date '+%F %T %Z') merged $CARD -> ${mc:0:7}"
+exit 0

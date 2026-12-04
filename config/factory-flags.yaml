@@ -1,0 +1,69 @@
+# factory-flags.yaml — single source of feature flags (plan v3 §4.1).
+# Every flag's OFF value = plain Hermes pipeline behavior (launchd, worktree per card,
+# Hermes on local Qwen :8000, Claude review, Grok fallback after 2 rounds, 45-min cap, CI).
+# Rollback for any step = set its flag back to off. Changing a flag to non-off needs the maintainer's approval.
+# S6 (memory): personal_memory=off, kb_sweep=off, kb_mcp=on, memory_provider=builtin, worker_kb=on
+#   2026-11-05: the maintainer approved factory-56a decoupling (factory build/ship uses builtin memory only;
+#   the personal agent and its KB are separate). factory-56b renamed the keys (values unchanged).
+# qwen_lora: added 2026-10-30, off until the maintainer approves first promotion.
+# 2026-11-01: the maintainer approved (18:02 PT) model_registry=on, circuit_breaker=on, qwen_lora=on.
+#   circuit_breaker requested "on" but factory.breaker.enable refuses off->on (shadow must come first); set shadow.
+#   qwen_lora left off: mlx_lm is not installed in ~/.venvs/factory and $KB_MEMORY_ROOT/datasets/ does not exist (no pairs to train on).
+# 2026-11-01 18:48 PT: the maintainer approved qwen_lora=on (mlx-lm 0.32.2 installed in ~/.venvs/factory; weekly cron qwen-lora-weekly).
+#   Job skips until >=133 review/fix pairs exist; first promotion is standing-approved (the maintainer 2026-11-26 11:05 AM PT) if the recorded eval beats the baseline by the promotion margin (0.05), with auto-rollback.
+# 2026-11-02 22:32 PT: the maintainer approved circuit_breaker shadow -> on (after factory-25 r3 OOM). Rollback: ~/.hermes/scripts/rollback-breaker-20261102.sh (-> shadow).
+version: 1
+kill_switch: off            # on = stop all paid paths/cloud workers, route everything local (see cost-caps.yaml)
+model_registry: on          # S1  off|on      off => http://localhost:8000/v1 direct
+circuit_breaker: on         # S1b off|shadow|on  off => fixed routing (local, Claude coder after 2 failed local rounds, Claude review as today)
+grok_interim_review: off    # S1b off|on   only effective when circuit_breaker=on and Claude breaker open
+claude_rereview_queue: on   # kept/drained even when circuit_breaker=off so no grok-reviewed merge goes unchecked (queue is empty today)
+stall_detection: on         # S0  off|shadow|on  (proposed N=15 min; factory/s0/stall.py)
+escalation_engine: agy      # agy|claude  agy => escalation and automatic empty-round fallback rounds are built by agy (headless safe mode); Claude only reviews and is the final fallback coder if agy errors or is unavailable. claude => previous Claude-first routing (rollback). Approved by the maintainer 2026-12-03 (docs/engine-escalation.md)
+escalate_after_one_round: off  # S0 off|on   off => 2 failed local (strands/hermes) rounds before the next round is built by Claude ($0, credits off); on => 1 (factory-50, docs/engine-escalation.md)
+langfuse_scores: on         # S0 off|on   per-card Langfuse scores (factory/s0/langfuse_scores.py); spools locally if Langfuse down
+engine: hermes              # S2/S3 hermes|strands  live local builder (choose_engine honors this from the installed checkout). Default hermes (the maintainer 2026-11-22: switch off Strands, Hermes uses MLX :8000 directly). Rollback: set strands.
+strands_shadow: off  # S3 off|dryrun
+antigravity: off            # S4  off|trial|on   never on class-P personal data
+decider: shadow             # S5 off|shadow|on  off = no-op; shadow = log the S5 decision (heuristic + d3 model from config/decider.yaml, factory-52) to $WT/state/shadow-decisions.jsonl only, routing unchanged; on = refused. Rollback = set off (docs/s5-decider.md)
+personal_memory: off        # S6 off|readonly  off => PersonalMemory adapter unusable (factory/memory/personal_memory.py; not on factory build/ship, factory-56a)
+kb_sweep: off               # S6/M2 off|on  off => external KB sweep cron inactive (Hermes-owned, ops/hermes/HERMES-OWNED.md; not a factory dependency, factory-56a)
+# 2026-11-24 rust cutover (factory-65 exit criteria passed: live start-pick/ready-set parity MATCH over ticks 2839-2843, no slots_free=-1, no held/failed/unmet-dep picks). Rollback: controller: rust-shadow (or launchd / ops/controller/rollback.sh).
+controller: rust          # S7 launchd|rust-shadow|rust
+cloud_cell: off             # S8  off|approved|on  off => cloud cell starts refused; approved/on allow (the maintainer approval + budget); kill_switch wins (factory/cell/cloud.py)
+# S9 managed adapter placeholders (factory-47a; docs/design/managed-adapters.md, ADR-F01).
+# Deliberately comments, not keys: a missing key reads as off and factory/adapters refuses.
+# Each is off|on and needs the maintainer's approval plus cloud_cell approved/on and
+# cost-caps.yaml paid_paths.managed_adapters: on (factory-47b, held). Rollback = off.
+# adapter_bedrock: off
+# adapter_vertex: off
+# adapter_azure: off
+learning_log: on            # L0  off|on   append-only JSONL of routing decisions + outcomes (factory/learn/decisions.py)
+auto_stall_recovery: on     # Card 21  off|on   auto-retry stalled/failed hermes rounds on strands ONLY when engine: strands (factory/runner/auto_recovery.py). When engine: hermes, hermes failures escalate to Claude; they do not bounce to Strands.
+kanban_orchestrator: on     # Card 19  off|on   board-driven factory orchestrator (factory/kanban/orchestrator.py)
+kanban_claim_lane: off      # factory-61 off|on  Hermes Kanban control plane: tick claims from board Ready order, factory-job.sh claim/heartbeat/review/block/complete; flipped only by the guarded migration (python -m factory.kanban.lane_migrate apply); rollback = lane_migrate rollback (sets off) — docs/kanban-control-plane.md
+learning_loop: on           # Card 23  off|on   learning loop advisor & card memory (factory/learn)
+lesson_auto_approve: on     # factory-110 off|on  sub-setting of learning_loop (no effect when it is off): record-outcome auto-approves proposed lessons (>=2 source cards + a later merge) and retires approved ones after >=2 consecutive post-injection failed rounds on their theme; every change in state/learn/lesson-status.log (the maintainer 2026-11-29). off = statuses change only by hand; a missing key reads as off (docs/learning-loop.md)
+skills_autopromote: off     # factory-48a L1a off|shadow|on  off = no-op; shadow = write skill candidates under state/learn/skill-candidates/ only; on = also write $HERMES_HOME/skills/factory-learned/ (flip needs the maintainer approval after shadow soak; rollback = set off) (factory/learn/skills_promote.py)
+bandit: off                 # factory-48b L1b off|shadow|live  off = no-op; shadow = log the epsilon-greedy bandit's engine pick to state/learn/bandit-shadow.jsonl only (routing unchanged; class-P, kill switch, budget, breakers filter the pool); live = reserved, refused (factory/learn/bandit_shadow.py)
+prompt_variant: off         # factory-48c L2 off|shadow|on  off = no-op; shadow = write GEPA-style SDE-prompt/skill candidates from class-O Claude review findings under state/learn/prompt-candidates/ only (live prompts never change); on = reserved, refused; rollback = previous prompt version in git (factory/learn/gepa_scaffold.py)
+kb_mcp: on                  # S6/M3  off|on   KB MCP server (factory/kb/server.py)
+worker_kb: on               # S6/M5  off|on   Worker KB read (factory/kb/client.py)
+memory_provider: builtin    # S6/M4  builtin|kb  MemoryProvider plugin (factory-56a: factory build/ship uses builtin)
+qwen_lora: on               # Card 38  off|on   QLoRA fine-tune of Qwen on review/fix pairs (on 2026-11-01, approved by the maintainer)
+card_sizing_review: off     # Card 43g off|on   Pre-start card sizing review gate (factory/s0/card_sizing_review.py)
+self_tuning: shadow          # 43h4 off|shadow|on  off = tuner/decider never called; shadow = shadow row + digest written; on = also apply safe learned caps (factory-49; flip needs the maintainer approval after soak; rollback = set shadow)
+parallel_slots: off         # factory-62 off|shadow|on  off = single slot (unchanged); shadow = log second-slot decisions to state/controller/shadow.jsonl only; on = slots_total 2 (docs/parallel-slots.md; flip needs the maintainer approval after soak; rollback = set off)
+overlap: off                # factory-84 off|shadow|on  off = no overlap (unchanged); shadow = log overlap decisions to state/controller/shadow.jsonl only; on = start overlap during review (docs/overlap-during-review.md; flip needs the maintainer approval after soak; rollback = set off)
+agy_skip_permissions: off   # factory-67 off|vm  off = agy always uses the factory-62 safe command; vm = agy may run --dangerously-skip-permissions ONLY inside the isolated Tart VM (gate reads this from the installed checkout only; docs/agy-skip-permissions-vm.md). Enable: python -m factory.runner.agy_vm enable; rollback (also automatic): python -m factory.runner.agy_vm rollback
+stall_escalation: on        # factory-86 off|on  5-min read-only stall detector (factory/runner/stall_escalate.py, cron factory-stall-escalate): escalates a >15 min stall to Taskfree via factory-report.sh (default ON approved by the maintainer for factory-86; rollback = set off; docs/stall-escalation.md)
+stall_escalation_minutes: 15  # factory-86 minutes a stall must last before the escalation is posted
+# 2026-11-22 factory-91 card (the maintainer): memory admission, single-flight and break-down "default on"; the factory builder
+#   routes through the admission proxy. hermes_builder_proxy flipped off -> on for that (falls back to :8000 when :18000 does not answer).
+hermes_builder_proxy: on    # factory-90 off|on  on = factory Hermes builder calls go through the token proxy http://127.0.0.1:18000/tag/hermes/<card>/<round>/v1 (ledger + factory-91 memory admission) when it answers, else :8000; off = Rapid-MLX :8000 directly (docs/s2-coding-engine.md). Rollback = set off
+memory_admission: on        # factory-91 off|shadow|on  token proxy :18000 checks memory headroom before each local model request: fits => sent; else waits (bounded) then 503 "busy: low memory"; big requests single-flight FIFO (config/memory-admission.yaml, docs/oom-guard.md). shadow = log only; rollback = off
+memory_degrade: on          # factory-91 off|on  OOM is resumable: WIP checkpoint + fresh smaller session, continuation round on the same local engine, factory pause/auto-resume on sustained low memory; never a cloud fallback only because of OOM (factory/runner/memory_degrade.py). Rollback = off (43b/43c breaker + fallback path)
+local_factory_skill_promote: on  # default local-factory skill versioned self-improve (factory/learn/local_factory_skill.py): on = after cards finish, draft vN+1 of the Learned section only, auto-promote after lint/tests, a $0 Claude review, and a metrics gate (K cards, first-round approval rate and rounds/card no worse than current); off = feature rollback (draft/promote/auto-rollback no-op). Packaged v1 still installs with the factory-builder profile. Rollback also: python -m factory.learn.local_factory_skill rollback [vN].
+hermes_timeout_split: on  # t-ref off|on  on = a hermes watchdog-timeout or stall does not hand coding to Claude; Claude reviews the partial work and the card is split into smaller sub-cards queued on engine hermes (factory/runner/timeout_split.py, docs/engine-fallback.md). Rollback = off (restores Engine-line hermes timeout/stall -> claude coding fallback). Default on even when the key is missing.
+card_intake_plan: on     # factory-133 off|shadow|on  intake planning: gather lessons (approved lessons used today, KB recall, engine-scope learnings) + size estimate, log to state/intake-plan.jsonl. off = no-op (existing behaviour); shadow = intake runs and skips the sizing-review gate but never holds; on = intake runs, holds the card when the plan is not approved (round cap), defers on infrastructure/availability reasons, and skips the sizing-review gate. Missing key/bad value reads as on. Rollback = set off.
+vm_idle_stop: off  # factory-127 off|on  off = the on-demand offline VM is never auto-stopped; on = `python -m factory.vm_ondemand idle-stop` asks for a CLEAN stop when idle (report-only today, docs/autonomy-policy.md). Never force-stops.

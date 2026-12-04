@@ -1,0 +1,581 @@
+"""Factory stall escalation to Taskfree (factory-86, docs/stall-escalation.md).
+
+A cheap, no-LLM checker run every 5 minutes by the Hermes cron ``factory-stall-escalate``
+(``scripts/factory-stall-escalate.sh``, created by ``ops/install.sh``).  It is read-only:
+it never starts, kills, requeues or restarts anything, never writes card markers and never
+flips a flag.  Its only writes are its own state files in ``state/escalations/`` and the
+reports it sends through ``~/.hermes/bin/factory-report.sh``.
+
+Stall conditions (each one is a distinct *reason* with a stable key):
+
+``queue-idle``          the inbox queue has a releasable card, no factory process runs, no
+                        ``fj-`` round cron is queued, and nothing has happened in the jobs dir
+``failed-marker``       a queued card has an active ``tasks/<card>.failed`` marker, no
+                        ``.hold`` and no next round queued
+``no-log-growth``       a running round's log has not grown, minus factory-84 paused time
+                        (``overlap.json``); a round whose last log line is a memgate wait
+                        (``memgate: ...``) is waiting on purpose and is skipped
+``gh-auth``             ``gh auth status`` fails
+``engine-auth:<eng>``   a recent claude/agy round failed with an auth error
+``gateway``             ``hermes gateway status`` does not report a running gateway
+``cron:<name>``         a required Hermes cron (orchestrator/inbox tick, requests, reaper)
+                        is missing, disabled, or has not run for two intervals
+
+Lifecycle per reason (one state file ``state/escalations/<id>.json`` each):
+
+1. First detection: the state file is written (``first_seen``) and nothing is posted.  Hermes'
+   normal self-fix rules (orchestrator tick + ``auto_stall_recovery``, status reaper, request
+   processor) get the chance to clear it.  The detector itself never mutates the factory.
+2. Still present on a later pass and stalled for ``>= stall_escalation_minutes`` (15): post ONE
+   ``escalation`` report (card id or ``factory``, plain reason, minutes stalled, what Hermes
+   already tried, suggested next action).
+3. Dedupe: at most one escalation per reason per 60 minutes; re-escalate after 60 minutes if
+   still unresolved.
+4. When the reason clears: post ``escalation-resolved`` (only if an escalation was posted) and
+   delete the state file.
+
+Flags (config/factory-flags.yaml): ``stall_escalation: off|on``; ``stall_escalation_minutes``
+(default 15).  Off => the cron exits immediately without reading or writing anything.
+"""
+from __future__ import annotations
+
+import datetime as _dt
+import glob
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import time
+from dataclasses import dataclass, field
+from typing import Any, Callable, Dict, List, Optional, Set
+
+from factory.flags import REPO_ROOT, get_flag, load_flags
+
+Runner = Callable[[List[str]], Any]
+
+FLAG = "stall_escalation"
+MINUTES_FLAG = "stall_escalation_minutes"
+DEFAULT_MINUTES = 15
+DEDUPE_S = 60 * 60
+# A reason seen for the first time is never posted on that pass (self-fix window); later passes
+# may post once it has been known for at least this long (one cron interval, minus jitter).
+SELF_FIX_GRACE_S = 4 * 60
+# A running round's log must be idle at least this long before it counts as a candidate stall.
+MIN_LOG_IDLE_S = 5 * 60
+EVENT = "escalation"
+RESOLVED_EVENT = "escalation-resolved"
+FACTORY_CARD = "factory"
+SUMMARY_MAX = 850  # factory-report.sh truncates at 900
+
+# Hermes crons the factory needs (the orchestrator tick also processes the inbox).
+REQUIRED_CRONS = ("factory-kanban-orchestrator", "factory-requests", "factory-status-reaper")
+CRON_DEFAULT_INTERVAL_S = 5 * 60
+
+AUTH_FAIL_RE = re.compile(
+    r"not logged in|please run /login|invalid api key|authentication[_ ](?:failed|error)|"
+    r"oauth token (?:has )?expired|unauthori[sz]ed|\b401\b",
+    re.I,
+)
+_SECRET_RE = re.compile(
+    r"(?i)\b(?:token|key|password|secret|authorization)\s*[:=]\s*[^\s,;]+"
+    r"|(?i:\bbearer\s+)[^\s,;]+"
+    r"|\b(?:gh[pousr]_|github_pat_|sk-|xox[abp]-)[A-Za-z0-9_\-]{8,}"
+)
+
+NEXT_ACTIONS = {
+    "queue-idle": "check why the orchestrator tick did not start the queue head "
+                  "(factory-kanban-orchestrator cron, kanban board, memgate) and start it",
+    "failed-marker": "read the last round log/review, then requeue a fix round or put a .hold on the card",
+    "no-log-growth": "inspect the running engine process; kill the stuck round so auto-recovery can requeue it",
+    "gh-auth": "run `gh auth login` (or refresh the token) on the factory host",
+    "engine-auth": "re-authenticate the engine CLI on the factory host (claude /login or agy login)",
+    "gateway": "run `hermes gateway restart` and check ~/.hermes/logs",
+    "cron": "recreate or resume the Hermes cron (ops/install.sh creates missing ones)",
+}
+
+
+# ---------------------------------------------------------------------------------------------
+# context / helpers
+# ---------------------------------------------------------------------------------------------
+
+@dataclass
+class Ctx:
+    tasks_dir: str
+    jobs_dir: str
+    scripts_dir: str
+    inbox_dir: str
+    cron_jobs: str
+    state_dir: str
+    flags_path: Optional[str] = None
+    runner: Optional[Runner] = None          # gh / hermes gateway / git
+    proc_runner: Optional[Runner] = None     # pgrep
+    report_runner: Optional[Runner] = None   # factory-report.sh
+    merged_cards: Optional[Set[str]] = None
+    merge_time: Optional[float] = None
+
+
+def default_ctx(**over: Any) -> Ctx:
+    hermes = os.path.expanduser("~/.hermes")
+    home = os.path.join(hermes, "handoffs")
+    tasks = over.pop("tasks_dir", None) or os.path.join(home, "tasks")
+    inbox = over.pop("inbox_dir", None)
+    if inbox is None:
+        from factory.inbox.processor import default_inbox_dir
+        inbox = default_inbox_dir(tasks)
+    return Ctx(
+        tasks_dir=tasks,
+        jobs_dir=over.pop("jobs_dir", None) or os.path.join(home, "jobs"),
+        scripts_dir=over.pop("scripts_dir", None) or os.path.join(hermes, "scripts"),
+        inbox_dir=inbox,
+        cron_jobs=over.pop("cron_jobs", None) or os.path.join(hermes, "cron", "jobs.json"),
+        state_dir=over.pop("state_dir", None) or os.path.join(REPO_ROOT, "state", "escalations"),
+        **over,
+    )
+
+
+def _run(cmd: List[str], runner: Optional[Runner], timeout: int = 30):
+    if runner is not None:
+        res = runner(cmd)
+        return getattr(res, "returncode", 0), (getattr(res, "stdout", "") or "")
+    p = subprocess.run(cmd, capture_output=True, text=True, check=False, timeout=timeout)
+    return p.returncode, (p.stdout or "") + (p.stderr or "")
+
+
+def redact(text: str) -> str:
+    """Drop anything that looks like a credential (key=value pairs, bearer and token prefixes)."""
+    return _SECRET_RE.sub("[redacted]", text or "")
+
+
+def is_enabled(flags_path: Optional[str] = None) -> bool:
+    return get_flag(FLAG, "off", flags_path, ("off", "on")) == "on"
+
+
+def threshold_minutes(flags_path: Optional[str] = None) -> float:
+    raw = load_flags(flags_path).get(MINUTES_FLAG)
+    try:
+        val = float(raw)
+    except (TypeError, ValueError):
+        return float(DEFAULT_MINUTES)
+    return val if val > 0 else float(DEFAULT_MINUTES)
+
+
+def _mtime(path: str) -> Optional[float]:
+    try:
+        return os.path.getmtime(path)
+    except OSError:
+        return None
+
+
+def _tail(path: str, n: int = 4096) -> str:
+    try:
+        with open(path, "rb") as f:
+            f.seek(0, os.SEEK_END)
+            f.seek(max(0, f.tell() - n))
+            return f.read().decode("utf-8", "ignore")
+    except OSError:
+        return ""
+
+
+def _read(path: str) -> str:
+    try:
+        with open(path, encoding="utf-8", errors="ignore") as f:
+            return f.read().strip()
+    except OSError:
+        return ""
+
+
+def _parse_ts(value: Any) -> Optional[float]:
+    if not value:
+        return None
+    try:
+        return _dt.datetime.fromisoformat(str(value)).timestamp()
+    except ValueError:
+        return None
+
+
+def load_cron_jobs(path: str) -> Optional[List[Dict[str, Any]]]:
+    try:
+        with open(path, encoding="utf-8") as f:
+            data = json.load(f)
+    except Exception:
+        return None
+    jobs = data.get("jobs") if isinstance(data, dict) else data
+    return [j for j in jobs if isinstance(j, dict)] if isinstance(jobs, list) else None
+
+
+def queued_round_crons(jobs: Optional[List[Dict[str, Any]]]) -> List[str]:
+    """Names of enabled, not-yet-finished ``fj-`` round crons (a round is queued)."""
+    out = []
+    for j in jobs or []:
+        name = str(j.get("name") or "")
+        if name.startswith("fj-") and j.get("enabled") and j.get("state") not in ("completed", "paused"):
+            out.append(name)
+    return out
+
+
+def latest_rounds(jobs_dir: str) -> Dict[str, int]:
+    """card -> newest round number with a ``<card>.rN.status`` file."""
+    best: Dict[str, int] = {}
+    for f in glob.glob(os.path.join(jobs_dir, "*.r*.status")):
+        m = re.match(r"(.+)\.r(\d+)\.status$", os.path.basename(f))
+        if m:
+            card, n = m.group(1), int(m.group(2))
+            if n > best.get(card, 0):
+                best[card] = n
+    return best
+
+
+# ---------------------------------------------------------------------------------------------
+# detection
+# ---------------------------------------------------------------------------------------------
+
+@dataclass
+class Condition:
+    key: str            # stable reason key (dedupe unit together with card)
+    card: str           # card id or "factory"
+    reason: str         # plain words
+    since: Optional[float] = None   # best estimate of when the stall began (None = first_seen)
+    paused_s: float = 0.0           # intentional pause inside [since, now] (not stall time)
+    tried: List[str] = field(default_factory=list)
+
+    @property
+    def id(self) -> str:
+        return re.sub(r"[^A-Za-z0-9_.-]+", "_", f"{self.card}--{self.key}")
+
+    @property
+    def action_key(self) -> str:
+        return self.key.split(":", 1)[0]
+
+
+def detect_queue_and_failed(ctx: Ctx, cron_list: Optional[List[Dict[str, Any]]], now: float) -> List[Condition]:
+    from factory.inbox.processor import load_queue
+    from factory.kanban.cards import get_merged_cards_from_git, is_failed_marker_active
+    from factory.kanban.idle_watchdog import (card_idle_reason, is_factory_process_running,
+                                              last_activity_time, last_merge_time)
+
+    queue = load_queue(ctx.inbox_dir)
+    if not queue:
+        return []
+    merged = ctx.merged_cards
+    if merged is None:
+        merged = get_merged_cards_from_git(REPO_ROOT, runner=ctx.runner)
+    queued = queued_round_crons(cron_list)
+    out: List[Condition] = []
+
+    releasable: List[str] = []
+    for entry in queue:
+        card = entry["card"]
+        try:
+            reason = card_idle_reason(card, ctx.tasks_dir, ctx.jobs_dir, ctx.scripts_dir, merged,
+                                      entry.get("after"))
+        except Exception:
+            continue
+        if reason == "eligible to start but not started" or (reason or "").startswith("round status says"):
+            releasable.append(card)
+        if (reason == "blocked (.failed marker)"
+                and is_failed_marker_active(card, ctx.tasks_dir, ctx.jobs_dir, merged)
+                and not os.path.exists(os.path.join(ctx.tasks_dir, f"{card}.hold"))
+                and not any(n.startswith(f"fj-{card}-") for n in queued)):
+            out.append(Condition(
+                key="failed-marker", card=card,
+                reason=f"card {card} has a .failed marker, no hold and no next round queued",
+                since=_mtime(os.path.join(ctx.tasks_dir, f"{card}.failed"))))
+
+    if releasable and not queued and not is_factory_process_running(runner=ctx.proc_runner):
+        merge_time = ctx.merge_time if ctx.merge_time is not None else last_merge_time(runner=ctx.runner)
+        names = ", ".join(releasable[:3]) + (f" (+{len(releasable) - 3} more)" if len(releasable) > 3 else "")
+        out.append(Condition(
+            key="queue-idle", card=FACTORY_CARD,
+            reason=f"queue has releasable cards ({names}) but no factory job is running and no round is queued",
+            since=last_activity_time(ctx.jobs_dir, merge_time)))
+    return out
+
+
+def detect_no_log_growth(ctx: Ctx, now: float) -> List[Condition]:
+    from factory.kanban.overlap import paused_seconds_for
+
+    out: List[Condition] = []
+    for card, n in latest_rounds(ctx.jobs_dir).items():
+        status = _read(os.path.join(ctx.jobs_dir, f"{card}.r{n}.status"))
+        if not status.startswith(("running", "failed engine=")):
+            continue
+        log = os.path.join(ctx.jobs_dir, f"{card}.r{n}.log")
+        last_growth = _mtime(log)
+        if last_growth is None:
+            continue
+        lines = [ln for ln in _tail(log).splitlines() if ln.strip()]
+        if lines and lines[-1].lstrip().startswith("memgate:"):
+            continue  # waiting on the memory gate, logged as such: not a stall
+        try:
+            paused = paused_seconds_for(ctx.jobs_dir, card, n, last_growth, now)
+        except Exception:
+            paused = 0.0
+        if now - last_growth - paused < MIN_LOG_IDLE_S:
+            continue  # log grew recently (or the round was paused): healthy
+        out.append(Condition(
+            key="no-log-growth", card=card,
+            reason=f"round r{n} is running but its log has not grown",
+            since=last_growth, paused_s=paused))
+    return out
+
+
+def detect_gh_auth(ctx: Ctx) -> List[Condition]:
+    try:
+        rc, _ = _run(["gh", "auth", "status"], ctx.runner, timeout=30)
+    except FileNotFoundError:
+        rc = 127
+    except Exception:
+        return []  # timeout / transient: say nothing rather than a false alarm
+    if rc == 0:
+        return []
+    return [Condition(key="gh-auth", card=FACTORY_CARD, reason="GitHub CLI auth is invalid (gh auth status fails)")]
+
+
+def detect_engine_auth(ctx: Ctx, now: float, window_s: float = 2 * 3600) -> List[Condition]:
+    """A claude/agy round that ended in the last ``window_s`` with an auth error in status or log tail."""
+    found: Dict[str, Condition] = {}
+    for card, n in latest_rounds(ctx.jobs_dir).items():
+        sp = os.path.join(ctx.jobs_dir, f"{card}.r{n}.status")
+        t = _mtime(sp)
+        if t is None or now - t > window_s:
+            continue
+        status = _read(sp)
+        text = status + "\n" + _tail(os.path.join(ctx.jobs_dir, f"{card}.r{n}.log"))
+        m = re.search(r"engine=(\w+)", text)
+        eng = (m.group(1) if m else "").lower()
+        if eng not in ("claude", "agy") or status.startswith("done") or not AUTH_FAIL_RE.search(text):
+            continue
+        if eng not in found or (found[eng].since or 0) < t:
+            found[eng] = Condition(key=f"engine-auth:{eng}", card=FACTORY_CARD,
+                                   reason=f"{eng} auth failure (last seen in {card} r{n})", since=t)
+    return list(found.values())
+
+
+def _hermes_bin() -> str:
+    """Hermes CLI path, same order as ops/lib/hermes_find.sh (factory-116); first executable file wins."""
+    env = os.environ.get("HERMES_BIN")
+    cands = ([env] if env else []) + [os.path.expanduser(p) for p in (
+        "~/.hermes/hermes-agent/venv/bin/hermes", "~/.hermes/hermes-agent/.hermes/bin/hermes",
+        "~/.local/bin/hermes")]
+    for c in cands:
+        if os.path.isfile(c) and os.access(c, os.X_OK):
+            return c
+    return shutil.which("hermes") or cands[0]
+
+
+def detect_gateway(ctx: Ctx) -> List[Condition]:
+    hermes = _hermes_bin()
+    try:
+        rc, out = _run([hermes, "gateway", "status"], ctx.runner, timeout=30)
+    except FileNotFoundError:
+        return []  # no hermes install: nothing to check
+    except Exception:
+        return []
+    if rc == 0 and re.search(r"gateway is (running|supervised)", out, re.I):
+        return []
+    return [Condition(key="gateway", card=FACTORY_CARD, reason="Hermes gateway is not running")]
+
+
+def _interval_s(job: Dict[str, Any]) -> float:
+    m = re.match(r"every (\d+)\s*m", str(job.get("schedule_display") or ""))
+    return int(m.group(1)) * 60 if m else CRON_DEFAULT_INTERVAL_S
+
+
+def detect_crons(cron_list: Optional[List[Dict[str, Any]]], now: float) -> List[Condition]:
+    if cron_list is None:
+        return []  # jobs.json unreadable: unknown, not a stall
+    by_name = {str(j.get("name")): j for j in cron_list}
+    out: List[Condition] = []
+    for name in REQUIRED_CRONS:
+        job = by_name.get(name)
+        if job is None:
+            out.append(Condition(key=f"cron:{name}", card=FACTORY_CARD,
+                                 reason=f"required Hermes cron {name} does not exist"))
+            continue
+        if not job.get("enabled") or job.get("paused") or job.get("state") == "paused":
+            out.append(Condition(key=f"cron:{name}", card=FACTORY_CARD,
+                                 reason=f"required Hermes cron {name} is disabled or paused"))
+            continue
+        last = _parse_ts(job.get("last_run_at"))
+        if last is not None and now - last > 2 * _interval_s(job):
+            out.append(Condition(key=f"cron:{name}", card=FACTORY_CARD,
+                                 reason=f"required Hermes cron {name} has not run for "
+                                        f"{int((now - last) // 60)} min", since=last))
+    return out
+
+
+def detect_all(ctx: Ctx, now: float) -> List[Condition]:
+    """Every stall condition present right now.  One failing detector never hides the rest."""
+    cron_list = load_cron_jobs(ctx.cron_jobs)
+    out: List[Condition] = []
+    for fn in (lambda: detect_queue_and_failed(ctx, cron_list, now),
+               lambda: detect_no_log_growth(ctx, now),
+               lambda: detect_gh_auth(ctx),
+               lambda: detect_engine_auth(ctx, now),
+               lambda: detect_gateway(ctx),
+               lambda: detect_crons(cron_list, now)):
+        try:
+            out.extend(fn())
+        except Exception as exc:  # pragma: no cover - defensive
+            print(f"stall-escalate: detector error {type(exc).__name__}: {exc}", file=sys.stderr)
+    return out
+
+
+# ---------------------------------------------------------------------------------------------
+# state
+# ---------------------------------------------------------------------------------------------
+
+def _state_path(state_dir: str, cid: str) -> str:
+    return os.path.join(state_dir, f"{cid}.json")
+
+
+def load_states(state_dir: str) -> Dict[str, Dict[str, Any]]:
+    out: Dict[str, Dict[str, Any]] = {}
+    for p in glob.glob(os.path.join(state_dir, "*.json")):
+        try:
+            with open(p, encoding="utf-8") as f:
+                data = json.load(f)
+        except Exception:
+            continue
+        if isinstance(data, dict) and data.get("id"):
+            out[data["id"]] = data
+    return out
+
+
+def save_state(state_dir: str, st: Dict[str, Any]) -> None:
+    os.makedirs(state_dir, exist_ok=True)
+    path = _state_path(state_dir, st["id"])
+    with open(f"{path}.tmp", "w", encoding="utf-8") as f:
+        json.dump(st, f, indent=2, sort_keys=True)
+    os.replace(f"{path}.tmp", path)
+
+
+def drop_state(state_dir: str, cid: str) -> None:
+    try:
+        os.remove(_state_path(state_dir, cid))
+    except OSError:
+        pass
+
+
+# ---------------------------------------------------------------------------------------------
+# reporting
+# ---------------------------------------------------------------------------------------------
+
+def stalled_minutes(st: Dict[str, Any], now: float) -> float:
+    start = st.get("since") or st["first_seen"]
+    return max(0.0, now - float(start) - float(st.get("paused_s") or 0.0)) / 60.0
+
+
+def hermes_tried(ctx: Ctx, st: Dict[str, Any], now: float) -> str:
+    """Read-only evidence of what Hermes' own self-fix rules did while the reason was known."""
+    parts = [f"self-fix window {int((now - st['first_seen']) // 60)} min "
+             f"(orchestrator tick, status reaper, auto_stall_recovery="
+             f"{get_flag('auto_stall_recovery', 'off', ctx.flags_path)})"]
+    card = st.get("card")
+    if card and card != FACTORY_CARD:
+        newer = sorted(
+            os.path.basename(p) for p in glob.glob(os.path.join(ctx.jobs_dir, f"{card}.r*.*"))
+            if p.endswith((".note", ".status")) and (_mtime(p) or 0) >= st["first_seen"])
+        parts.append("new round files: " + ", ".join(newer[:4]) if newer
+                     else "no new round, auto-recovery note or status for the card")
+    return "; ".join(parts)
+
+
+def build_summary(ctx: Ctx, st: Dict[str, Any], now: float) -> str:
+    action = NEXT_ACTIONS.get(st["key"].split(":", 1)[0], "inspect the factory host")
+    text = (f"factory stalled {int(stalled_minutes(st, now))} min: {st['reason']}. "
+            f"Hermes already tried: {hermes_tried(ctx, st, now)}. Next: {action}.")
+    return redact(text)[:SUMMARY_MAX]
+
+
+def send(ctx: Ctx, card: str, event: str, summary: str) -> bool:
+    report_bin = os.path.expanduser("~/.hermes/bin/factory-report.sh")
+    if not os.path.exists(report_bin):
+        report_bin = "factory-report.sh"
+    cmd = [report_bin, card, event, redact(summary)]
+    try:
+        rc, _ = _run(cmd, ctx.report_runner, timeout=60)
+    except Exception:
+        return False
+    return rc == 0
+
+
+# ---------------------------------------------------------------------------------------------
+# main pass
+# ---------------------------------------------------------------------------------------------
+
+def check(ctx: Ctx, now: Optional[float] = None, conditions: Optional[List[Condition]] = None) -> Dict[str, Any]:
+    """One pass.  Returns {"status": "off"|"ok", "posted": [...], "resolved": [...], "detected": [...]}."""
+    if not is_enabled(ctx.flags_path):
+        return {"status": "off"}
+    now = time.time() if now is None else now
+    threshold_s = threshold_minutes(ctx.flags_path) * 60
+    current = detect_all(ctx, now) if conditions is None else conditions
+    states = load_states(ctx.state_dir)
+    res: Dict[str, Any] = {"status": "ok", "posted": [], "resolved": [], "detected": [], "pending": []}
+
+    seen: Set[str] = set()
+    for c in current:
+        if c.id in seen:
+            continue
+        seen.add(c.id)
+        st = states.get(c.id)
+        if st is None:  # first detection: record, let Hermes self-fix, never post now
+            st = {"id": c.id, "key": c.key, "card": c.card, "first_seen": now, "escalated_at": None,
+                  "escalations": 0}
+            res["detected"].append(c.id)
+        st.update(reason=c.reason, since=c.since, paused_s=c.paused_s, last_seen=now)
+        known_s = now - float(st["first_seen"])
+        due = (known_s >= SELF_FIX_GRACE_S and stalled_minutes(st, now) * 60 >= threshold_s
+               and (not st.get("escalated_at") or now - float(st["escalated_at"]) >= DEDUPE_S))
+        if due:
+            summary = build_summary(ctx, st, now)
+            if send(ctx, c.card, EVENT, summary):
+                st["escalated_at"] = now
+                st["escalations"] = int(st.get("escalations") or 0) + 1
+                st["last_summary"] = summary
+                res["posted"].append(c.id)
+            else:
+                res["pending"].append(c.id)  # post failed: retried next pass, not recorded as sent
+        save_state(ctx.state_dir, st)
+
+    for cid, st in states.items():
+        if cid in seen:
+            continue
+        if st.get("escalated_at"):
+            mins = int((now - float(st["first_seen"])) // 60)
+            if not send(ctx, st.get("card") or FACTORY_CARD, RESOLVED_EVENT,
+                        f"factory progress resumed after {mins} min; cleared: {st.get('reason', st['key'])}"):
+                res["pending"].append(cid)
+                continue  # keep the state: retry the resolution next pass
+            res["resolved"].append(cid)
+        drop_state(ctx.state_dir, cid)
+    return res
+
+
+def main(argv: Optional[List[str]] = None) -> int:
+    """Cron entry point.  Prints one line per post (silent cron otherwise); never fails the cron."""
+    import argparse
+    ap = argparse.ArgumentParser(description="factory-86 stall escalation pass")
+    ap.add_argument("--state-dir")
+    ap.add_argument("--jobs-dir")
+    ap.add_argument("--tasks-dir")
+    ap.add_argument("--flags-path")
+    a = ap.parse_args(argv)
+    try:
+        res = check(default_ctx(state_dir=a.state_dir, jobs_dir=a.jobs_dir, tasks_dir=a.tasks_dir,
+                                flags_path=a.flags_path))
+    except Exception as exc:
+        print(f"stall-escalate error: {type(exc).__name__}: {exc}", file=sys.stderr)
+        return 0
+    for cid in res.get("posted", []):
+        print(f"escalated {cid}")
+    for cid in res.get("resolved", []):
+        print(f"resolved {cid}")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

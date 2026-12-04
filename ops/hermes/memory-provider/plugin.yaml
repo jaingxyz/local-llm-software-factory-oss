@@ -1,0 +1,6 @@
+name: garvis
+version: 0.2.0
+description: "Garvis memory (S6/M4) — git-backed Markdown KB; preferences frozen per session, exact recall per turn; on_memory_write mirrors Hermes memory writes (incl. background review) into the KB via its single writer. Local engines only (class P)."
+# Hooks are methods on the registered provider (Hermes MemoryManager calls
+# provider.on_memory_write(action, target, content, metadata=...) for every
+# external provider); register(ctx) is the only entry point needed.

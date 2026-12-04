@@ -1,0 +1,37 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!-- Guest-only LaunchDaemon (factory-101). Installed inside the VM by install-guest-agent.sh.
+     Runs the official Tart guest agent in RPC mode only (what `tart exec` needs), as the `factory` user.
+     No vdagent, so no clipboard sharing. -->
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>com.factory.tart-guest-agent</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>/usr/local/bin/tart-guest-agent</string>
+    <string>--run-rpc</string>
+  </array>
+  <key>UserName</key>
+  <string>factory</string>
+  <key>GroupName</key>
+  <string>staff</string>
+  <key>WorkingDirectory</key>
+  <string>$HOME</string>
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>HOME</key>
+    <string>$HOME</string>
+    <key>PATH</key>
+    <string>$HOME/.local/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
+  </dict>
+  <key>RunAtLoad</key>
+  <true/>
+  <key>KeepAlive</key>
+  <true/>
+  <key>StandardOutPath</key>
+  <string>$HOME/Library/Logs/tart-guest-agent.log</string>
+  <key>StandardErrorPath</key>
+  <string>$HOME/Library/Logs/tart-guest-agent.log</string>
+</dict>
+</plist>

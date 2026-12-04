@@ -1,0 +1,14 @@
+{
+  "name": "factory-metrics",
+  "label": "Factory metrics",
+  "description": "Live local-llm-software-factory metrics: merges, rounds, engines, tests, models, gaps (local records only)",
+  "icon": "BarChart3",
+  "version": "0.1.0",
+  "tab": {
+    "path": "/factory-metrics",
+    "position": "after:kanban"
+  },
+  "entry": "dist/index.js",
+  "css": "dist/style.css",
+  "api": "plugin_api.py"
+}

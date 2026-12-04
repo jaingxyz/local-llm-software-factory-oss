@@ -1,0 +1,66 @@
+# Stall 50, transient inference retry, Strands compaction (factory-60)
+
+The repo now does what the host overlays applied on 2026-11-16 do, so reinstalling `ops/hermes` cannot drop it.
+
+## Stall watchdog
+
+- `factory/s0/stall.py`: `STALL_MINUTES = 15` stays the repo default. `FACTORY_STALL_MINUTES` (a positive number)
+  overrides it. The value is read **when the check runs**, not when the module is imported, and invalid or
+  non-positive values are ignored with a warning.
+- `factory/runner/stall.py` (`stall-check`): if `FACTORY_STALL_MINUTES` is set, it replaces the `stall_minutes`
+  stored in `state/stall/<card>.json`, so an older timeout from a prior state file is never pinned. If it is
+  not set, the persisted value is kept.
+- `ops/hermes/factory-job.sh`: the watchdog message reads `STALLED (${FACTORY_STALL_MINUTES:-15}m …)`.
+  `LIMIT=${JOB_LIMIT:-3480}` is the repo default (58 min). A 50-min stall plus one 300 s check
+  interval (3300 s) still fits under the old Hermes 3600 s *cron* script cap. factory-63 detached
+  the job from that cron (`docs/runner-wrappers.md`), so the host `JOB_LIMIT=6480` (t-ref) is not
+  killed at 3600 s; the job watchdog is what ends the round as `aborted watchdog-timeout`. Either that timeout or a stall abort (`aborted stalled`) takes the `hermes_timeout_split` path (Claude reviews and splits onto Hermes sub-cards; see `docs/engine-fallback.md`), not the Engine-line Claude coding fallback.
+- Host policy keys: `~/.hermes/config/factory-stall.env` (t-ref, 1 Dec 2026) has `FACTORY_STALL_MINUTES=100` and `JOB_LIMIT=6480` (100 min stall + 5 min check + 8 min slack, same slack as the earlier 50 / 3480 host policy). `JOB_LIMIT` is captured once at job start (next rounds only). `FACTORY_STALL_MINUTES` is read from the process environment by stall-check children, who inherit the parent job's value, so a running job also keeps the minutes it started with. Rollback: restore the sibling `.bak-before-stall100-*` (or the earlier `.bak-before-stall50-*`).
+  `factory-run-round.sh` sources it with `set -a`, so the keys are exported to the job and its stall-check
+  children.
+
+## Transient inference retry (Strands engine)
+
+`factory/engine/strands_retry.py` provides `TransientRetryHook`. `_create_agent` attaches it through `_agent_hooks`.
+It hooks `AfterModelCallEvent` and sets `event.retry = True`, so only **that model call** is repeated. The
+session is not repeated, and tool calls and commits are never duplicated.
+
+1. A transient error (EventLoopException "transient engine error", Metal command-buffer abort, connection
+   reset/refused, 502/503/429, …) gets up to 3 retries, with 2 s, 4 s and 8 s backoff.
+2. If the call still fails, the hook health-checks `http://127.0.0.1:8000/v1/models`. If the server is down, it
+   runs `launchctl kickstart -k gui/<uid>/com.example.rapidmlx` **at most once per session**, waits up to 90 s
+   for the server to come back, and then makes one more attempt.
+3. If that attempt also fails, the error propagates (the round fails, as before). Non-transient errors are
+   never retried.
+
+Keys (the same names as the host overlay): `FACTORY_ENGINE_RETRY_MAX` (default 3), `FACTORY_MLX_ALLOW_RESTART`,
+`FACTORY_MLX_HEALTH_URL` (loopback only) and `FACTORY_MLX_LAUNCHAGENT`.
+If the host overlay `~/.hermes/python-overlays/factory_host_hooks.py` has already patched
+`OpenAIModel.stream`, the repo hook is not attached, so retries and restarts are not stacked. You can retire
+that overlay once this card is installed.
+
+Rollback (host): `~/.hermes/scripts/rollback-stall50-20261116-063204.sh` (backups `*.bak-before-stall50-20261116-063204`).
+
+## Conversation compaction (Strands engine)
+
+`_create_agent` sets `context_window_limit=65536` on the `OpenAIModel` and passes
+`conversation_manager=_build_conversation_manager()`:
+
+- `SummarizingConversationManager` with `summarization_agent=None`, so summaries use the agent's own local
+  `:8000` model ($0). Other settings:
+  - proactive compression at `0.65` (~42,598 tokens)
+  - `pin_first=1` (the task spec)
+  - `preserve_recent_messages=10`
+  - `summary_ratio=0.3`
+  - `SUMMARIZE_PROMPT`, which keeps the task, the changes made, the latest test failures and open blockers
+- Fallback, if that manager is unavailable: `SlidingWindowConversationManager(should_truncate_results=True)`
+  with the same threshold and pin, and a window of 40 messages.
+- `TokenCapHook` (factory-43d) still trims old tool output at `STRANDS_TOKEN_CAP`.
+
+The host overlay is `~/.hermes/python-overlays/factory_compaction_hooks.py`. It defers when a
+`conversation_manager` is passed, which the repo now does. Rollback (host):
+`~/.hermes/scripts/rollback-compaction-20261116-064541.sh`.
+In the repo, revert this card's commit.
+
+Tests: `tests/test_factory60_stall_retry_compaction.py`. These use a fake Strands model and mocked
+health/restart/sleep; no GPU or server is involved.

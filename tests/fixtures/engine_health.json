@@ -1,0 +1,6 @@
+{
+  "strands": {"state": "closed", "healthy": true, "last_updated": "2026-01-02T00:00:00Z"},
+  "claude": {"state": "open", "healthy": false, "opened_at": "2026-01-01T00:00:00Z", "reason": "failures"},
+  "hermes": {"state": "half_open", "next_probe_at": "2026-01-03T00:00:00Z"},
+  "agy": {"healthy": true}
+}

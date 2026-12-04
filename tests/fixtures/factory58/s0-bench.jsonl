@@ -1,0 +1,2 @@
+{"type": "meta", "ts": "2026-10-24T15:56:44-07:00", "hw_memsize": 68719476736}
+{"ts": "2026-10-24T15:57:55-07:00", "n_agents": 1, "context_cap": 32768, "wall_s": 64.3, "aborted": false, "peak_used_gib": 39.33, "mean_ttft_s": 59.64, "mean_agent_decode_tok_s": 54.98}

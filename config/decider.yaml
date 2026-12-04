@@ -1,0 +1,32 @@
+# S5 decider model config (factory-52, docs/s5-decider.md).
+# Switch the decision model here; no code change needed.  Only used while
+# config/factory-flags.yaml has decider: shadow (shadow rows only; live routing
+# never changes).  decider: on is refused.
+decider:
+  # vLLM Semantic Router Decision 3.0 (Apache-2.0, per-option probabilities).
+  # the maintainer 2026-11-23: d3-flash.  Alternatives: vllm-sr/d3-mini, vllm-sr/d3,
+  # vllm-sr/d3-nano, or any id your endpoint serves.
+  model: vllm-sr/d3-flash
+  # vllm-metal (default, macOS MLX: VLLM_METAL_BACKEND=mlx vllm serve <model>)
+  # | systemone (any pinned /v1/systemone endpoint)
+  # | openai_compatible (/v1/chat/completions, JSON probabilities)
+  # | heuristic (never call a model; rules-only decide())
+  backend: vllm-metal
+  # Loopback System One base.  Never :8000 (Qwen3.6-35B) - refused.
+  endpoint: http://127.0.0.1:8020
+  # Used when the configured model does not fit memory headroom or does not answer.
+  fallback_model: vllm-sr/d3-mini
+  # Optional pinned Hugging Face revision (commit sha) for official vllm-sr/* repos.
+  revision: null
+  timeout_sec: 10
+  # Free wired memory required on top of the model footprint before loading it.
+  headroom_margin_mb: 2048
+  # Resident footprint in MB for the headroom gate.  d3-flash = official
+  # checkpoint (~16.8 GB; 8-bit community serves ~10.5 GB).  The others are
+  # estimates - correct them once measured.  A model missing here never passes
+  # the local headroom gate unless the endpoint already serves it.
+  models:
+    vllm-sr/d3-flash: 16800
+    vllm-sr/d3-mini: 5000
+    vllm-sr/d3-nano: 2500
+    vllm-sr/d3: 34000

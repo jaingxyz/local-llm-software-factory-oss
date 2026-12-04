@@ -1,0 +1,60 @@
+# FAKE Hermes config for tests (factory-77). Every secret below is invented.
+# api_key: sk-commented-out-fake-secret-000111
+model:
+  provider: custom
+  default: qwen3.6-35b-4bit
+  base_url: http://127.0.0.1:8000/v1
+  api_key: sk-fake-abc123-secret-token-value
+  context_length: 262144
+  max_tokens: 4096   # trailing comment
+providers:
+  rapid-mlx:
+    name: Rapid-MLX
+    api: http://127.0.0.1:8000/v1
+    api_key: another-fake-secret-key-xyz789
+    default_model: qwen3.6-35b-4bit
+    models:
+      - qwen3.6-35b-4bit
+    context_length: 262144
+mcp_servers:
+  example-mail:
+    command: $HOME/.nvm/versions/node/v24/bin/node
+    args:
+      - $HOME/code/example-mail-mcp/dist/index.js
+    env:
+      AZURE_CLIENT_ID: 14d82eec-204b-4c2f-b7e8-296a70dab67e
+      AZURE_TENANT: fake-neutral-env-value
+      SECRET_TOKEN: fake-secret-token-value-12345
+    enabled: true
+  example-chat:
+    command: $HOME/.local/bin/example-chat-mcp
+    args:
+      - --port
+      - "8765"
+    enabled: true
+database:
+  journal_mode: wal
+agent:
+  max_turns: 500
+  verbose: false
+  context_length: 131072
+terminal:
+  backend: local
+  cwd: .
+  timeout: 180
+  container_memory: 5120
+  container_disk: 51200
+  container_persistent: true
+  lifetime_seconds: 300
+telemetry:
+  shared_metrics:
+    enabled: true
+    send: true
+    offer_version: 2
+_config_version: 53
+plugins:
+  enabled:
+    - homeassistant
+    - langfuse
+kanban:
+  auto_decompose: false

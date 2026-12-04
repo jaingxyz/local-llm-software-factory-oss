@@ -1,0 +1,50 @@
+S1b proposed pipeline integration (NOT applied). Target: ~/code/sample-app-app-plan/pipeline/review.sh
+Apply only after Claude re-review and the maintainer's OK: cd ~/code/sample-app-app-plan && cp pipeline/review.sh pipeline/review.sh.bak-before-s1b-$(date +%Y%m%d-%H%M%S) && patch -p1 < <this file>
+With circuit_breaker: off the hook prints route:claude:off and review.sh behaves exactly as today.
+Grok interim review execution is left as a TODO for the wiring card (fails closed: card waits, nothing merges).
+Card class: the hook passes "" today. The wiring card MUST pass the real card class before the
+Grok branch is implemented (otherwise a class-P card could reach Grok when Claude is open); class-P cards route to Claude review either way
+(the maintainer decision 2026-10-24 17:43 PDT: class-P may be code-reviewed by Claude via the local CLI;
+if Claude is unavailable a class-P card waits, never Grok/local review).
+Grok interim review additionally requires grok_interim_review: on (separate flag).
+Rollback drain of the re-review queue: factory-breaker drain --review-cmd '<claude wrapper>'.
+Kill switch enforcement: Router.route and review.sh check killswitch.effective_route/allow; when kill_switch: on or state/KILL exists, grok review is blocked and the card waits.
+grok-reviewed, pending Claude re-review.
+
+--- a/pipeline/review.sh
++++ b/pipeline/review.sh
+@@ -36,6 +36,18 @@
+ short imperative checklist a smaller model can follow (or 'None.')
+ ## Non-blocking notes
+ brief."; fi
++# --- S1b circuit breaker hook (flag circuit_breaker in factory-flags.yaml; off => unchanged) ---
++FB="python3 $HOME/code/local-llm-software-factory/factory/breaker/cli.py"
++REVIEWER=$($FB route "$FID" "" review 2>/dev/null | awk -F: '/^route:/{print $2; exit}')
++case "$REVIEWER" in
++  ""|claude) : ;;                                   # flag off / shadow / Claude closed: today's path
++  WAIT) echo "breaker: no reviewer available, card waits"; finish ERROR; exit 0;;
++  grok) python3 -c 'import sys; from factory.s0 import killswitch; sys.exit(0 if killswitch.allow("grok") else 1)' 2>/dev/null || { echo "kill switch active: grok review blocked, card waits"; finish ERROR; exit 0; }
++        echo "breaker: Claude open -> Grok interim review (grok-reviewed, queued for Claude re-review)"
++        # TODO(S1b wiring card): run grok interim review here, write VERDICT, and on PASS+CI
++        # call record_grok_merge (tags grok-reviewed + appends state/rereview-queue.jsonl).
++        finish ERROR; exit 0;;
++esac
+ T0=$(date +%s)
+ claude -p "$PROMPT" --allowedTools "Read,Grep,Glob" --add-dir "$PLAN" --output-format json < "$DIFF" > "$TMP.json" 2> "$TMP.err" &
+ cp_pid=$!; ( sleep 1500; kill "$cp_pid" 2>/dev/null ) & wd=$!
+@@ -44,6 +55,15 @@
+ python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["result"])' "$TMP.json" > "$TMP" 2>>"$TMP.err" || cp "$TMP.json" "$TMP"
+ python3 "$P/lf-trace.py" claude "$FID-r$ROUND" "$TMP.json" card="$FID" lane="$LANE" round="$ROUND" kind=review duration_s=$(( $(date +%s) - T0 )) rc="$rc" || true
+ V=$(grep -m1 -oE 'VERDICT: *(PASS|CHANGES)' "$TMP" | grep -oE 'PASS|CHANGES')
++# Breaker input is INFRA-level only: Claude CLI stderr ($TMP.err), exit code, and -- only when the
++# CLI itself flags an error (is_error:true) -- its error "result" string. The review text is never
++# passed, so a review that discusses rate limits can't trip it.
++# rc 143/137 = our 1500 s watchdog killed a stall; rc 0 without VERDICT = model answered badly:
++# both are card-level (never trip).
++EI=$(python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); print(d["result"] if d.get("is_error") else "")' "$TMP.json" 2>/dev/null)
++if [ -n "$V" ]; then $FB record claude success "$FID" >/dev/null 2>&1 || true
++elif [ -z "$EI" ] && { [ "$rc" = 0 ] || [ "$rc" = 143 ] || [ "$rc" = 137 ]; }; then $FB record claude card-failure "$FID" --kind card >/dev/null 2>&1 || true
++else $FB record claude failure "$FID" "$EI" 0 --stderr-file "$TMP.err" --exit-code "$rc" >/dev/null 2>&1 || true; fi
+ if [ -n "$V" ]; then
+   [ -f "$OUT" ] && cp "$OUT" "$PLAN/reviews/$FID-claude.$(date +%Y%m%d-%H%M%S).md"
+   { echo "<!-- pipeline review: $FID round $ROUND, lane $LANE, diff $BASE..$HEAD, $(date '+%F %T %Z') -->"; cat "$TMP"; } > "$OUT"

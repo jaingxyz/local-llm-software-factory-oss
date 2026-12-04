@@ -1,0 +1,4 @@
+#!/usr/bin/env bash
+# Roll back the local-factory skill. Requires the factory checkout on PYTHONPATH. Uses FACTORY_PYTHON if set.
+set -euo pipefail
+exec "${FACTORY_PYTHON:-python3}" -m factory.learn.local_factory_skill rollback "$@"

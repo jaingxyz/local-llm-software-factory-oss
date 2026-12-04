@@ -1,0 +1,48 @@
+# config/engines.yaml — engine command definitions (S2).
+#
+# The interpreter is the factory venv ~/.venvs/factory
+# (strands installed there; code lives in repo).
+#
+version: 1
+
+engines:
+  hermes:
+    description: "Local Hermes Agent (Qwen via :8000)"
+    type: local
+    cmd:
+      - "hermes"
+      - "chat"
+      - "--query-file"
+      - "PROMPT_FILE"
+      - "--oneshot"
+      - "--in"
+      - "WORKDIR"
+    note: "Verified command; matches Hermes CLI invocation"
+
+  strands:
+    description: "Strands session runner (target command from DECISION.md)"
+    type: local
+    cmd:
+      - "~/.venvs/factory/bin/python"
+      - "~/code/local-llm-software-factory/factory/engine/strands_session.py"
+      - "WORKDIR"
+      - "PROMPT_FILE"
+    note: "Interpreter is the factory venv ~/.venvs/factory (strands installed there; code lives in repo)."
+
+  antigravity:
+    description: "Antigravity CLI (agy) Coding Engine (S4)"
+    type: cloud
+    cmd:
+      - "agy"
+      - "-p"
+      - "<task>"
+      - "--mode"
+      - "accept-edits"
+      - "--sandbox"
+      - "--settings"
+      - "<settings>"
+      - "--output-format"
+      - "json"
+      - "--print-timeout"
+      - "<cap>"
+    note: "Non-local cloud engine; requires antigravity flag (off|trial|on) and refuses class-P"

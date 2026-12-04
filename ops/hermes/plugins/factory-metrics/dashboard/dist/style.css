@@ -1,0 +1,46 @@
+.fm-root { padding: 16px; display: flex; flex-direction: column; gap: 16px; }
+.fm-header { display: flex; align-items: baseline; gap: 12px; flex-wrap: wrap; }
+.fm-h2 { font-size: 1.4rem; font-weight: 600; margin: 0; }
+.fm-h3 { font-size: 1rem; font-weight: 600; margin: 0 0 8px; }
+.fm-headline { margin: 0; line-height: 1.5; }
+.fm-muted { opacity: 0.7; font-size: 0.85rem; }
+.fm-refresh { margin-left: auto; }
+.fm-stats { display: grid; grid-template-columns: repeat(auto-fit, minmax(140px, 1fr)); gap: 12px; }
+.fm-stat { border: 1px solid rgba(127, 127, 127, 0.25); border-radius: 8px; padding: 10px; }
+.fm-stat-value { font-size: 1.5rem; font-weight: 600; }
+.fm-stat-label { font-size: 0.8rem; opacity: 0.7; }
+.fm-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(420px, 1fr)); gap: 16px; }
+.fm-card { border: 1px solid rgba(127, 127, 127, 0.25); border-radius: 8px; }
+.fm-card-body { padding: 12px; }
+.fm-chart { width: 100%; height: auto; }
+.fm-bar { fill: currentColor; opacity: 0.55; }
+.fm-bar-label, .fm-axis { font-size: 10px; fill: currentColor; opacity: 0.75; }
+.fm-line { fill: none; stroke: currentColor; stroke-width: 2; opacity: 0.8; }
+.fm-dot { fill: currentColor; }
+.fm-table-wrap { overflow-x: auto; max-height: 520px; overflow-y: auto; }
+.fm-table { width: 100%; border-collapse: collapse; font-size: 0.85rem; }
+.fm-table th, .fm-table td { text-align: left; padding: 4px 8px; border-bottom: 1px solid rgba(127, 127, 127, 0.2); white-space: nowrap; }
+.fm-table th { position: sticky; top: 0; background: inherit; }
+.fm-sortable { cursor: pointer; user-select: none; }
+.fm-filter { margin-bottom: 8px; padding: 4px 8px; width: 260px; background: transparent; color: inherit;
+  border: 1px solid rgba(127, 127, 127, 0.4); border-radius: 6px; }
+.fm-empty { opacity: 0.6; font-style: italic; }
+.fm-error { color: #d33; }
+.fm-pre { font-size: 0.8rem; max-height: 240px; overflow: auto; }
+/* factory-89 time-range control */
+.fm-time-range { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 16px; }
+.fm-time-range-label { font-weight: 600; font-size: 0.9rem; }
+.fm-time-range-presets { display: flex; flex-wrap: wrap; gap: 4px; }
+.fm-time-range-custom { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; font-size: 0.85rem; }
+.fm-time-range-custom input { background: transparent; color: inherit; padding: 2px 6px;
+  border: 1px solid rgba(127, 127, 127, 0.4); border-radius: 6px; }
+.fm-time-btn { background: transparent; color: inherit; cursor: pointer; padding: 3px 10px; font-size: 0.85rem;
+  border: 1px solid rgba(127, 127, 127, 0.4); border-radius: 6px; }
+.fm-time-btn:disabled { opacity: 0.4; cursor: default; }
+.fm-time-active { background: rgba(127, 127, 127, 0.25); font-weight: 600; border-color: currentColor; }
+/* factory-98 LoRA rollback command (text only) */
+.fm-rollback { margin-top: 8px; padding: 6px 10px; border-left: 3px solid currentColor; border-radius: 4px; }
+.fm-code { font-family: ui-monospace, monospace; user-select: all; padding: 1px 6px;
+  background: rgba(127, 127, 127, 0.15); border-radius: 4px; }
+.fm-window { padding: 6px 10px; border-left: 3px solid currentColor; background: rgba(127, 127, 127, 0.08);
+  border-radius: 4px; font-size: 0.9rem; }

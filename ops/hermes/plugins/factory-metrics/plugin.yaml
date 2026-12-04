@@ -1,0 +1,12 @@
+name: factory-metrics
+label: Factory metrics
+kind: standalone
+version: 0.1.0
+author: local-llm-software-factory
+description: >
+  Dashboard-only plugin: a "Factory metrics" tab at /factory-metrics (after Kanban)
+  showing live local-llm-software-factory metrics read from local records. It
+  registers no tools and no hooks; its API (dashboard/plugin_api.py) only serves
+  the collector's snapshot JSON behind the dashboard's normal session auth.
+provides_tools: []
+provides_hooks: []

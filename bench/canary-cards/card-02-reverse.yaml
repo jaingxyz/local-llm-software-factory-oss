@@ -1,0 +1,7 @@
+id: canary-02-reverse
+title: Add string reverse function
+data_class: O
+base_branch: main
+spec: |
+  Create str_utils.py with a function `reverse_string(s: str) -> str` returning s[::-1].
+  Create test_str_utils.py with a pytest test `test_reverse_string()` verifying that `reverse_string("hello") == "olleh"` and `reverse_string("") == ""`.
