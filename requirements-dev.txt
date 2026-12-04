@@ -2,4 +2,4 @@
 # tests/test_fresh_clone_imports.py checks every third-party import under
 # tests/ and factory/ is pinned here or in requirements.txt (factory-118).
 -r requirements.txt
-pytest==9.1.1
+pytest==9.2.0
