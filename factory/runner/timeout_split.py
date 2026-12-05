@@ -21,6 +21,7 @@ whose flags file predates this flag still takes the new path.
 """
 from __future__ import annotations
 
+import glob
 import os
 import re
 import subprocess
@@ -341,11 +342,51 @@ def _is_repo_path(path: str) -> bool:
     path = (path or "").strip().strip(".,;:)")
     if not path or " " in path or path.startswith(("~", "/", "http://", "https://")):
         return False
-    if path.startswith("..") or os.path.isabs(path):
+    if path.startswith("..") or os.path.isabs(path) or ".." in path.split("/"):
         return False
     # Only repo-relative paths (dir/file). Bare names like timeout_split.py are too
     # ambiguous and would fail a root-level existence check on ordinary splits.
     return "/" in path
+
+
+_SYMBOL_SUFFIX_RE = re.compile(r"(?:::|:|#).*$")
+
+
+def normalize_ref(ref: str) -> str:
+    """The file path of a reference such as ``factory/x.py:func`` or ``factory/x.py::Cls.m``.
+
+    A split must be refused only for a missing *file*, never for a symbol, a line number or a
+    pytest node id after the path. Symbols are not checked at all.
+    """
+    return _SYMBOL_SUFFIX_RE.sub("", (ref or "").strip().strip(".,;:)")).strip()
+
+
+_IMPLIED_EXTENSIONS = (".py", ".sh", ".md", ".yaml", ".yml", ".json", ".toml")
+
+
+def path_exists(root: str, rel: str) -> bool:
+    """True when ``rel`` exists under ``root``, tolerating a missing extension or a glob.
+
+    ``tests/test_pr_description`` matches ``tests/test_pr_description.py`` (one of the implied
+    extensions, exactly; a sibling such as ``test_pr_description_x.py`` does not count), and
+    ``tests/test_x*.py`` matches by glob.  Nothing outside ``root`` ever matches.
+    """
+    if not rel or ".." in rel.replace("\\", "/").split("/") or os.path.isabs(rel):
+        return False
+    real_root = os.path.realpath(root)
+
+    def inside(path: str) -> bool:
+        real = os.path.realpath(path)
+        return real == real_root or real.startswith(real_root + os.sep)
+
+    full = os.path.join(root, rel)
+    if os.path.lexists(full):
+        return inside(full)
+    if any(ch in os.path.basename(rel) for ch in "*?["):
+        return any(inside(m) for m in glob.glob(full))
+    if not os.path.splitext(os.path.basename(rel))[1]:
+        return any(os.path.isfile(full + ext) and inside(full + ext) for ext in _IMPLIED_EXTENSIONS)
+    return False
 
 
 def classify_referenced_paths(lines: Sequence[str]) -> Tuple[set, set]:
@@ -355,12 +396,19 @@ def classify_referenced_paths(lines: Sequence[str]) -> Tuple[set, set]:
     for raw in lines or []:
         line = raw or ""
         found: List[str] = []
+        spans = []
         for m in _BACKTICK_PATH_RE.finditer(line):
-            cand = m.group(1).strip().strip(".,;:)")
+            cand = normalize_ref(m.group(1))
             if _is_repo_path(cand):
-                found.append(cand)
+                spans.append(m.span())
+                if cand not in found:
+                    found.append(cand)
         for m in _BARE_PATH_RE.finditer(line):
-            cand = m.group(1).strip().strip(".,;:)")
+            # Already read whole from its backticks (a glob such as `tests/test_x_*.py` would
+            # otherwise be cut at the star), or a glob written without backticks.
+            if any(a <= m.start() < b for a, b in spans) or line[m.end():m.end() + 1] in ("*", "?", "["):
+                continue
+            cand = normalize_ref(m.group(1))
             if _is_repo_path(cand) and cand not in found:
                 found.append(cand)
         marks_new = bool(_NEW_MARK_RE.search(line)) or "new file" in line.lower() or "marked as new" in line.lower()
@@ -377,8 +425,7 @@ def validate_subcard_paths(subcards: Sequence[SubCard], worktree: Optional[str])
     for sub in subcards:
         existing, _new = classify_referenced_paths(list(sub.scope) + list(sub.tests))
         for rel in sorted(existing):
-            full = os.path.join(root, rel) if root else rel
-            if root and os.path.lexists(full):
+            if root and path_exists(root, rel):
                 continue
             errors.append(
                 f"{sub.card_id} references {rel} which does not exist in the worktree "

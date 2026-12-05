@@ -110,15 +110,25 @@ class Fixture:
                 p.write_text("#!/bin/bash\n")
         return self
 
-    def hide_system_tool(self, prefix: str) -> None:
+    def hide_system_tool(self, prefix: str, sources=("/usr/bin", "/bin")) -> None:
         """Make a tool the host happens to ship in /usr/bin or /bin invisible (a CI runner may have
-        its own python3.14): PATH's tail becomes a directory of links to everything else."""
+        its own python3.14): PATH's tail becomes a directory of links to everything else.
+
+        On usr-merged Linux, /bin is /usr/bin, so the same name is seen twice. Path.exists() is
+        false for a dangling symlink, so a second pass would raise FileExistsError; skip any
+        name that is already present, including dangling links.
+        """
         shadow = self.tmp / "sysbin"
         shadow.mkdir(exist_ok=True)
-        for d in ("/usr/bin", "/bin"):
-            for entry in Path(d).iterdir() if Path(d).is_dir() else ():
-                if not entry.name.startswith(prefix) and not (shadow / entry.name).exists():
-                    (shadow / entry.name).symlink_to(entry)
+        for d in sources:
+            root = Path(d)
+            for entry in root.iterdir() if root.is_dir() else ():
+                dest = shadow / entry.name
+                if dest.exists() or dest.is_symlink():
+                    continue
+                if entry.name.startswith(prefix):
+                    continue
+                dest.symlink_to(entry)
         self.path_tail = str(shadow)
 
     def run(self, *args: str) -> subprocess.CompletedProcess:
@@ -195,6 +205,27 @@ def test_missing_prereq_fails_section_1(fx):
     r = fx.run()
     assert r.returncode == 1
     assert sections(r.stdout)["§1"] == "FAIL"
+
+
+def test_hide_system_tool_tolerates_duplicate_dangling_names(tmp_path):
+    """usr-merged Linux lists /bin and /usr/bin as the same files; a dangling symlink
+    makes Path.exists() false, so the second pass must not try to link the name again."""
+    fx = Fixture(tmp_path)
+    a = tmp_path / "usrbin"
+    b = tmp_path / "bindir"
+    a.mkdir()
+    b.mkdir()
+    (a / "ok").write_text("x")
+    (a / "dangling").symlink_to(tmp_path / "missing-target")
+    (b / "ok").write_text("x")
+    (b / "dangling").symlink_to(tmp_path / "missing-target")
+    (b / "python3.14").write_text("hide me")
+    fx.hide_system_tool("python3.14", sources=(a, b))
+    shadow = tmp_path / "sysbin"
+    assert (shadow / "ok").is_symlink()
+    assert (shadow / "dangling").is_symlink()
+    assert not (shadow / "python3.14").exists()
+    assert not (shadow / "python3.14").is_symlink()
 
 
 def test_no_model_is_skip_not_fail_offline(fx):

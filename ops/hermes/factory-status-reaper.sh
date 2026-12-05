@@ -89,4 +89,13 @@ if [ -x "$RPY" ] && [ -d "$RR/factory" ] && [ -f "$RR/factory/progress_watch.py"
     fi
   fi
 fi
+# Finished-card branch cleanup: leftover wip/timeout-split snapshots and the
+# merged card branch of any card that is .done. Never deletes a branch for a
+# queued, running, or held-unfinished card. SHA logged first. Best-effort.
+if [ -x "${RPY:-}" ] && [ -d "${RR:-}/factory/runner" ] && [ -f "$RR/factory/runner/branch_cleanup.py" ]; then
+  HT="${FACTORY_TASKS_DIR:-$HOME/.hermes/handoffs/tasks}"
+  (cd "$RR" && "$RPY" -m factory.runner.branch_cleanup --sweep --repo "$RR" \
+    --jobs-dir "$J" --tasks-dir "$HT" --inbox-dir "$(dirname "$HT")/inbox") \
+    >>"$J/branch-cleanup-run.log" 2>&1 || true
+fi
 exit 0

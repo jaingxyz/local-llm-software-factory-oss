@@ -108,5 +108,15 @@ printf 'PR=%s\nmerge_commit=%s\nshort=%s\nwhen=%s\nhelper=factory-review-merge-g
   "$murl" "$mc" "${mc:0:7}" "$when" "$mrc" "$(basename "${mlog:-none}")" > "$J/$CARD.merged"
 printf 'merged %s into main at %s\nwhen: %s\nsee %s\n' "$murl" "${mc:0:7}" "$when" "${mlog:-jobs/$CARD.merge-*.log}" > "$T/$CARD.done"
 if [ -f "$T/$CARD.failed" ]; then cp -p "$T/$CARD.failed" "$T/$CARD.failed.cleared-$TS"; rm -f "$T/$CARD.failed"; fi
+# After .done: delete this card's leftover wip/timeout-split snapshots and its
+# merged card branch (remote and local). Never touches queued, running, or
+# held-unfinished cards. SHA is logged before each delete. Best-effort: a
+# cleanup failure must not change the merge result.
+_PY="${FACTORY_PY:-$HOME/.venvs/factory/bin/python}"; [ -x "$_PY" ] || _PY="python3"
+if [ -d "$R/factory/runner" ]; then
+  (cd "$R" && PYTHONPATH="$R" "$_PY" -m factory.runner.branch_cleanup --repo "$R" --card "$CARD" \
+    --jobs-dir "$J" --tasks-dir "$T" --inbox-dir "$(dirname "$T")/inbox") || \
+    echo "branch-cleanup warning: finished-card cleanup failed (merge itself succeeded)"
+fi
 echo "$(date '+%F %T %Z') merged $CARD -> ${mc:0:7}"
 exit 0

@@ -219,13 +219,22 @@ When the merge script exits 0 but `git log --merges main` does not yet show the 
 
 - **No force-push** — The script never uses `--force` or `--force-with-lease`
 - **No history rewrite** — Merge commits are linear; no rebase/amend on main
-- **No branch delete** — The script does not delete any branches (no `--delete-branch` flag on `gh pr merge`)
+- **No `--delete-branch` on merge** — `factory-merge-pr.sh` still does not pass `--delete-branch` to `gh pr merge`. GitHub's "automatically delete head branches" repo setting already removes merged PR heads. Finished-card branch cleanup (below) then removes that card's leftover `wip/timeout-split/*` snapshots and its merged card branch, which the weekly pruner misses because those snapshots have no merged PR at the exact tip.
 - **Private repo check** — Checks via `gh api` that *this* repo (local-llm-software-factory) is private (line 84); `config/repos.yaml` visibility is metadata only, no enforcement
 - **Bundle backup** — `git bundle create` to `~/.hermes/backups/` (line 89), NOT via `scripts/backup_restore.sh`
 - **Design docs kept current** — The factory-97 design-impact gate refuses a PR with no `docs/design/` change and no `Design impact: none — <reason>` line, and refuses a design-doc change that does not update the Current plan section and has no `Plan update: none — <reason>` line
 - **No kill switch check** — The script has no kill switch integration
 
 The script is at `~/.hermes/bin/factory-merge-pr.sh` (external to this repo).
+
+
+### Finished-card branch cleanup
+
+When a card finishes (`tasks/<card>.done`; the merge gate also writes `jobs/<card>.merged`, but a hand-written `.done` is enough), `python -m factory.runner.branch_cleanup` deletes that card's leftover `wip/timeout-split/<card>-rN` snapshot branches and its merged card branch (`card/<card>`, or `direct/<name>` when the card is `direct-<name>`), both on the remote (`git push origin --delete`, never force) and locally. A `git fetch --prune` runs first so stale remote-tracking refs (for example a PR head GitHub already deleted) are not treated as live. Every SHA is appended to `jobs/branch-cleanup.jsonl` before the delete, and a result line is appended after.
+
+It never deletes a branch for a queued, running, or held card. A leftover `.hold` on a card that is already `.done` (the usual timeout-split parent) does not protect it. A WIP snapshot is also kept while any queued, running, or held-unfinished card still names it in a `Base:` line, because timeout-split children start their worktree from that snapshot. If queue, waiting, hold, or running state cannot be read, it deletes nothing. A `card/` or `direct/` branch that still has unique unmerged content is skipped. WIP snapshots may not be ancestors of main; after the SHA is logged they are removed locally with `git branch -D`. A local branch that is still checked out in a worktree is left in place. A remote ref that no longer exists is treated as already gone; the tracking ref is pruned and the failing delete is not retried every tick.
+
+The merge gate calls this for the card it just marked `.done`. The status reaper sweeps all finished cards on each tick (best-effort; a failure does not fail the tick). This is separate from weekly maintenance (`factory/maintenance/weekly.py`), which only reports unless `--apply` is passed and only deletes a remote branch when a merged PR exists at the exact recorded tip.
 
 ## Post-pr checklists
 

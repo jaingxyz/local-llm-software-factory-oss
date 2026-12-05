@@ -171,3 +171,65 @@ Tests:
     assert not Path(env["tasks"], f"{PARENT}-a.md").exists()
     assert Path(env["tasks"], f"{PARENT}.hold").exists()
     assert load_queue(env["inbox"]) == []
+
+
+def test_symbol_suffixes_and_missing_py_do_not_refuse_a_split(tmp_path):
+    """A split is refused only for a missing file, never for a symbol, line number or node id after
+    the path, and a path without its extension matches the real file (4 Dec 2026: 147-d and 148)."""
+    repo = _init_repo(tmp_path / "repo")
+    (repo / "tests").mkdir()
+    (repo / "tests" / "test_pr_description.py").write_text("# t\n")
+    (repo / "tests" / "test_kb_a.py").write_text("# t\n")
+    (repo / "tests" / "test_kb_b.py").write_text("# t\n")
+    sub = timeout_split.SubCard(
+        card_id=f"{PARENT}-a", title="Symbols", order=1,
+        scope=[
+            "Reuse `factory/vm_ondemand.py:ensure_up` and `factory/vm_ondemand.py::Cls.method`",
+            "Read `factory/vm_ondemand.py:12` and `factory/vm_ondemand.py#anchor`",
+        ],
+        tests=["Extend `tests/test_pr_description` and `tests/test_kb_*.py`",
+               "Run `tests/test_pr_description.py::test_title`"],
+    )
+    assert timeout_split.validate_subcard_paths([sub], str(repo)) == []
+    existing, _new = timeout_split.classify_referenced_paths(sub.scope + sub.tests)
+    assert "factory/vm_ondemand.py" in existing  # symbols and line numbers are stripped
+    assert not any(":" in p or "#" in p for p in existing)
+
+
+def test_missing_file_is_still_refused_even_with_a_symbol_or_no_extension(tmp_path):
+    repo = _init_repo(tmp_path / "repo")
+    sub = timeout_split.SubCard(
+        card_id=f"{PARENT}-a", title="Missing", order=1,
+        scope=["Reuse `factory/not_there.py:func`"],
+        tests=["Extend `tests/test_not_there`"],
+    )
+    errors = timeout_split.validate_subcard_paths([sub], str(repo))
+    assert any("factory/not_there.py" in e and ":func" not in e for e in errors)
+    assert any("tests/test_not_there" in e for e in errors)
+
+
+def test_path_exists_extension_and_glob_rules(tmp_path):
+    (tmp_path / "tests").mkdir()
+    (tmp_path / "tests" / "test_x.py").write_text("")
+    assert timeout_split.path_exists(str(tmp_path), "tests/test_x")
+    assert timeout_split.path_exists(str(tmp_path), "tests/test_x.py")
+    assert timeout_split.path_exists(str(tmp_path), "tests/test_*.py")
+    assert not timeout_split.path_exists(str(tmp_path), "tests/test_y")
+    assert not timeout_split.path_exists(str(tmp_path), "tests/test_y.py")
+
+
+def test_path_exists_is_exact_and_stays_inside_the_root(tmp_path):
+    root = tmp_path / "wt"
+    (root / "tests").mkdir(parents=True)
+    (root / "factory" / "runner").mkdir(parents=True)
+    (root / "tests" / "test_x_other.py").write_text("")
+    (tmp_path / "outside.py").write_text("")
+    # a sibling that merely starts with the name does not count
+    assert not timeout_split.path_exists(str(root), "tests/test_x")
+    # a directory prefix does not count
+    assert not timeout_split.path_exists(str(root), "factory/run")
+    assert timeout_split.path_exists(str(root), "factory/runner")
+    # nothing outside the root, with or without a glob
+    assert not timeout_split.path_exists(str(root), "factory/../../outside.py")
+    assert not timeout_split.path_exists(str(root), "factory/../../*")
+    assert not timeout_split._is_repo_path("factory/../../etc/hosts")

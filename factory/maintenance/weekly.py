@@ -123,8 +123,13 @@ class _Lock:
 
 # ---------------------------------------------------------------- protection state
 
-def load_protection(jobs_dir: str, tasks_dir: str, inbox_dir: str) -> Set[str]:
-    """Cards whose worktrees/branches must not be touched. Raises ProtectionUnknown when unsure."""
+def load_protection(jobs_dir: str, tasks_dir: str, inbox_dir: str, include_holds: bool = True) -> Set[str]:
+    """Cards whose worktrees/branches must not be touched. Raises ProtectionUnknown when unsure.
+
+    ``include_holds=False`` returns only queued, waiting, or running cards so a
+    leftover timeout-split ``.hold`` on a finished card can be ignored by
+    finished-card branch cleanup.
+    """
     cards: Set[str] = set()
     state_dir = os.path.join(inbox_dir, "state")
     if not os.path.isdir(state_dir):
@@ -154,7 +159,8 @@ def load_protection(jobs_dir: str, tasks_dir: str, inbox_dir: str) -> Set[str]:
         task_names = os.listdir(tasks_dir)
     except OSError as e:
         raise ProtectionUnknown(f"tasks dir unreadable: {e}") from e
-    cards.update(n[: -len(".hold")] for n in task_names if n.endswith(".hold") and len(n) > len(".hold"))
+    if include_holds:
+        cards.update(n[: -len(".hold")] for n in task_names if n.endswith(".hold") and len(n) > len(".hold"))
     done = {n[: -len(".done")] for n in task_names if n.endswith(".done")}
     try:
         job_names = os.listdir(jobs_dir)

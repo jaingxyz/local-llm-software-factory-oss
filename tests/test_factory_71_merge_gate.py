@@ -205,6 +205,27 @@ class TestReviewMergeGate:
         assert not (home / "merge-pr-calls.log").exists()
 
 
+    def test_cleanup_failure_does_not_fail_the_gate(self, tmp_path):
+        """The post-done branch cleanup is best-effort; a failure must not change exit 0."""
+        home = _home(tmp_path)
+        repo = home / "code" / "local-llm-software-factory"
+        (repo / "factory" / "runner").mkdir(parents=True)
+        (repo / "factory" / "__init__.py").write_text("")
+        (repo / "factory" / "runner" / "__init__.py").write_text("")
+        (repo / "factory" / "runner" / "branch_cleanup.py").write_text(
+            "import sys\n"
+            "def main(argv=None):\n"
+            "    print(\"cleanup boom\")\n"
+            "    return 1\n"
+            "if __name__ == \"__main__\":\n"
+            "    sys.exit(main())\n"
+        )
+        _status(home, 1, f"done engine=claude tests=0 guest=skip review_route={CLAUDE_TOKENFILE} verdict=APPROVE")
+        res = _run_gate(home)
+        assert res.returncode == 0, res.stdout + res.stderr
+        assert (home / ".hermes" / "handoffs" / "tasks" / f"{CARD}.done").exists()
+        assert "branch-cleanup warning" in res.stdout
+
 # ---------------------------------------------------------------------------
 # factory-merge-pr.sh: Claude review gate (refusals happen before any GitHub call)
 # ---------------------------------------------------------------------------
