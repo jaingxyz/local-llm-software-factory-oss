@@ -49,6 +49,12 @@ def _log(env, text, rnd=1):
     Path(env["jobs"], f"{CARD}.r{rnd}.log").write_text(text)
 
 
+def _agy_flags(tmp_path, extra=""):
+    f = tmp_path / "flags-agy.yaml"
+    f.write_text("engine: strands\nescalation_engine: agy\n" + extra)
+    return str(f)
+
+
 def _decide(env, engine="strands", status="failed empty round engine=strands rc=1", probe=OK, crons=(), flags_path=None):
     return coder_fallback.decide(
         card=CARD, round=1, engine=engine, status=status,
@@ -100,8 +106,8 @@ def test_aborted_stall_after_oom_also_falls_back(env):
 def test_hermes_oom_skips_strands_on_shared_local_server(env, tmp_path):
     """Hermes OOM must not retry strands on the same local server; go to claude.
 
-    With engine: hermes the live chain is already hermes->claude->agy, so strands
-    is never walked and skipped is empty. With engine: strands (rollback) the
+    With engine: hermes the live chain is hermes->claude (agy only if
+    escalation_engine is agy). With engine: strands (rollback) the
     historical chain still visits strands and records the shared-server skip.
     """
     _task(env)
@@ -121,11 +127,11 @@ def test_hermes_oom_skips_strands_on_shared_local_server(env, tmp_path):
     assert d.skipped and d.skipped[0].startswith("strands: shares qwen_local")
 
 
-def test_unhealthy_engine_skipped(env):
+def test_unhealthy_engine_skipped(env, tmp_path):
     _task(env)
     _log(env, OOM_LOG)
     _open(env, "claude", reason="quota")
-    d = _decide(env)
+    d = _decide(env, flags_path=_agy_flags(tmp_path))
     assert (d.action, d.to_engine) == ("queue", "agy")
     assert d.skipped == ["claude: unhealthy (engine_health cooldown)"]
     assert "skipped claude: unhealthy" in d.reason
@@ -163,10 +169,10 @@ def test_class_p_with_override_goes_to_claude(env):
     assert (_decide(env).action, _decide(env).to_engine) == ("queue", "claude")
 
 
-def test_allowlist_antigravity_alias_applies_to_agy_only(env):
+def test_allowlist_antigravity_alias_applies_to_agy_only(env, tmp_path):
     _task(env, "Data class: O. Engine allowlist: strands, antigravity. Round cap: 3.")
     _log(env, OOM_LOG)
-    d = _decide(env)
+    d = _decide(env, flags_path=_agy_flags(tmp_path))
     assert (d.action, d.to_engine) == ("queue", "agy")
     assert d.skipped == ["claude: not in card engine allowlist"]
 
@@ -202,10 +208,11 @@ def test_quoted_oom_far_from_end_is_not_oom(env):
     assert not _decide(env).oom
 
 
-def test_claude_round_with_oom_text_keeps_agy_path(env):
+def test_claude_round_with_oom_text_keeps_agy_path(env, tmp_path):
     _task(env)
     _log(env, OOM_LOG.replace("strands", "claude"))
-    d = _decide(env, engine="claude", status="failed empty round engine=claude rc=1")
+    d = _decide(env, engine="claude", status="failed empty round engine=claude rc=1",
+                flags_path=_agy_flags(tmp_path))
     assert (d.action, d.to_engine, d.oom) == ("queue", "agy", False)
 
 

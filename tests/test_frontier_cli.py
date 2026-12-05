@@ -293,7 +293,7 @@ def test_agy_argv_matches_factory_job():
     assert ('agy -p "$(cat "$P")" --mode accept-edits --sandbox --settings "$AGS" --output-format json '
             '--print-timeout 40m </dev/null') in job
     assert cli.argv("P", "review", {}) == ["agy", "-p", "P", "--print-timeout", "30m"]
-    assert 'agy -p "$PROMPT" --print-timeout 30m >' in job
+    assert 'agy -p "$PROMPT" --print-timeout 30m </dev/null >' in job
 
 
 def test_review_mode_denies_edit_tools(example):

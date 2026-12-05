@@ -36,11 +36,11 @@ _FLAG_NAME = "auto_stall_recovery"
 # Historical / engine: strands map (CODER_FALLBACK_CHAIN): hermes -> strands is gated by
 # auto_stall_recovery (decide below). When engine: hermes, the live chain skips strands
 # (HERMES_FALLBACK_CHAIN: hermes -> claude); decide() queues nothing. After an OOM crash of a
-# local coder, coder_fallback.py walks the *active* chain (factory-43c, docs/oom-guard.md);
-# claude -> agy is the standing cloud fallback (coder_fallback.py).
-# Claude stays the reviewer on every fallback round.
-CODER_FALLBACK_CHAIN: Dict[str, str] = {"hermes": "strands", "strands": "claude", "claude": "agy"}
-HERMES_FALLBACK_CHAIN: Dict[str, str] = {"hermes": "claude", "strands": "claude", "claude": "agy"}
+# local coder, coder_fallback.py walks the *active* chain (factory-43c, docs/oom-guard.md).
+# Claude stays the reviewer on every fallback round. There is no automatic claude -> agy
+# hop; that hop is added only when escalation_engine is explicitly set to agy.
+CODER_FALLBACK_CHAIN: Dict[str, str] = {"hermes": "strands", "strands": "claude"}
+HERMES_FALLBACK_CHAIN: Dict[str, str] = {"hermes": "claude", "strands": "claude"}
 
 _DATA_CLASS_RE = re.compile(r"Data class:\s*([OP])\b", re.IGNORECASE)
 # Per-card override written by the maintainer in the task file header, e.g.
@@ -52,10 +52,19 @@ _OVERRIDE_RE = re.compile(
 
 
 def active_fallback_chain(flags_path: Optional[str] = None) -> Dict[str, str]:
-    """Return the live coder fallback chain for the engine flag (installed checkout if omitted)."""
+    """Return the live coder fallback chain for the engine flag (installed checkout if omitted).
+
+    The claude -> agy hop is opt-in via escalation_engine: agy. The default
+    (claude) never routes a failed Claude round onto agy automatically.
+    """
     if get_local_builder(flags_path) == "hermes":
-        return dict(HERMES_FALLBACK_CHAIN)
-    return dict(CODER_FALLBACK_CHAIN)
+        chain = dict(HERMES_FALLBACK_CHAIN)
+    else:
+        chain = dict(CODER_FALLBACK_CHAIN)
+    from factory.s0.escalation import escalation_target
+    if escalation_target(flags_path) == "agy":
+        chain["claude"] = "agy"
+    return chain
 
 
 def next_fallback_coder(engine: str, flags_path: Optional[str] = None) -> Optional[str]:
@@ -492,6 +501,7 @@ def _reschedule_deferral(
                 f'export PYTHONPATH="{shlex.quote(_CODE_ROOT)}:${{PYTHONPATH:-}}"\n'
                 'PY="${PY:-$HOME/.venvs/factory/bin/python}"\n'
                 f'exec "$PY" -m factory.runner.hooks auto-recover {quoted_args}\n')
+    # nosemgrep: python.lang.security.audit.insecure-file-permissions.insecure-file-permissions -- intended mode for a private dir or an executable the factory runs
     os.chmod(path, 0o755)
 
     cron_cmd = [

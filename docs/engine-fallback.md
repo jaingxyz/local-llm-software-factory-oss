@@ -1,17 +1,15 @@
-# Engine fallback: agy as the escalation and fallback coder, Claude as the final fallback (factory-39)
+# Engine fallback: Claude as the default escalation and fallback coder (factory-39)
 
-When a card may be coded by a cloud engine (Claude coding is allowed for it) and a
-**Claude coding round fails**, the next round is queued automatically on **agy**
-(Antigravity CLI, `~/.local/bin/agy`). **Claude stays the reviewer.** Nothing changes
-for rounds that complete normally: a CHANGES REQUESTED verdict still queues the next
-round on the same engine.
+When a card may be coded by a cloud engine and a **local or Claude coding round fails**,
+the next round is queued on **Claude** by default. **Claude stays the reviewer.** Nothing
+changes for rounds that complete normally: a CHANGES REQUESTED verdict still queues the
+next round on the same engine.
 
-**Once a card has fallen back, it stays on agy.** factory-job.sh queues CHANGES REQUESTED
-fix rounds on the engine of the round that just ran, so every later round of that card is
-coded by agy (still reviewed by Claude). Nothing switches it back to Claude automatically.
-To return a card to Claude, delete the not-yet-run `fj-<card>-agy-r<N>.sh` wrapper and
-`hermes cron delete fj-<card>-r<N>`, then queue the round as usual with engine `claude`
-(e.g. `fj-<card>-claude-r<N>.sh` running `factory-job.sh <card> claude <N>`).
+A failed Claude coding round is queued on **agy** only when `escalation_engine: agy`
+is set (opt-in). In that case, factory-job.sh queues later CHANGES REQUESTED fix rounds
+on the engine of the round that just ran, so the card stays on agy until someone queues
+it on Claude again (delete the not-yet-run `fj-<card>-agy-r<N>.sh` wrapper and
+`hermes cron delete fj-<card>-r<N>`, then queue `factory-job.sh <card> claude <N>`).
 
 ## Chain
 
@@ -19,22 +17,22 @@ To return a card to Claude, delete the not-yet-run `fj-<card>-agy-r<N>.sh` wrapp
 
 ```python
 # engine: strands (rollback) — historical map, CODER_FALLBACK_CHAIN
-CODER_FALLBACK_CHAIN = {"hermes": "strands", "strands": "claude", "claude": "agy"}
+CODER_FALLBACK_CHAIN = {"hermes": "strands", "strands": "claude"}
 # engine: hermes (live default) — HERMES_FALLBACK_CHAIN; no automatic bounce to Strands
-HERMES_FALLBACK_CHAIN = {"hermes": "claude", "strands": "claude", "claude": "agy"}
+HERMES_FALLBACK_CHAIN = {"hermes": "claude", "strands": "claude"}
 ```
 
-The live chain is `auto_recovery.active_fallback_chain()`, which reads the `engine` flag from the installed checkout.
+The live chain is `auto_recovery.active_fallback_chain()`, which reads the `engine` flag from the installed checkout. The `claude` → `agy` hop is added only when `escalation_engine` is `agy`.
 
 | failed coder | next round on | driver | gate |
 |---|---|---|---|
-| hermes | agy (claude if agy is unavailable) when escalation reaches N failed local rounds or the task header is `Engine: hermes (fallback: agy).` (an explicit `fallback: claude` is honoured as written), or on OOM/low-headroom if `memory_degrade` is off; strands only when `engine: strands` and `auto_stall_recovery` is on | Declared Engine-line fallback and factory-50 escalation go through `coder_fallback.py` (factory-job.sh empty/failed path and the orchestrator tick). hermes→strands only via `auto_recovery.decide` when `engine: strands`. OOM/low-headroom with `memory_degrade` on stays local (no cloud coder only because of memory). | declared `Engine: … (fallback: …).` line; else `escalate_after_one_round` / `coder_fallback.py`; `auto_stall_recovery` (strands hop only) |
+| hermes | Claude when escalation reaches N failed local rounds or the task header is `Engine: hermes (fallback: claude).` (an explicit `fallback: claude` is honoured as written), or on OOM/low-headroom if `memory_degrade` is off; strands only when `engine: strands` and `auto_stall_recovery` is on | Declared Engine-line fallback and factory-50 escalation go through `coder_fallback.py` (factory-job.sh empty/failed path and the orchestrator tick). hermes→strands only via `auto_recovery.decide` when `engine: strands`. OOM/low-headroom with `memory_degrade` on stays local (no cloud coder only because of memory). | declared `Engine: … (fallback: …).` line; else `escalate_after_one_round` / `coder_fallback.py`; `auto_stall_recovery` (strands hop only) |
 | strands | claude | OOM/low headroom: `coder_fallback.py` (factory-43c, `docs/oom-guard.md`); other failures: engine escalation after N failed local rounds (factory-50, `docs/engine-escalation.md`) | escalation: `escalate_after_one_round` sets N (off => 2, on => 1) |
-| claude | agy | `factory/runner/coder_fallback.py` | always on (standing), guards below |
+| claude | agy | `factory/runner/coder_fallback.py` | only when `escalation_engine: agy` (opt-in); default has no claude → agy hop |
 | agy | claude (once per card, final fallback) | `coder_fallback.py`: a failed agy round (stall, timeout, empty, abort) queues r+1 on Claude, class-P, allowlist, kill-switch and Claude-breaker guards apply; no second hop back to agy | no earlier Claude coder round on the card |
 
-**agy first, Claude last.** Failed local rounds escalate to agy (factory-50, `docs/engine-escalation.md`, flag
-`escalation_engine`, default agy). If agy is the chosen coder but its headless probe fails (not signed in),
+**Claude first by default.** Failed local rounds escalate to Claude (factory-50, `docs/engine-escalation.md`, flag
+`escalation_engine`, default `claude`). Set the flag to `agy` to opt in to agy-first routing: if agy is the chosen coder but its headless probe fails (not signed in),
 it is not in the card's engine allowlist, or the class-P guard refuses it, the same round is queued on Claude
 instead (and the reason is recorded). A failed agy round hands the next round to Claude once per card, and a
 card that has already had a Claude coder round never goes back to agy by this path, so nothing loops
@@ -56,16 +54,17 @@ coding fallback, because `should_split` only matched `timeout`.) Instead
 `factory.runner.timeout_split` asks Claude for a read-only review of the partial work
 (card text + git log/diff + log tail), saves any uncommitted parent work to a WIP
 branch (`wip/timeout-split/<parent>-rN`), writes smaller sub-cards under `tasks/`
-with `Engine: hermes (fallback: agy).` and `Base:` that WIP branch, holds the
+with `Engine: hermes (fallback: claude).` and `Base:` that WIP branch, holds the
 parent, and releases the sub-cards on the inbox queue. Child worktrees start from
 the WIP branch (not a clean main) so they see the partial work. Before a split is
 accepted, file paths named in each child's scope and tests must exist in that
 worktree, unless the line marks the path as new (Add/Create/New…).
 
 An empty Hermes/Strands round (`failed empty round`, including rc=0 with no
-commits and no worktree diff) queues an agy coding fallback (Claude if agy is unavailable) even when the
-card header omitted a fallback. That automatic cloud fallback is
-capped to once per card (and still respects the card's round cap). A parent
+commits and no worktree diff) queues a Claude coding fallback even when the
+card header omitted a fallback. If `escalation_engine` is `agy`, that automatic
+cloud fallback is agy instead (Claude if agy is unavailable). The automatic
+cloud fallback is capped to once per card (and still respects the card's round cap). A parent
 timeout or stall still takes this split path, not a Claude takeover of the
 parent.
 
@@ -105,9 +104,9 @@ limit reached"), the reason is tagged `(quota)`.
    **or** the engine is `agy` (a failed agy round hands r+1 to Claude once per card; a second
    failure after that is reported as needs-action), **or** the task header must declare
    `Engine: <primary> (fallback: <next>).` and the failed round ran on that primary (the factory
-   uses `Engine: hermes (fallback: agy).` so an empty or failed Hermes round queues r+1 on agy,
-   or on Claude if agy is unavailable, within the card cap, instead of leaving a stuck
-   `<card>.failed` marker; an explicit `fallback: claude` is honoured as written, including by
+   uses `Engine: hermes (fallback: claude).` so an empty or failed Hermes round queues r+1 on Claude,
+   within the card cap, instead of leaving a stuck
+   `<card>.failed` marker; an explicit `fallback: agy` is honoured as written, including by
    escalation), **or** factory-50 escalation / the OOM path selected a target. A local coder with none of those still `skip`s
    (`no agy fallback after engine … (and no OOM crash)`).
 2. The round must have failed (see above). `done …`, `running` and `aborted preflight-refused` are skipped.
@@ -311,7 +310,8 @@ safe-flag check and `--classify-log`.
 
 The fallback above reacts after a Claude call has already failed. The quota window tells
 every job in advance that Claude's subscription quota is out until a given time. Until then,
-jobs make no Claude calls and use agy for class O cards.
+jobs make no Claude calls. They wait until the window ends, unless `escalation_engine` is
+`agy` and the card is class O with agy allowlisted, in which case they use agy.
 
 **State file:** `$HERMES_HOME/state/engines/claude-quota.json` (`HERMES_HOME` defaults to
 `~/.hermes`):
@@ -363,17 +363,19 @@ single re-probe:
 
 **While the window is active** (`quota_route`, decision rows in `state/learn/decisions.jsonl`):
 
-The swap to agy follows the same card rules as the reactive fallback above
-(`engine_quota.agy_refused`): the card must be class O **and**, if its task file has an
-`Engine allowlist:`, that list must contain `agy`. A class O card whose allowlist omits agy is
-treated like class P below (it waits; no agy, no Claude call), and the decision row's reason
-says `agy not in Engine allowlist`.
+Whether a live job may start agy during the window is `engine_quota.may_swap_to_agy`:
+`escalation_engine` must be `agy`, the card must be class O **and**, if its task file has an
+`Engine allowlist:`, that list must contain `agy`. `agy_refused` still covers only the
+class/allowlist half (used by historical merge-ok). When `may_swap_to_agy` refuses (the
+default, because the flag is `claude`), the card waits; no agy, no Claude call. The
+decision row's reason names the refusal (for example `escalation_engine is not agy` or
+`agy not in Engine allowlist`).
 
-| step | class O, agy allowed | class P (task file or `config/repos.yaml`; a missing task file counts as P) or an allowlist without agy |
+| step | opted in (`escalation_engine: agy`), class O, agy allowed | otherwise (default: flag is not `agy`; or class P — task file or `config/repos.yaml`, a missing task file counts as P; or an allowlist without agy) |
 |---|---|---|
 | review (`FACTORY_REVIEWER=claude`) | agy reviews with the same read-only prompt, with no permission-skip flag. There is no Claude call and no Claude fallback. Row: `reviewer_fallback`. | No agy and no Claude call. The status gets `hold=claude-quota` (route `claude-quota-wait`), and a needs-action asks for the review to be re-run after the reset. Row: `reviewer_fallback` with an empty `to_reviewer`. |
 | build round queued on claude | `ENGINE FALLBACK: claude -> agy`; agy runs in factory-62 safe mode. Row: `engine_fallback`. | Not started: `aborted preflight-refused claude-quota-wait`, plus a needs-action. |
-| fix/escalation round that would be claude | The wrapper is written for agy (`fj-<card>-agy-rN.sh`, reviewer still claude). Row: `engine_fallback`. | Nothing queued; needs-action "card waits (class P or agy not in its Engine allowlist)". |
+| fix/escalation round that would be claude | The wrapper is written for agy (`fj-<card>-agy-rN.sh`, reviewer still claude). Row: `engine_fallback`. | Nothing queued; needs-action "card waits (escalation_engine is not agy, class P, or agy not in its Engine allowlist)". |
 
 If agy gives no verdict during the window, the round HOLDs (`hold=claude-quota`) and no fix
 round is queued.

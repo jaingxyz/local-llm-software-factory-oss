@@ -32,6 +32,7 @@ GIB = 1024 ** 3
 
 
 def sh(cmd):
+    # nosemgrep: python.lang.security.audit.subprocess-shell-true.subprocess-shell-true -- constant local pipelines in a benchmark script, no external input
     return subprocess.run(cmd, shell=True, capture_output=True, text=True).stdout
 
 
@@ -99,6 +100,7 @@ def count_prompt_tokens(text):
             "stream": False}
     req = urllib.request.Request(URL + "/chat/completions", data=json.dumps(body).encode(),
                                  headers={"Content-Type": "application/json"})
+    # nosemgrep: python.lang.security.audit.dynamic-urllib-use-detected.dynamic-urllib-use-detected -- URL comes from local config or env, not request input
     with urllib.request.urlopen(req, timeout=600) as r:
         return json.load(r)["usage"]["prompt_tokens"]
 

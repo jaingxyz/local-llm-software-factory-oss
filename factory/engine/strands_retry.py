@@ -113,6 +113,7 @@ def health_check(url: str = DEFAULT_HEALTH_URL, timeout: float = 5.0) -> bool:
     """GET the local /v1/models; True on 2xx. Never raises."""
     try:
         from urllib.request import urlopen
+        # nosemgrep: python.lang.security.audit.dynamic-urllib-use-detected.dynamic-urllib-use-detected -- URL comes from local config or env, not request input
         with urlopen(url, timeout=timeout) as r:  # noqa: S310 - loopback URL only
             return 200 <= getattr(r, "status", 200) < 300
     except Exception:

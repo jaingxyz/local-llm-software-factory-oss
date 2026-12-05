@@ -92,6 +92,7 @@ def _create_trace(host, r: CardResult, auth: str, timeout: int = 5) -> bool:
             headers={"Content-Type": "application/json", "Authorization": auth},
             method="POST",
         )
+        # nosemgrep: python.lang.security.audit.dynamic-urllib-use-detected.dynamic-urllib-use-detected -- URL comes from local config or env, not request input
         with urllib.request.urlopen(req, timeout=timeout) as resp:
             return 200 <= resp.status < 300
     except Exception:
@@ -101,6 +102,7 @@ def _create_trace(host, r: CardResult, auth: str, timeout: int = 5) -> bool:
 def _post(host, score, auth, timeout):
     req = urllib.request.Request(host.rstrip("/") + "/api/public/scores", data=json.dumps(score).encode(),
                                  headers={"Content-Type": "application/json", "Authorization": auth}, method="POST")
+    # nosemgrep: python.lang.security.audit.dynamic-urllib-use-detected.dynamic-urllib-use-detected -- URL comes from local config or env, not request input
     with urllib.request.urlopen(req, timeout=timeout) as resp:
         return 200 <= resp.status < 300
 

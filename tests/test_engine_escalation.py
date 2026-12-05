@@ -65,11 +65,11 @@ def _route(env, rnd, engine="strands", flag="off", status=None):
 
 # --- s0 policy -------------------------------------------------------------------
 
-def test_target_is_agy_with_claude_as_final_fallback():
-    assert escalation.ESCALATION_TARGET == "agy"
+def test_target_is_claude_by_default():
+    assert escalation.ESCALATION_TARGET == "claude"
     assert escalation.FINAL_FALLBACK == "claude"
-    assert escalation.escalation_target() == "agy"  # committed flag default
-    assert "final fallback" in escalation.__doc__
+    assert escalation.escalation_target() == "claude"  # committed flag default
+    assert "opt-in" in escalation.__doc__ or "Claude" in escalation.__doc__
 
 
 @pytest.mark.parametrize("flag,n", [("off", 2), ("on", 1)])
@@ -177,7 +177,7 @@ def test_class_p_stays_local_unless_override(env):
     _task(env, "Data class: P. Round cap: 4.")
     _round(env, 1, STALLED)
     reason = _route(env, 1, flag="on").reason
-    assert reason.startswith("agy refused") and "claude refused" in reason
+    assert reason.startswith("claude refused") and "class P without Cloud coding override" in reason
     _task(env, "Data class: P. Round cap: 4.\nCloud coding override: the maintainer 2026-11-16 (test)")
     assert _route(env, 1, flag="on").action == "escalate"
 
@@ -554,7 +554,7 @@ def _route_agy(env, rnd=1, flag="on", probe=OK, engine="strands", flags_extra=No
 def test_escalation_goes_to_agy_when_allowlisted_and_signed_in(env):
     _task(env, "Data class: O. Engine allowlist: strands, claude, agy. Round cap: 4.")
     _round(env, 1, STALLED)
-    d = _route_agy(env)
+    d = _route_agy(env, flags_extra="escalation_engine: agy\n")
     assert (d.action, d.to_engine) == ("escalate", "agy")
     assert "reviewer stays claude" in d.reason
 
@@ -562,7 +562,8 @@ def test_escalation_goes_to_agy_when_allowlisted_and_signed_in(env):
 def test_escalation_falls_back_to_claude_when_agy_probe_fails(env):
     _task(env, "Data class: O. Engine allowlist: strands, claude, agy. Round cap: 4.")
     _round(env, 1, STALLED)
-    d = _route_agy(env, probe=lambda: ProbeResult(False, "agy models rc=1: not signed in"))
+    d = _route_agy(env, probe=lambda: ProbeResult(False, "agy models rc=1: not signed in"),
+                    flags_extra="escalation_engine: agy\n")
     assert (d.action, d.to_engine) == ("escalate", "claude")
     assert "agy headless unavailable" in d.reason and "not signed in" in d.reason
 
@@ -573,7 +574,7 @@ def test_escalation_skips_agy_when_not_in_allowlist(env):
 
     def boom():
         raise AssertionError("probe must not run for an allowlist-refused agy")
-    d = _route_agy(env, probe=boom)
+    d = _route_agy(env, probe=boom, flags_extra="escalation_engine: agy\n")
     assert (d.action, d.to_engine) == ("escalate", "claude")
     assert "agy not in card engine allowlist" in d.reason
 
@@ -588,12 +589,22 @@ def test_escalation_engine_flag_claude_is_the_rollback(env):
     assert (d.action, d.to_engine) == ("escalate", "claude")
 
 
+def test_escalation_engine_default_is_claude_even_when_agy_is_usable(env):
+    _task(env, "Data class: O. Engine allowlist: strands, claude, agy. Round cap: 4.")
+    _round(env, 1, STALLED)
+
+    def boom():
+        raise AssertionError("agy must not be tried when escalation_engine defaults to claude")
+    d = _route_agy(env, probe=boom)
+    assert (d.action, d.to_engine) == ("escalate", "claude")
+
+
 def test_agy_ok_even_when_claude_breaker_open(env):
     from factory.breaker.store import EngineHealthStore
     EngineHealthStore(env["health"]).update_engine("claude", "open", reason="quota")
     _task(env, "Data class: O. Engine allowlist: strands, claude, agy. Round cap: 4.")
     _round(env, 1, STALLED)
-    assert _route_agy(env).to_engine == "agy"
+    assert _route_agy(env, flags_extra="escalation_engine: agy\n").to_engine == "agy"
 
 
 def test_neither_usable_stays_local(env):
@@ -601,7 +612,8 @@ def test_neither_usable_stays_local(env):
     EngineHealthStore(env["health"]).update_engine("claude", "open", reason="quota")
     _task(env, "Data class: O. Engine allowlist: strands, claude, agy. Round cap: 4.")
     _round(env, 1, STALLED)
-    d = _route_agy(env, probe=lambda: ProbeResult(False, "not signed in"))
+    d = _route_agy(env, probe=lambda: ProbeResult(False, "not signed in"),
+                    flags_extra="escalation_engine: agy\n")
     assert (d.action, d.to_engine) == ("stay", "strands")
     assert "claude circuit breaker open" in d.reason
 
@@ -618,7 +630,22 @@ def test_wants_escalation_does_not_run_a_live_probe(env, monkeypatch):
 AGY_HEADER = "Data class: O. Engine allowlist: strands, claude, agy. Round cap: 4."
 
 
-def test_stalled_strands_round_at_threshold_queues_agy_and_wrapper_keeps_claude_reviewer(env):
+def test_stalled_strands_round_at_threshold_queues_claude_and_wrapper_keeps_claude_reviewer(env):
+    _task(env, AGY_HEADER)
+    _round(env, 1, CHANGES)
+    _round(env, 2, STALLED)
+    d = _fallback(env, 2)
+    assert (d.action, d.to_engine, d.next_round, d.escalated) == ("queue", "claude", 3, True)
+    calls = []
+    assert coder_fallback.apply(d, env["jobs"], env["scripts"], runner=lambda c: calls.append(c) or P(),
+                                state_dir=env["learn"], tasks_dir=env["tasks"])
+    wrapper = Path(env["scripts"], f"fj-{CARD}-claude-r3.sh").read_text()
+    assert "export FACTORY_REVIEWER=claude" in wrapper and f"factory-run-round.sh\" {CARD} claude 3" in wrapper
+    assert any("via escalation coder claude" in " ".join(c) for c in calls)
+
+
+def test_stalled_strands_round_queues_agy_when_escalation_engine_is_agy(env):
+    Path(env["flags_off"]).write_text(Path(env["flags_off"]).read_text() + "escalation_engine: agy\n")
     _task(env, AGY_HEADER)
     _round(env, 1, CHANGES)
     _round(env, 2, STALLED)
@@ -633,6 +660,7 @@ def test_stalled_strands_round_at_threshold_queues_agy_and_wrapper_keeps_claude_
 
 
 def test_escalation_to_agy_queues_claude_instead_when_agy_probe_fails(env):
+    Path(env["flags_off"]).write_text(Path(env["flags_off"]).read_text() + "escalation_engine: agy\n")
     _task(env, AGY_HEADER)
     _round(env, 1, CHANGES)
     _round(env, 2, STALLED)

@@ -45,7 +45,7 @@ def test_drift_accepts_three_values_and_rejects_others(monkeypatch):
     def _read(rel, errors):
         if rel == drift.FLAGS_YAML:
             return FLAGS_PATH.read_text().replace(
-                "factory_kb_recall: off", "factory_kb_recall: maybe", 1
+                "factory_kb_recall: shadow", "factory_kb_recall: maybe", 1
             )
         return real_read(rel, errors)
 
@@ -56,6 +56,6 @@ def test_drift_accepts_three_values_and_rejects_others(monkeypatch):
 
 def test_memory_provider_and_personal_memory_unchanged():
     data = yaml.safe_load(FLAGS_PATH.read_text())
-    assert {False: "off", True: "on"}.get(data["factory_kb_recall"], data["factory_kb_recall"]) == "off"
+    assert {False: "off", True: "on"}.get(data["factory_kb_recall"], data["factory_kb_recall"]) == "shadow"  # approved post-merge shadow
     assert data["memory_provider"] == "builtin"
     assert {False: "off", True: "on"}.get(data["personal_memory"], data["personal_memory"]) == "off"

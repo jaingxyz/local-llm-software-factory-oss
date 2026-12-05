@@ -208,6 +208,7 @@ def default_probe(url: str) -> Optional[list[str]]:
     if not url.startswith(("http://127.0.0.1:", "http://localhost:")):
         return None
     try:
+        # nosemgrep: python.lang.security.audit.dynamic-urllib-use-detected.dynamic-urllib-use-detected -- URL comes from local config or env, not request input
         with urllib.request.urlopen(url, timeout=PROBE_TIMEOUT_S) as r:  # noqa: S310 - loopback only
             d = json.loads(r.read().decode("utf-8", "replace"))
     except (OSError, ValueError):

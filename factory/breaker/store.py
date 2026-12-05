@@ -62,6 +62,7 @@ def _langfuse_event(event: Dict[str, Any]) -> None:
             host.rstrip("/") + "/api/public/ingestion", data=json.dumps(body).encode(),
             headers={"Content-Type": "application/json",
                      "Authorization": "Basic " + base64.b64encode(f"{pk}:{sk}".encode()).decode()})
+        # nosemgrep: python.lang.security.audit.dynamic-urllib-use-detected.dynamic-urllib-use-detected -- URL comes from local config or env, not request input
         urllib.request.urlopen(req, timeout=3).read()
     except Exception:
         return

@@ -7,7 +7,7 @@ factory-25 r3 on strands died with `ran out of memory` /
 
 | card | adds |
 |---|---|
-| factory-43a | `failed` round status on engine exit != 0; strands -> claude -> agy in the fallback chain |
+| factory-43a | `failed` round status on engine exit != 0; strands -> claude in the fallback chain (the claude -> agy hop is now opt-in; see `docs/engine-fallback.md`) |
 | factory-43b | OOM crash classifier, breaker OOM matcher, engine health |
 | factory-43c | automatic fallback round after an OOM |
 | factory-43d | Strands conversation token cap; Hermes context-cap install |
@@ -42,8 +42,8 @@ On exit 0 the final line is byte-identical to the old one (no `engine_rc` field)
 
 If the job dies while the status is `failed engine=…` (crash or signal during
 tests/review), `fin()` treats it like `running`. It logs `ABNORMAL EXIT`, rewrites the
-status to `aborted rc=N (...)`, reports `failed`, and for claude rounds runs the standing
-claude -> agy coder fallback. `failed engine=` is the only non-terminal `failed…` status:
+status to `aborted rc=N (...)`, reports `failed`, and for claude rounds runs the
+claude -> agy coder fallback only when `escalation_engine` is `agy`. `failed engine=` is the only non-terminal `failed…` status:
 `done …`, `aborted …` and every other `failed …` (e.g. `failed empty round …`) stay
 terminal for `fin()`.
 
@@ -67,17 +67,16 @@ A `done … engine_rc=N …` line is read by its verdict, as before.
 `factory/runner/auto_recovery.py`:
 
 ```python
-CODER_FALLBACK_CHAIN = {"hermes": "strands", "strands": "claude", "claude": "agy"}  # engine: strands
-HERMES_FALLBACK_CHAIN = {"hermes": "claude", "strands": "claude", "claude": "agy"}  # engine: hermes (live default; no bounce to Strands)
+CODER_FALLBACK_CHAIN = {"hermes": "strands", "strands": "claude"}  # engine: strands
+HERMES_FALLBACK_CHAIN = {"hermes": "claude", "strands": "claude"}  # engine: hermes (live default; no bounce to Strands)
 ```
 
-i.e. when `engine: strands`, hermes -> strands -> claude -> agy; when `engine: hermes` (live default), hermes -> claude -> agy. agy is the end, so the chain cannot loop.
-`next_fallback_coder("strands")` now returns `claude`.
+i.e. when `engine: strands`, hermes -> strands -> claude; when `engine: hermes` (live default), hermes -> claude. The claude -> agy hop is added only when `escalation_engine` is `agy` (`active_fallback_chain`); otherwise Claude is the end of the chain, so it cannot loop.
+`next_fallback_coder("strands")` returns `claude`.
 
 The strands -> claude entry only names the next coder. factory-43c queues that round
-automatically after an OOM crash (see below). Other existing drivers are unaffected: `coder_fallback.py` still acts only on engines whose next hop is `agy` (i.e.
-claude), and `auto_recovery.decide` still only recovers hermes rounds onto strands. See
-`docs/engine-fallback.md` for the claude -> agy guards.
+automatically after an OOM crash (see below). Other existing drivers are unaffected: `coder_fallback.py` still acts on the claude -> agy hop only when that hop is in the active chain, and `auto_recovery.decide` still only recovers hermes rounds onto strands. See
+`docs/engine-fallback.md` for the (opt-in) claude -> agy guards.
 
 ### Rollback
 
@@ -232,7 +231,7 @@ and the orchestrator from both queueing the round.
 - A non-OOM hermes/strands failure takes the same path as before: EMPTY ROUND reports
   `needs-action`, and the orchestrator applies `auto_stall_recovery` (hermes -> strands) when
   that flag is on.
-- claude -> agy (factory-39) is unchanged. A claude round is never classified as OOM.
+- claude -> agy (factory-39) is opt-in via `escalation_engine: agy`. A claude round is never classified as OOM.
 - A round whose engine OOM'd after it had already committed work still runs tests and review.
   Its status ends `done … engine_rc=N`, and the job queues the fix round on the same engine as
   before. Only a *failed* round (EMPTY ROUND or aborted) falls back.

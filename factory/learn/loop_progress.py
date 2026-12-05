@@ -214,6 +214,7 @@ def default_reporter(card: str, event: str, summary: str) -> None:
         if not os.path.exists(rep):
             rep = "factory-report.sh"
     try:
+        # nosemgrep: python.lang.security.audit.dangerous-subprocess-use-tainted-env-args.dangerous-subprocess-use-tainted-env-args -- argv list without a shell; the operator controls the env
         subprocess.run([rep, card, event, summary], capture_output=True, text=True,
                        check=False, timeout=120)
     except Exception:  # noqa: BLE001 - reporting must never break the caller

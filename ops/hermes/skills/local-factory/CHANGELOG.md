@@ -1,5 +1,14 @@
 # local-factory skill changelog
 
+## Routing update — 2026-12-04
+
+Default escalation and automatic empty-round fallback now use Claude, not agy.
+New cards and timeout-split children use `Engine: hermes (fallback: claude).`.
+Hermes stays the default builder and Claude stays the reviewer. The factory
+does not drive agy unless the `escalation_engine` flag is set to `agy`.
+Packaged version stays v3; Core engine-and-caps rules and the Learned
+timeout-split lines are updated to match.
+
 ## v3 — 2026-12-03
 
 Packaged baseline update (reviewed source PR, not an auto-promote). Engine

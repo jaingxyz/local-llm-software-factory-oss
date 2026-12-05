@@ -148,10 +148,11 @@ The hook is registered as an `auto-recover` subcommand in
 | `config/factory-flags.yaml` | Feature flag `auto_stall_recovery: false` |
 | `docs/auto-stall-recovery.md` | Architecture and hook integration docs |
 
-## Claude -> agy coder fallback
+## Claude coder fallback
 
-Failed `claude` coder rounds are handled by the standing coder fallback
-(`factory/runner/coder_fallback.py`, not gated by `auto_stall_recovery`); see
-`docs/engine-fallback.md`. The chain lives in `auto_recovery.CODER_FALLBACK_CHAIN`
-(when `engine: hermes`: hermes -> claude -> agy; when `engine: strands`: hermes -> strands -> claude -> agy; see
-`docs/oom-guard.md`).
+Failed `claude` coder rounds are handled by `factory/runner/coder_fallback.py`
+(not gated by `auto_stall_recovery`); see `docs/engine-fallback.md`. The default
+chain in `auto_recovery.CODER_FALLBACK_CHAIN` ends at Claude (when `engine: hermes`:
+hermes -> claude; when `engine: strands`: hermes -> strands -> claude). The
+claude -> agy hop is added only when `escalation_engine` is `agy`. See
+`docs/oom-guard.md`.

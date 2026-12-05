@@ -2,6 +2,7 @@
 .fm-header { display: flex; align-items: baseline; gap: 12px; flex-wrap: wrap; }
 .fm-h2 { font-size: 1.4rem; font-weight: 600; margin: 0; }
 .fm-h3 { font-size: 1rem; font-weight: 600; margin: 0 0 8px; }
+.fm-h4 { font-size: 0.9rem; font-weight: 600; margin: 12px 0 6px; }
 .fm-headline { margin: 0; line-height: 1.5; }
 .fm-muted { opacity: 0.7; font-size: 0.85rem; }
 .fm-refresh { margin-left: auto; }

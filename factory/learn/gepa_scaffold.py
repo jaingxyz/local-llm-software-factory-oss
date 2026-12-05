@@ -115,7 +115,8 @@ class PromptVariantLiveRefused(ValueError):
 def git_blob_sha(text: str) -> str:
     """The git blob id of *text* (``git hash-object``), for rollback provenance."""
     data = text.encode("utf-8")
-    return hashlib.sha1(b"blob %d\0" % len(data) + data).hexdigest()
+    # nosemgrep: python.lang.security.insecure-hash-algorithms.insecure-hash-algorithm-sha1 -- non-security identifier, not used for integrity
+    return hashlib.sha1(b"blob %d\0" % len(data) + data, usedforsecurity=False).hexdigest()
 
 
 def _repo_file(repo_root: Path, rel: str) -> Path:

@@ -1,11 +1,11 @@
 """Engine escalation for the round runner (factory-50, docs/engine-escalation.md).
 
 After N failed local (hermes/strands) rounds of a card, its next round is built
-by agy (the Antigravity CLI in headless safe mode); Claude stays the reviewer and
-is the final fallback coder: it builds the round only when agy is unavailable
+by Claude by default. Hermes stays the default builder and Claude stays the reviewer.
+Flag escalation_engine: agy is an opt-in that sends those rounds to agy (headless
+safe mode), with Claude as the final fallback coder if agy is unavailable
 (headless probe fails, e.g. not signed in), is not in the card's engine allowlist,
-or is refused by the class-P guard. Flag escalation_engine: claude restores the
-previous Claude-first routing. N = factory.s0.escalation.local_rounds_before_escalation()
+or is refused by the class-P guard. N = factory.s0.escalation.local_rounds_before_escalation()
 (flag escalate_after_one_round: off => 2, on => 1; default off).
 
 A failed local round is a hermes/strands build round that either ended without

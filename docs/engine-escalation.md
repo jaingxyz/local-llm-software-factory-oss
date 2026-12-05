@@ -1,19 +1,17 @@
-# Engine escalation: local rounds -> agy, Claude as final fallback (factory-50)
+# Engine escalation: local rounds -> Claude (agy opt-in) (factory-50)
 
 Automates what was done by hand: when a card's local (Strands/Hermes) rounds stall
-or keep getting CHANGES REQUESTED, the next round is built by **agy** (the Antigravity
-CLI in headless safe mode). Claude stays the reviewer and is the **final fallback
-coder**: it builds the round only if agy is unavailable (not signed in, headless probe
-fails), is not in the card's engine allowlist, is refused by the class-P guard, or (next
-round) a round on agy itself fails. Claude coding runs on the approved Claude Pro
-inference path (credits off, $0). Flag `escalation_engine: claude` restores the
-previous Claude-first routing.
+or keep getting CHANGES REQUESTED, the next round is built by **Claude** by default.
+Hermes stays the default builder and Claude stays the reviewer. Claude coding runs
+on the approved Claude Pro inference path (credits off, $0). Flag
+`escalation_engine: agy` is an opt-in that sends those rounds to agy (headless safe
+mode), with Claude as the final fallback coder if agy is unavailable.
 
 Policy: `factory/s0/escalation.py`. Wiring: `factory/runner/escalation_route.py`.
 
 ## When a card escalates
 
-After **N failed local rounds** the next round's coder is `agy` (flag `escalation_engine`, default `agy`), else `claude`.
+After **N failed local rounds** the next round's coder is `claude` (flag `escalation_engine`, default `claude`). Set the flag to `agy` to opt in to agy-first routing.
 
 | `escalate_after_one_round` | N |
 |---|---|
@@ -71,8 +69,8 @@ and never changes any flag.
 
 | Path | Trigger | What happens |
 |---|---|---|
-| `ops/hermes/factory-job.sh` fix-round queueing | build round ends without APPROVE + tests rc=0, round < 4 | `next_engine()` runs `python -m factory.runner.escalation_route`; the `fj-<card>-<engine>-r<N+1>.sh` wrapper uses the printed engine. When it differs, the wrapper exports `FACTORY_REVIEWER=claude` and the report reads `fix round rN escalated strands -> agy …; reviewer stays claude`. Exit 3 => round cap reached (needs-action, no round). Any other error => same engine (today's behaviour). |
-| `factory/runner/coder_fallback.py` (`fin()` / empty-round path of factory-job.sh) | local round failed (stall, timeout, empty, abort), not OOM | If the task header is `Engine: hermes (fallback: agy).` (or `Engine: <primary> (fallback: <next>).` and the failed round was on that primary), r+1 is queued on the declared fallback within the card cap (`escalated: false`; reason cites the Engine line) so no stuck `<card>.failed` marker is left. Else if escalation is due, r+1 is queued on agy (claude if agy is unavailable) with the usual de-dupe, one-agent and report-once guards; the `engine_fallback` row carries `escalated: true` and the report reads `via escalation coder agy`. Below N and with no declared fallback: unchanged (`skip`). |
+| `ops/hermes/factory-job.sh` fix-round queueing | build round ends without APPROVE + tests rc=0, round < 4 | `next_engine()` runs `python -m factory.runner.escalation_route`; the `fj-<card>-<engine>-r<N+1>.sh` wrapper uses the printed engine. When it differs, the wrapper exports `FACTORY_REVIEWER=claude` and the report reads `fix round rN escalated strands -> claude …; reviewer stays claude`. Exit 3 => round cap reached (needs-action, no round). Any other error => same engine (today's behaviour). |
+| `factory/runner/coder_fallback.py` (`fin()` / empty-round path of factory-job.sh) | local round failed (stall, timeout, empty, abort), not OOM | If the task header is `Engine: hermes (fallback: agy).` (or `Engine: <primary> (fallback: <next>).` and the failed round was on that primary), r+1 is queued on the declared fallback within the card cap (`escalated: false`; reason cites the Engine line) so no stuck `<card>.failed` marker is left. Else if escalation is due, r+1 is queued on Claude (or on agy when `escalation_engine: agy` and agy is usable) with the usual de-dupe, one-agent and report-once guards; the `engine_fallback` row carries `escalated: true` and the report reads `via escalation coder <engine>`. Below N and with no declared fallback: unchanged (`skip`). |
 | `factory/kanban/orchestrator.py` tick | card in failed/stuck state on a local engine | A declared Engine-line fallback, or `escalation_route.wants_escalation()`, routes the card through `coder_fallback` (same as above). Below N with no declared fallback: the auto-recovery / block paths are unchanged. |
 
 The CLI logs an `engine_escalation` row to the decision log whenever the threshold is
@@ -102,10 +100,9 @@ the same as before. Tests: `test_card_round_cap_below_4_stops_every_engine` and
 
 ## Grok / Antigravity
 
-Grok is not an escalation target. agy is the escalation and fallback coder (this document and
-`docs/engine-fallback.md`); a failed agy round hands the next round to Claude once per card.
-agy also remains the standing fallback for a failed *Claude* coder round, and the
-OOM/low-headroom chain is unchanged.
+Grok is not an escalation target. Claude is the default escalation and fallback coder (this document and
+`docs/engine-fallback.md`). agy is opt-in via `escalation_engine: agy`; a failed agy round then hands the next round to Claude once per card.
+The default OOM/low-headroom chain ends at Claude; the claude → agy hop is added only when the flag is `agy`.
 
 ## Factory autonomy policy note
 
@@ -124,8 +121,8 @@ This step is also listed in docs/STATUS.md under factory-50 until it is done.
 
 ## Rollback
 
-Set `escalation_engine: claude` in `config/factory-flags.yaml` to return to Claude-first
-escalation (agy is no longer tried). N comes from `escalate_after_one_round` (default off => 2).
+`escalation_engine: claude` is the default in `config/factory-flags.yaml`. Set it
+to `agy` only if the maintainer wants the factory to drive agy again. N comes from `escalate_after_one_round` (default off => 2).
 To stop escalation entirely, revert the `next_engine` call in factory-job.sh (queue on
 `$engine`) and the `escalation_route` branch in `coder_fallback.decide`. Touching
 `state/KILL` (kill switch) also refuses every escalation immediately.

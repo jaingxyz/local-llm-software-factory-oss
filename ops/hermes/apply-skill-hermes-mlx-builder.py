@@ -35,7 +35,7 @@ Current default is `engine: hermes`. Rollback: set `engine: strands` (no
   It inherits `~/.hermes/config.yaml`: Rapid-MLX at `http://127.0.0.1:8000/v1`,
   model `qwen3.6-35b-4bit`. Do not override the model or endpoint from the job.
 - No automatic hermes→strands recovery while the flag is hermes
-  (`auto_recovery.decide` is a no-op; `active_fallback_chain()` / `HERMES_FALLBACK_CHAIN` walks hermes→claude→agy (`CODER_FALLBACK_CHAIN` remains the historical hermes→strands map used when `engine: strands`)).
+  (`auto_recovery.decide` is a no-op; `active_fallback_chain()` / `HERMES_FALLBACK_CHAIN` walks hermes→claude (agy only if escalation_engine is agy) (`CODER_FALLBACK_CHAIN` remains the historical hermes→strands map used when `engine: strands`)).
   Escalation to Claude after N failed local rounds (`escalate_after_one_round`) is unchanged.
 - `fix_round` and auto-cap accept `engine: hermes`. Overlap uses the same local builder;
   Hermes has no OverlapPauseHook, so a pause falls back to the existing SIGSTOP path.

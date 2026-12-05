@@ -154,7 +154,7 @@ def test_prepare_new_pr_writes_template_files(tmp_path):
         return 0, " 2 files changed, 4 insertions(+)\n"
     src = prepare(CARD, spec_file=str(spec), worktree=str(tmp_path / "wt"), base="main", tests_log=str(log),
                   out_prefix=str(tmp_path / "pr"), run=run)
-    assert src == "template" and [c[0] for c in calls] == ["git"]  # no gh calls for a new PR
+    assert src == "template" and {c[0] for c in calls} == {"git"}  # no gh calls for a new PR
     body = (tmp_path / "pr.body").read_text()
     assert "tests: 5 failed, 5523 passed, 64 skipped, 3 warnings" in body
     _assert_clean(body)
@@ -304,3 +304,124 @@ def test_retrier_standalone_pr_template_and_engine(tmp_path):
     (wt_root / CARD / "PR_BODY.md").write_text(ENGINE_BODY)
     title, body = retrier._standalone_pr(CARD, **kw)
     assert title == "Add standalone PR bodies" and "Adds standalone PR bodies." in body
+
+
+# --- leak check integration (factory-147-d) ------------------------------------------------------
+def test_check_refuses_recalled_text_in_body():
+    body = f"Summary\n\nRecalled lesson: always verify.\n\n<!-- factory-card: {CARD} -->\n"
+    assert check("Add standalone PR bodies", body, CARD, ["Recalled lesson: always verify."])
+
+
+def test_check_refuses_recalled_text_in_title():
+    assert check("Recalled lesson: always verify.", "Body\n\n<!-- factory-card: " + CARD + " -->\n",
+                 CARD, ["Recalled lesson: always verify."])
+
+
+def test_check_passes_with_only_hidden_card_comment():
+    body = "Summary\n\n<!-- factory-card: " + CARD + " -->\n"
+    assert check("Add standalone PR bodies", body, CARD, ["Recalled lesson text"]) == []
+
+
+LEAKED = "Always rebase the card branch onto main before the review round."
+
+
+def _recall_on(monkeypatch, texts=(LEAKED,), timeout=False):
+    from factory import leak_check
+    monkeypatch.setattr(leak_check, "factory_kb_recall_mode", lambda *a: "on")
+    monkeypatch.setattr(leak_check, "recall_kb",
+                        lambda *a, **k: {"mode": "on", "timeout": timeout, "entry_texts": list(texts)})
+
+
+def test_check_with_card_loads_recalled_text_itself(monkeypatch):
+    _recall_on(monkeypatch)
+    body = f"Adds standalone PR bodies.\n\n{LEAKED}\n\n<!-- factory-card: {CARD} -->\n"
+    assert any("recalled KB text" in e for e in check("Add standalone PR bodies", body, CARD))
+    assert check("Add standalone PR bodies", ENGINE_BODY, CARD) == []
+
+
+def test_check_fails_closed_when_recall_times_out(monkeypatch):
+    _recall_on(monkeypatch, texts=(), timeout=True)
+    assert any("timed out" in e for e in check("Add standalone PR bodies", ENGINE_BODY, CARD))
+
+
+def test_build_refuses_engine_text_with_recalled_text(monkeypatch):
+    _recall_on(monkeypatch)
+    leaky = ENGINE_BODY.replace("Adds standalone PR bodies.", f"Adds standalone PR bodies. {LEAKED}")
+    title, body, source = build(CARD, SPEC, "", "tests: 1 passed", "Add standalone PR bodies", leaky)
+    assert source == "template" and LEAKED not in body
+    *_, source = build(CARD, SPEC, "", "tests: 1 passed", "Add standalone PR bodies", ENGINE_BODY)
+    assert source == "engine"
+
+
+def test_prepare_refuses_on_leaking_commit_message(monkeypatch, tmp_path):
+    _recall_on(monkeypatch)
+
+    def run(cmd):
+        return (0, f"feat: thing\n\n{LEAKED}\n\x00") if "log" in cmd else (0, "")
+    (tmp_path / "pr.title").write_text("stale\n")
+    src = prepare(CARD, spec_file="", worktree=str(tmp_path), base="main", tests_log="",
+                  out_prefix=str(tmp_path / "pr"), run=run)
+    assert src == "leak"
+    assert not (tmp_path / "pr.title").exists() and not (tmp_path / "pr.body").exists()
+
+
+def _git(cwd, *args):
+    env = {"GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@t", "GIT_COMMITTER_NAME": "t",
+           "GIT_COMMITTER_EMAIL": "t@t", "HOME": str(cwd), "PATH": "/usr/bin:/bin"}
+    subprocess.run(["git", *args], cwd=str(cwd), env=env, check=True, capture_output=True, text=True)
+
+
+def test_check_cli_range_rejects_class_p_commit_message(tmp_path):
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    _git(repo, "init", "-q", "-b", "main")
+    (repo / "a").write_text("a")
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-qm", "base")
+    _git(repo, "checkout", "-qb", "card")
+    (repo / "b").write_text("b")
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-qm", "feat: reach me at someone@private-mail.net")
+    tf, bf = tmp_path / "t", tmp_path / "b"
+    tf.write_text("Add standalone PR bodies\n")
+    bf.write_text(ENGINE_BODY)
+    base = [sys.executable, "-m", "factory.pr_description", "check", "--title-file", str(tf),
+            "--body-file", str(bf), "--card", CARD]
+    env = dict(os.environ, PYTHONPATH=str(REPO_ROOT), HOME=str(tmp_path))
+    r = subprocess.run(base + ["--repo", str(repo), "--range", "main..card"], env=env,
+                       capture_output=True, text=True, timeout=120)
+    assert r.returncode == 2 and "commit 0: class-P" in r.stderr
+    r = subprocess.run(base, env=env, capture_output=True, text=True, timeout=120)
+    assert r.returncode == 0, r.stderr
+    r = subprocess.run(base + ["--repo", str(repo), "--range", "main..nope"], env=env,
+                       capture_output=True, text=True, timeout=120)
+    assert r.returncode == 2 and "cannot read commit messages" in r.stderr
+
+
+def test_job_script_does_not_create_pr_when_commit_leaks(tmp_path):
+    """factory-job.sh's PR block with a class-P commit message: gh pr create gets no clean files."""
+    job = (REPO_ROOT / "ops" / "hermes" / "factory-job.sh").read_text().splitlines(keepends=True)
+    i = next(n for n, line in enumerate(job) if line.startswith('PRURL=""; PRD='))
+    j = next(n for n in range(i, len(job)) if job[n].startswith("  else ghu push ||"))
+    block = "".join(job[i:j + 2])
+    bin_dir, jobs, tasks, wt = (tmp_path / d for d in ("bin", "jobs", "tasks", "wt"))
+    for d in (bin_dir, jobs, tasks, wt):
+        d.mkdir()
+    (tasks / f"{CARD}.md").write_text(SPEC)
+    created = tmp_path / "created.body"
+    # Like real gh: a missing --body-file is an error and no PR is created.
+    (bin_dir / "gh").write_text('#!/bin/bash\ncase "$*" in *"api repos"*) echo private;; *"pr create"*) '
+                                'while [ $# -gt 0 ]; do if [ "$1" = --body-file ]; then '
+                                f'cp "$2" "{created}" 2>/dev/null || exit 1; fi; shift; done; '
+                                'echo https://github.com/o/r/pull/9;; *) echo;; esac\n')
+    (bin_dir / "git").write_text('#!/bin/bash\ncase "$*" in *" log "*) '
+                                 'printf "feat: mail someone@private-mail.net\\n\\0";; esac\nexit 0\n')
+    for f in ("gh", "git"):
+        (bin_dir / f).chmod(0o755)
+    pre = (f'card={CARD} round=2 engine=hermes trc=0 base=main FACTORY_BASE=main J="{jobs}" S="{jobs}/{CARD}.r2" '
+           f'T="{tasks}" WT="{wt}" log="{jobs}/{CARD}.r2.log" PY="{sys.executable}"\n'
+           f'rep(){{ echo "$*" >> "{tmp_path}/rep.log"; }}\n')
+    env = dict(os.environ, PATH=f"{bin_dir}:/usr/bin:/bin", PYTHONPATH=str(REPO_ROOT), HOME=str(tmp_path / "home"))
+    r = subprocess.run(["bash", "-c", pre + block + 'echo "PRURL=$PRURL"'], env=env, capture_output=True, text=True)
+    assert "PRURL=https://github.com/o/r/pull/9" not in r.stdout and not created.exists(), r.stdout + r.stderr
+    assert "LEAK: commit 0: class-P" in (jobs / f"{CARD}.r2.log").read_text()

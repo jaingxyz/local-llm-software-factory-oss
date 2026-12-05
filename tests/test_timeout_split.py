@@ -44,7 +44,7 @@ def _parent_text():
         f"# {PARENT} — start the offline factory VM on demand\n"
         "Repo: local-llm-software-factory. Data class: O. "
         "Engine allowlist: strands, hermes, agy, claude. Reviewer: claude. Base: main. Round cap: 3.\n"
-        "Engine: hermes (fallback: agy).\n"
+        "Engine: hermes (fallback: claude).\n"
         "Depends: none.\n"
         "Never force-push. Never touch ~/.hermes/config.yaml. Do not modify the MLX server on :8000.\n"
         "\n## Scope\n- Too much work for one watchdog window\n"
@@ -114,8 +114,8 @@ def test_apply_writes_subcards_holds_parent_queues_hermes(env):
     assert result.written == [f"{PARENT}-a", f"{PARENT}-b"]
     a = Path(env["tasks"], f"{PARENT}-a.md").read_text()
     b = Path(env["tasks"], f"{PARENT}-b.md").read_text()
-    assert "Engine: hermes (fallback: agy)." in a
-    assert "Engine: hermes (fallback: agy)." in b
+    assert "Engine: hermes (fallback: claude)." in a
+    assert "Engine: hermes (fallback: claude)." in b
     assert "Do not hand coding to Claude; stay on engine hermes." not in a
     assert "Never touch ~/.hermes/config.yaml" in a
     assert Path(env["tasks"], f"{PARENT}.hold").exists()
@@ -158,7 +158,7 @@ def test_apply_unavailable_review_does_not_queue_claude(env):
 def test_render_subcard_uses_hermes_with_claude_fallback():
     sub = timeout_split.SubCard(card_id=f"{PARENT}-a", title="Helper", order=1, scope=["one"])
     text = timeout_split.render_subcard(sub, PARENT, _parent_text(), 1, "review")
-    assert "Engine: hermes (fallback: agy).\n" in text
+    assert "Engine: hermes (fallback: claude).\n" in text
     assert "Split from" in text
     assert "Base: main." in text
 
@@ -325,7 +325,7 @@ def test_header_bits_skips_parent_engine_line_and_sets_fallback():
     )
     sub = timeout_split.SubCard(card_id=f"{PARENT}-a", title="X", order=1, scope=["one"])
     text = timeout_split.render_subcard(sub, PARENT, parent, 1, "review")
-    assert "Engine: hermes (fallback: agy).\n" in text
+    assert "Engine: hermes (fallback: claude).\n" in text
     assert "Also Engine:" not in text
     assert "Never force-push." in text
 

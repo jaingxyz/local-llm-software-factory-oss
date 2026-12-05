@@ -34,7 +34,7 @@ from factory.s0 import cardsize
 from factory.s0.card_sizing_review import CLAUDE_TIMEOUT_S, parse_review
 
 FLAG_NAME = "hermes_timeout_split"
-SUBCARD_ENGINE = "hermes (fallback: agy)"
+SUBCARD_ENGINE = "hermes (fallback: claude)"
 WIP_PREFIX = "wip/timeout-split/"
 
 _SUB_RE = re.compile(
@@ -69,7 +69,7 @@ For each sub-card give:
 edits to :8000 or ~/.hermes/config.yaml, etc.). Each sub-card should be one \
 focused change (about 1-3 rounds, well under the local cap). Prefer finishing \
 already-started work in the first sub-card.
-- The parent's coding does not move to a cloud engine. Sub-cards run first on Hermes, with agy as the fallback (Engine: hermes (fallback: agy).). Do not propose agy or Claude as the first coder.
+- The parent's coding does not move to a cloud engine. Sub-cards run first on Hermes, with Claude as the fallback (Engine: hermes (fallback: claude).). Do not propose agy or Claude as the first coder.
 - In Scope and Tests, name repo-relative paths (for example factory/foo.py). Mark paths that this sub-card should create as new (Add/Create/New). Existing paths are checked in the parent's worktree before the split is accepted.
 
 Card text:
@@ -295,7 +295,7 @@ def render_subcard(sub: SubCard, parent: str, parent_text: str, rnd: int, review
         f"Split from `{parent}` after Hermes r{rnd} hit a job watchdog timeout or stall "
         f"(t-ref; flag `{FLAG_NAME}`). The parent is held and is not auto-released. "
         f"The first coding round is Hermes; if that round is empty or fails, fall back to "
-        f"agy as the coder, or Claude if agy is unavailable (Engine: hermes (fallback: agy).).\n"
+        f"Claude (Engine: hermes (fallback: claude).).\n"
         f"\n"
         f"Claude review of the parent's partial work:\n\n{review_clip}\n"
         f"\n"
@@ -723,7 +723,7 @@ def apply(
     Returns a SplitResult. ``ok`` is True only when at least one sub-card was
     written and released to the inbox queue. Failures never queue a Claude coder.
     Parent uncommitted work is saved to a WIP branch first; children get
-    ``Engine: hermes (fallback: agy).`` and ``Base:`` that branch.
+    ``Engine: hermes (fallback: claude).`` and ``Base:`` that branch.
     """
     if not should_split("hermes", "timeout", flags_path):
         return SplitResult(ok=False, reason="hermes_timeout_split is off")

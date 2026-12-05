@@ -185,6 +185,7 @@ def _probe_server_context_length(
         import urllib.request
         req = urllib.request.Request(models_url, method="GET")
         req.add_header("Accept", "application/json")
+        # nosemgrep: python.lang.security.audit.dynamic-urllib-use-detected.dynamic-urllib-use-detected -- URL comes from local config or env, not request input
         with urllib.request.urlopen(req, timeout=3) as resp:
             data = json.loads(resp.read().decode())
         # OpenAI-compatible: the first model entry's own fields (vLLM: max_model_len),

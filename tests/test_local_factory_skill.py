@@ -75,7 +75,7 @@ def test_packaged_skill_has_protected_core_and_learned_section():
         "order",
         "rebase_to",
         "priority",
-        "Engine: hermes (fallback: agy)",
+        "Engine: hermes (fallback: claude)",
         "2 failed local rounds",
         "round cap",
         "same trivial review finding repeats 2 or more rounds",
@@ -113,7 +113,7 @@ def test_packaged_skill_has_protected_core_and_learned_section():
         # standing rules stay in the always-loaded / protected Core section
         if needle in (
             "Never kill port 8000 mid-round",
-            "Engine: hermes (fallback: agy)",
+            "Engine: hermes (fallback: claude)",
             "the local model (Hermes) writes the plan",
             "Claude grills that plan",
             "Only then does execution start",

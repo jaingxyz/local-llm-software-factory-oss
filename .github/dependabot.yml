@@ -38,6 +38,8 @@ updates:
     directory: "/deploy/cell/images/worker"
     schedule:
       interval: weekly
+    cooldown:
+      default-days: 7
     labels:
       - dependencies
       - docker
@@ -45,6 +47,8 @@ updates:
     directory: "/deploy/cell/images/stub-model"
     schedule:
       interval: weekly
+    cooldown:
+      default-days: 7
     labels:
       - dependencies
       - docker

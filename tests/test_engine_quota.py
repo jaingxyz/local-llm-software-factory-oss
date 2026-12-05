@@ -201,28 +201,42 @@ def test_cli_errors_are_nonzero(quota_file, capsys):
 
 # --- routing: class P waits, class O swaps ----------------------------------------------------
 
+def _agy_flags(tmp_path):
+    f = tmp_path / "flags-agy.yaml"
+    f.write_text("escalation_engine: agy\n")
+    return str(f)
+
+
 def test_route(tmp_path):
     tasks = tmp_path / "tasks"
     _task(tasks, "O", "card-o")
     _task(tasks, "P", "card-p")
+    flags = _agy_flags(tmp_path)
     assert eq.route("claude", "card-o", str(tasks), now=NOW) == "claude"  # no window
     eq.set_exhausted(NOW + dt.timedelta(hours=1), "operator", now=NOW)
-    assert eq.route("claude", "card-o", str(tasks), now=NOW).startswith("agy 2026-11-21T21:26")
-    assert eq.route("claude", "card-p", str(tasks), now=NOW).startswith("wait ")
-    assert eq.route("claude", "missing", str(tasks), now=NOW).startswith("wait ")  # unknown class fails closed
+    # Default (escalation_engine: claude) waits instead of driving agy.
+    assert eq.route("claude", "card-o", str(tasks), now=NOW).startswith("wait ")
+    assert eq.route("claude", "card-o", str(tasks), now=NOW, flags_path=flags).startswith("agy 2026-11-21T21:26")
+    assert eq.route("claude", "card-p", str(tasks), now=NOW, flags_path=flags).startswith("wait ")
+    assert eq.route("claude", "missing", str(tasks), now=NOW, flags_path=flags).startswith("wait ")  # unknown class fails closed
     assert eq.route("strands", "card-o", str(tasks), now=NOW) == "strands"
-    assert eq.route("claude", "card-o", str(tasks), now=NOW + dt.timedelta(hours=2)) == "claude"  # expired
+    assert eq.route("claude", "card-o", str(tasks), now=NOW + dt.timedelta(hours=2), flags_path=flags) == "claude"  # expired
 
 
-def test_route_cli_logs_engine_fallback(tmp_path, capsys):
+def test_route_cli_logs_engine_fallback(tmp_path, capsys, monkeypatch):
     tasks = tmp_path / "tasks"
     _task(tasks, "O")
     eq.set_exhausted(eq._now() + dt.timedelta(hours=1), "operator")
+    # Default flag: wait, do not drive agy.
     assert eq.main(["route", "--use", "fix", "--engine", "claude", "--card", CARD, "--tasks-dir", str(tasks),
                     "--round", "2", "--log-decision"]) == 0
-    assert capsys.readouterr().out.startswith("agy ")
-    rows = [json.loads(x) for x in (tmp_path / "learn" / "decisions.jsonl").read_text().splitlines()]
-    assert rows[-1]["row_type"] == "engine_fallback" and rows[-1]["to_engine"] == "agy" and rows[-1]["round"] == 2
+    assert capsys.readouterr().out.startswith("wait ")
+    flagroot = tmp_path / "flagroot"
+    (flagroot / "config").mkdir(parents=True)
+    (flagroot / "config" / "factory-flags.yaml").write_text("escalation_engine: agy\n")
+    monkeypatch.setenv("FACTORY_DATA_ROOT", str(flagroot))
+    # Re-import path already bound; pass flags_path instead of relying on env for this process.
+    assert eq.route("claude", CARD, str(tasks), now=eq._now(), flags_path=str(flagroot / "config" / "factory-flags.yaml")).startswith("agy ")
 
 
 # --- factory-job.sh review section (real code, stub claude/agy) -------------------------------
@@ -242,7 +256,7 @@ def _review_slice():
 
 
 def _run_review(tmp_path, data_class="O", claude="echo 'VERDICT: APPROVE'", agy="echo 'VERDICT: APPROVE'",
-                window=True, allowlist=None):
+                window=True, allowlist=None, opt_in_agy=False):
     home = tmp_path / "home"
     bin_ = tmp_path / "bin"
     tasks = home / ".hermes" / "handoffs" / "tasks"
@@ -269,6 +283,11 @@ echo "QUOTA_HOLD=${{QUOTA_HOLD:-}}"; echo "CLAUDE_HOLD=$CLAUDE_HOLD"
 """
     env = {**os.environ, "HOME": str(home), "PATH": f"{bin_}:{os.environ['PATH']}",
            "PYTHONPATH": str(REPO_ROOT)}
+    if opt_in_agy:
+        flagroot = tmp_path / "flagroot"
+        (flagroot / "config").mkdir(parents=True, exist_ok=True)
+        (flagroot / "config" / "factory-flags.yaml").write_text("escalation_engine: agy\n")
+        env["FACTORY_DATA_ROOT"] = str(flagroot)
     r = subprocess.run(["bash", "-c", script], env=env, capture_output=True, text=True, timeout=60)
     assert r.returncode == 0, r.stderr
     calls = lambda n: (tmp_path / f"{n}.calls").read_text() if (tmp_path / f"{n}.calls").exists() else ""
@@ -276,7 +295,7 @@ echo "QUOTA_HOLD=${{QUOTA_HOLD:-}}"; echo "CLAUDE_HOLD=$CLAUDE_HOLD"
 
 
 def test_window_class_o_reviews_on_agy_without_claude_call(tmp_path):
-    out, claude_calls, agy_calls, rev = _run_review(tmp_path)
+    out, claude_calls, agy_calls, rev = _run_review(tmp_path, opt_in_agy=True)
     assert claude_calls == ""  # no wasted Claude call
     assert "--dangerously" not in agy_calls and "skip" not in agy_calls  # factory-62 safe mode
     assert "FINAL_REVIEWER=agy" in out and "FINAL_VERDICT=APPROVE" in out
@@ -290,14 +309,14 @@ def test_window_class_o_reviews_on_agy_without_claude_call(tmp_path):
 
 
 def test_window_class_o_changes_requested_not_requeued(tmp_path):
-    out, claude_calls, _, rev = _run_review(tmp_path, agy="echo 'VERDICT: CHANGES REQUESTED'")
+    out, claude_calls, _, rev = _run_review(tmp_path, agy="echo 'VERDICT: CHANGES REQUESTED'", opt_in_agy=True)
     assert claude_calls == "" and "FINAL_VERDICT=CHANGES REQUESTED" in out
     assert eq.QUOTA_MARK in rev.read_text()
     assert eq.rereview_pending() == []  # only approvals get a re-review
 
 
 def test_window_agy_no_verdict_holds_without_claude(tmp_path):
-    out, claude_calls, _, _ = _run_review(tmp_path, agy="echo 'agy crashed'; exit 1")
+    out, claude_calls, _, _ = _run_review(tmp_path, agy="echo 'agy crashed'; exit 1", opt_in_agy=True)
     assert claude_calls == "" and "FINAL_VERDICT=none" in out and "QUOTA_HOLD=1" in out
 
 
@@ -305,7 +324,7 @@ def test_window_class_p_waits_no_agy_no_claude(tmp_path):
     out, claude_calls, agy_calls, rev = _run_review(tmp_path, data_class="P")
     assert claude_calls == "" and agy_calls == ""
     assert "FINAL_VERDICT=none" in out and "QUOTA_HOLD=1" in out and "FINAL_ROUTE=claude-quota-wait" in out
-    assert "card waits (class P or agy not in its Engine allowlist" in rev.read_text()
+    assert "card waits (escalation_engine is not agy, class P, or agy not in its Engine allowlist" in rev.read_text()
     rows = [json.loads(x) for x in (tmp_path / "learn" / "decisions.jsonl").read_text().splitlines()]
     assert rows[-1]["row_type"] == "reviewer_fallback" and rows[-1]["to_reviewer"] == ""
 
@@ -321,7 +340,7 @@ def test_no_window_claude_reviews_and_success_clears_expired_state(tmp_path, quo
 def test_reactive_quota_records_window_but_factory71_still_holds(tmp_path, quota_file):
     """No window at review start: a Claude usage-limit error records the window (next rounds use agy at once);
     this round's agy APPROVE stays advisory (factory-71 unchanged)."""
-    out, _, _, rev = _run_review(tmp_path, window=False,
+    out, _, _, rev = _run_review(tmp_path, window=False, opt_in_agy=True,
                                  claude="echo 'Claude usage limit reached. Your limit will reset at 11pm.' ; exit 1")
     assert "FINAL_VERDICT=none" in out and "CLAUDE_HOLD=1" in out
     st = json.loads(quota_file.read_text())
@@ -344,7 +363,7 @@ def test_build_start_swap_line(tmp_path):
     script = (f'engine=claude round=1 S="{tmp_path}/s"\nrep(){{ echo "REP $*"; }}\n'
               f'quota_route(){{ echo "wait 2026-11-21T23:00:00-08:00"; }}\n{block}\necho "ENGINE=$engine"\n')
     r = subprocess.run(["bash", "-c", script], capture_output=True, text=True)
-    assert "ENGINE=" not in r.stdout and "card waits (class P or agy not in its Engine allowlist" in r.stdout
+    assert "ENGINE=" not in r.stdout and "card waits (escalation_engine is not agy, class P, or agy not in its Engine allowlist" in r.stdout
     assert (tmp_path / "s.status").read_text().startswith("aborted preflight-refused")  # coder_fallback skips it
     # placed after the kill-switch reroute and before the engine starts
     s = JOB_SH.read_text()
@@ -388,7 +407,7 @@ def test_fix_round_escalation_to_claude_runs_on_agy_in_window(tmp_path):
 def test_fix_round_class_p_waits(tmp_path):
     scripts, rep, _ = _fix_tail(tmp_path, "wait 2026-11-21T23:00:00-08:00")
     assert not list(scripts.glob("fj-*")) and not (tmp_path / "hermes.calls").exists()
-    assert rep.startswith("needs-action") and "card waits (class P or agy not in its Engine allowlist" in rep
+    assert rep.startswith("needs-action") and "card waits (escalation_engine is not agy, class P, or agy not in its Engine allowlist" in rep
 
 
 def test_fix_round_no_window_unchanged(tmp_path):
@@ -561,11 +580,14 @@ def test_route_respects_engine_allowlist(tmp_path):
     _task(tasks, "O", "with-agy", allowlist="claude, strands, agy")
     _task(tasks, "O", "no-list")
     eq.set_exhausted(NOW + dt.timedelta(hours=1), "operator", now=NOW)
-    assert eq.route("claude", "no-agy", str(tasks), now=NOW).startswith("wait ")
-    assert eq.route("claude", "with-agy", str(tasks), now=NOW).startswith("agy ")
-    assert eq.route("claude", "no-list", str(tasks), now=NOW).startswith("agy ")  # no allowlist = no restriction
+    flags = _agy_flags(tmp_path)
+    assert eq.route("claude", "no-agy", str(tasks), now=NOW, flags_path=flags).startswith("wait ")
+    assert eq.route("claude", "with-agy", str(tasks), now=NOW, flags_path=flags).startswith("agy ")
+    assert eq.route("claude", "no-list", str(tasks), now=NOW, flags_path=flags).startswith("agy ")  # no allowlist = no restriction
     assert eq.agy_refused("no-agy", str(tasks)) == "agy not in Engine allowlist"
     assert eq.agy_refused("with-agy", str(tasks)) is None
+    assert eq.may_swap_to_agy("with-agy", str(tasks)) == "escalation_engine is not agy"
+    assert eq.may_swap_to_agy("with-agy", str(tasks), flags_path=flags) is None
 
 
 def test_route_cli_logs_allowlist_wait(tmp_path, capsys):
@@ -577,7 +599,14 @@ def test_route_cli_logs_allowlist_wait(tmp_path, capsys):
     assert capsys.readouterr().out.startswith("wait ")
     row = json.loads((tmp_path / "learn" / "decisions.jsonl").read_text().splitlines()[-1])
     assert row["row_type"] == "engine_fallback" and row["to_engine"] == ""
-    assert "agy not in Engine allowlist" in row["reason"]
+    assert "escalation_engine is not agy" in row["reason"] or "agy not in Engine allowlist" in row["reason"]
+
+
+def test_window_class_o_default_waits_without_agy_opt_in(tmp_path):
+    out, claude_calls, agy_calls, _ = _run_review(tmp_path)
+    assert claude_calls == "" and agy_calls == ""
+    assert "FINAL_ROUTE=claude-quota-wait" in out and "QUOTA_HOLD=1" in out and "FINAL_VERDICT=none" in out
+    assert eq.rereview_pending() == []
 
 
 def test_window_class_o_without_agy_in_allowlist_waits(tmp_path):
@@ -588,7 +617,7 @@ def test_window_class_o_without_agy_in_allowlist_waits(tmp_path):
 
 
 def test_window_class_o_with_agy_in_allowlist_reviews_on_agy(tmp_path):
-    out, claude_calls, agy_calls, _ = _run_review(tmp_path, allowlist="claude, strands, agy")
+    out, claude_calls, agy_calls, _ = _run_review(tmp_path, allowlist="claude, strands, agy", opt_in_agy=True)
     assert claude_calls == "" and agy_calls and "FINAL_ROUTE=hermes-cron-agy-quota-window" in out
 
 

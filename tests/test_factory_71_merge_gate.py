@@ -581,14 +581,27 @@ class TestJobAgyAdvisory:
         assert "HOLD for Claude review retry" in rev.read_text()
 
     def test_claude_quota_then_agy_approve_holds_without_rerunning_claude(self, tmp_path):
+        """Opt-in path (escalation_engine: agy): a Claude quota hit may use agy, but the
+        agy APPROVE is advisory only and does not re-run Claude or merge."""
         res, _, rev = _run_review_fallback_bash(
             tmp_path, initial_reviewer="claude",
             agy_script="echo 'VERDICT: APPROVE'; exit 0",
-            claude_script="echo 'quota exceeded' >&2; exit 1")
+            claude_script="echo 'quota exceeded' >&2; exit 1",
+            opt_in_agy=True)
         assert "FINAL_REVIEWER=agy" in res.stdout
         assert "FINAL_VERDICT=none" in res.stdout
         assert res.stdout.count("REVIEWER FALLBACK") == 1
         assert "HOLD for Claude review retry" in rev.read_text()
+
+    def test_claude_quota_without_agy_opt_in_does_not_drive_agy(self, tmp_path):
+        """Default path: Claude is the escalation coder, so a quota hit does not fall back to agy."""
+        res, _, _rev = _run_review_fallback_bash(
+            tmp_path, initial_reviewer="claude",
+            agy_script="echo 'VERDICT: APPROVE'; exit 0",
+            claude_script="echo 'quota exceeded' >&2; exit 1")
+        assert "FINAL_REVIEWER=claude" in res.stdout
+        assert "FINAL_VERDICT=none" in res.stdout
+        assert "REVIEWER FALLBACK" not in res.stdout
 
     def test_status_line_markers_and_hold_branch(self):
         s = JOB_SH.read_text()

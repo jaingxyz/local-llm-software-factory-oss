@@ -35,6 +35,7 @@ def _run_review_fallback_bash(
     card_data_class="O",
     worktree_dirty=False,
     secrets_files=None,
+    opt_in_agy=False,
 ):
     """Run real review logic extracted from factory-job.sh with mocks for agy/claude/git."""
     tag = f"{initial_reviewer}_{card_data_class}_{tmp_path.name}"
@@ -92,6 +93,11 @@ exit 0
     env["PATH"] = f"{fake_bin}:{env.get('PATH', '')}"
     env["FACTORY_LEARN_STATE_DIR"] = str(state_dir)
     env["PYTHONPATH"] = f"{REPO_ROOT}:{env.get('PYTHONPATH', '')}"
+    if opt_in_agy:
+        flagroot = tmp_path / "flagroot"
+        (flagroot / "config").mkdir(parents=True, exist_ok=True)
+        (flagroot / "config" / "factory-flags.yaml").write_text("escalation_engine: agy\n")
+        env["FACTORY_DATA_ROOT"] = str(flagroot)
 
     extracted_logic = _extract_job_review_logic()
 
@@ -169,7 +175,8 @@ def test_reviewer_fallback_claude_to_agy_class_o(tmp_path):
 
     res, dec_log, rev_out = _run_review_fallback_bash(
         tmp_path, initial_reviewer="claude",
-        agy_script=agy_script, claude_script=claude_script, card_data_class="O"
+        agy_script=agy_script, claude_script=claude_script, card_data_class="O",
+        opt_in_agy=True,
     )
     assert res.returncode == 0
     assert "REVIEWER FALLBACK: claude -> agy" in res.stdout
@@ -192,6 +199,22 @@ def test_reviewer_fallback_claude_to_agy_class_o(tmp_path):
     assert "quota 429" in claude_out.read_text()
     assert agy_out.exists()
     assert "VERDICT: APPROVE" in agy_out.read_text()
+
+
+def test_reviewer_fallback_claude_holds_without_agy_opt_in(tmp_path):
+    """Default routing: Claude quota/no-verdict does not drive agy."""
+    claude_script = "echo 'Rate limit exceeded: quota 429' >&2; exit 1"
+    agy_script = "echo 'Should not be called'; exit 0"
+
+    res, dec_log, _ = _run_review_fallback_bash(
+        tmp_path, initial_reviewer="claude",
+        agy_script=agy_script, claude_script=claude_script, card_data_class="O",
+    )
+    assert res.returncode == 0
+    assert "REVIEWER FALLBACK" not in res.stdout
+    assert "FINAL_REVIEWER=claude" in res.stdout
+    assert "FINAL_VERDICT=none" in res.stdout
+    assert not dec_log.exists()
 
 
 def test_reviewer_fallback_claude_blocked_on_class_p(tmp_path):

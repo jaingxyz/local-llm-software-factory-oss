@@ -280,6 +280,7 @@ def model_server_status(
     """Return (down|idle|busy, detail). Never starts or stops :8000."""
     url = base.rstrip("/") + "/v1/models"
     try:
+        # nosemgrep: python.lang.security.audit.dynamic-urllib-use-detected.dynamic-urllib-use-detected -- URL comes from local config or env, not request input
         with urllib.request.urlopen(url, timeout=timeout) as resp:
             if getattr(resp, "status", 200) >= 400:
                 return "down", f"GET {url} returned {resp.status}"

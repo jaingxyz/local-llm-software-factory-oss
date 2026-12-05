@@ -70,3 +70,5 @@ tests/test_zz_repro_*.py
 
 # accidental factory-job commit-message scratch files
 .commit-msg.tmp
+COMMIT_MSG.tmp
+.merge-msg.txt

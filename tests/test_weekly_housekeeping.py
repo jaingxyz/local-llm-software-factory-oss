@@ -269,7 +269,7 @@ def test_audit_findings_file_card_and_release_at_end_of_queue(env):
     assert card and card.startswith(hk.CARD_PREFIX)
     text = (env["tasks"] / f"{card}.md").read_text()
     assert text.startswith(f"# {card}") and "Round cap:" in text and "PYSEC-1" in text
-    assert "Engine: hermes (fallback: agy)." in text
+    assert "Engine: hermes (fallback: claude)." in text
     decision = Path(st["audit"]["filed_decision"])
     body = decision.read_text()
     assert decision.parent == env["inbox"] and f"release: [{card}]" in body and "priority" not in body

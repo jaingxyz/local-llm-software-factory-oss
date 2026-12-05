@@ -24,7 +24,7 @@ from factory.learn.history import (
 )
 from factory.learn.lessons import MAX_INJECTED_LESSONS, get_approved_lessons, load_lessons
 
-ENGINE_ALLOWLIST = ["agy", "hermes", "strands"]
+ENGINE_ALLOWLIST = ["hermes", "strands", "claude"]
 MIN_SIMILAR_CARDS = 3
 
 
@@ -123,10 +123,10 @@ def advise(
     norm_data_class = "class-P" if is_class_p else "class-O"
 
     # 2. Determine allowed engines
-    allowed_engines = [e for e in ENGINE_ALLOWLIST if not (is_class_p and e == "agy")]
+    allowed_engines = [e for e in ENGINE_ALLOWLIST if not (is_class_p and e in ("agy", "claude"))]
 
     # 3. Default fallback values
-    default_engine = get_flag("engine", "strands", flags_path, allowed=("hermes", "strands", "agy"))
+    default_engine = get_flag("engine", "hermes", flags_path, allowed=("hermes", "strands"))
     if is_class_p and default_engine == "agy":
         default_engine = "strands"
     if default_engine not in allowed_engines:

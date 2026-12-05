@@ -10,7 +10,7 @@ Rules:
   honored so the $0 budget gate can still refuse those engines.
 - Class-P never agy.
 - When the flag is strands: default strands (when factory-22 is merged and
-  strands is not marked broken); fallback hermes, then agy for class O only.
+  strands is not marked broken); fallback hermes, then Claude for class O only (agy is not chosen automatically).
 """
 from __future__ import annotations
 
@@ -163,9 +163,9 @@ def choose_engine(
             preference = ["hermes", "strands"]
     else:
         if f22_merged and not strands_broken:
-            preference = ["strands", "hermes", "agy"]
+            preference = ["strands", "hermes", "claude"]
         else:
-            preference = ["hermes", "agy", "strands"]
+            preference = ["hermes", "strands", "claude"]
 
     if clean:
         for candidate in preference:

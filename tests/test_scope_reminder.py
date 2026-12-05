@@ -10,7 +10,7 @@ REPO = Path(__file__).resolve().parents[1]
 EMPTY = "failed empty round engine=hermes rc=0"
 
 
-def _env(tmp_path, data_class="O", denials=205, allow="hermes, claude, agy", engine_line="Engine: hermes (fallback: agy)."):
+def _env(tmp_path, data_class="O", denials=205, allow="hermes, claude, agy", engine_line="Engine: hermes (fallback: claude)."):
     d = {n: tmp_path / n for n in ("tasks", "jobs", "scripts", "learn", "flags")}
     for p in d.values():
         p.mkdir()

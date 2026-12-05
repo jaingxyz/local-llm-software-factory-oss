@@ -100,12 +100,12 @@ FB_DONE=""; ME=$$
 coder_fallback(){ case "$engine" in claude|agy|hermes|strands) ;; *) return 1;; esac; [ "$mode" = build ] && [ -z "$FB_DONE" ] || return 1; FB_DONE=1
   (cd "$WT" 2>/dev/null || cd "$R"; $PY -m factory.runner.coder_fallback --card "$card" --round "$round" --engine "$engine" --status "$(cat "$S.status" 2>/dev/null)" --jobs-dir "$J" --tasks-dir "$T" --worktree "$WT" --calling-pid "$ME"); }
 # factory-50 (docs/engine-escalation.md): engine for the next fix round. After N failed local (hermes/strands)
-# rounds (escalate_after_one_round off => 2, on => 1) it is agy (headless probe ok, allowlisted, class O), else claude
-# (final fallback; credits off, $0); the reviewer stays claude. Kill switch / allowlist / class-P keep it local. rc 3 = card round cap reached; other errors => same engine.
+# rounds (escalate_after_one_round off => 2, on => 1) it is Claude by default (flag escalation_engine; agy is opt-in).
+# The reviewer stays claude. Kill switch / allowlist / class-P keep it local. rc 3 = card round cap reached; other errors => same engine.
 next_engine(){ local out rc; out=$(cd "$WT" 2>/dev/null || cd "$R"; $PY -m factory.runner.escalation_route --card "$card" --round "$round" --engine "$engine" --status "$(cat "$S.status" 2>/dev/null)" --jobs-dir "$J" --tasks-dir "$T" --worktree "$WT"); rc=$?
   [ $rc -eq 3 ] && return 3; [ $rc -eq 0 ] && [ -n "$out" ] && echo "$out" || echo "$engine"; }
 # factory-85 quota helpers (docs/engine-fallback.md "Claude quota window"): one shared state file $HERMES_HOME/state/engines/claude-quota.json.
-# quota_route <review|build|fix> <engine> prints the engine, "agy <until>" (class O, agy allowlisted) or "wait <until>" (class P or Engine allowlist without agy); errors => engine unchanged.
+# quota_route <review|build|fix> <engine> prints the engine, "agy <until>" (only if escalation_engine is agy, class O, agy allowlisted) or "wait <until>" otherwise; errors => engine unchanged.
 quota_route(){ $PY -m factory.runner.engine_quota route --use "$1" --engine "$2" --card "$card" --round "$round" --tasks-dir "$T" --worktree "$WT" --log-decision 2>/dev/null || echo "$2"; }
 # quota_observe <output-file> <rc> <review|build> [marker]: after every claude -p call; usage-limit error => window (parsed reset, else +1h); success => cleared.
 quota_observe(){ $PY -m factory.runner.engine_quota observe --output "$1" --rc "$2" --kind "$3" ${4:+--after-marker "$4"} 2>/dev/null || true; }
@@ -221,9 +221,9 @@ if [ "$mode" = build ]; then
     exit 3
   fi
   if echo "$pf_out" | grep -q "route=local"; then echo "PREFLIGHT: kill switch active, routing engine to local hermes"; engine="hermes"; fi
-  # factory-85: a claude round during an active Claude quota window runs on agy (class O with agy allowlisted, factory-62 safe mode below); class P or an allowlist without agy waits.
+  # factory-85: a claude round during an active Claude quota window runs on agy only when escalation_engine is agy, the card is class O, and agy is allowlisted (factory-62 safe mode below); otherwise the card waits.
   if [ "$engine" = claude ]; then _q=$(quota_route build claude); case "$_q" in "agy "*) echo "ENGINE FALLBACK: claude -> agy (Claude quota out until ${_q#agy }) $(date)"; engine=agy;;
-    "wait "*) echo "aborted preflight-refused claude-quota-wait" > "$S.status"; rep needs-action "r$round engine=claude not started: Claude quota out until ${_q#wait }; card waits (class P or agy not in its Engine allowlist) - requeue after the reset"; exit 0;; esac; fi
+    "wait "*) echo "aborted preflight-refused claude-quota-wait" > "$S.status"; rep needs-action "r$round engine=claude not started: Claude quota out until ${_q#wait }; card waits (escalation_engine is not agy, class P, or agy not in its Engine allowlist) - requeue after the reset"; exit 0;; esac; fi
   # factory-43f (docs/oom-guard.md): decider shadow. Flag decider: shadow => probe headroom, ask decide()
   # (headroom is an input) and append a row to $WT/state/shadow-decisions.jsonl; off => no-op; on => refused
   # (rc 2, logged). Never changes $engine: the rc is only logged. 48b bandit hook: --learn-state-dir => $R/state/learn.
@@ -400,7 +400,7 @@ run_review() {
   local rev_out="$out.$rev"
   if [ "$rev" = agy ]; then
     route=hermes-cron-agy-review
-    _t0=$SECONDS; agy -p "$PROMPT" --print-timeout 30m > "$rev_out" 2>&1
+    _t0=$SECONDS; agy -p "$PROMPT" --print-timeout 30m </dev/null > "$rev_out" 2>&1
     crc=$?; $PY -m factory.metrics.cloud_usage agy --log "$rev_out" --card "$card" --round "$round" --role reviewer --wall-s "$((SECONDS-_t0))" >/dev/null 2>&1 || true
     git status --porcelain | grep -q . && {
       echo "agy reviewer modified the worktree; discarding is NOT automatic" >> "$rev_out"
@@ -430,8 +430,9 @@ REVIEWER=$ORIG_REVIEWER
 # (factory.runner.local_review; never hermes chat/-z). Status: review_route=local-advisory verdict=none
 # local_advisory=... hold=merge-reviewer-required (token must not end in "verdict="), so the merge gate holds (factory-71); no fix round.
 LOCAL_ADV=""; $PY -m factory.runner.local_review is-local-only >/dev/null 2>&1 && LOCAL_ADV=none
-# factory-85 Claude quota window (docs/engine-fallback.md): while it is active no Claude review call is made. Class O =>
-# agy reviews (same read-only prompt, no permission-skip flag); class P or an Engine allowlist without agy => waits (no agy), hold=claude-quota.
+# factory-85 Claude quota window (docs/engine-fallback.md): while it is active no Claude review call is made.
+# agy reviews only when escalation_engine is agy (opt-in), the card is class O, and agy is allowlisted;
+# otherwise the card waits (no agy, no Claude call), hold=claude-quota.
 QUOTA_WINDOW=""; QUOTA_WAIT=""; QUOTA_HOLD=""
 if [ -z "$LOCAL_ADV" ] && [ "$REVIEWER" = claude ] && declare -F quota_route >/dev/null; then _q=$(quota_route review claude)
   case "$_q" in "agy "*) QUOTA_WINDOW=${_q#agy }; log_reviewer_fallback claude agy "Claude quota out until $QUOTA_WINDOW (factory-85 quota window, class O)"; REVIEWER=agy;;
@@ -441,7 +442,7 @@ if [ -n "$LOCAL_ADV" ]; then REVIEWER=local-advisory; route=local-advisory; v=""
   _la=$($PY -m factory.runner.local_review review --card "$card" --round "$round" --spec-file "$T/$card.md" --worktree "$WT" --base "$base" --out "$out"); crc=$?
   LOCAL_ADV=$(printf '%s\n' "$_la" | sed -n 's/^advisory_verdict=\([A-Za-z_]*\).*/\1/p' | tail -1); [ -n "$LOCAL_ADV" ] || LOCAL_ADV=none; [ -s "$out" ] || echo "factory-121: local advisory review failed (local_review rc=$crc, no review written); local_advisory=$LOCAL_ADV, not merge-authorizing. See the job log." > "$out"
 elif [ -n "$QUOTA_WAIT" ]; then route=claude-quota-wait; crc=0; v=""
-  echo "factory-85: Claude quota out until $QUOTA_WAIT; card waits (class P or agy not in its Engine allowlist; no agy, no Claude call). Re-run this round's review after the reset." > "$out"
+  echo "factory-85: Claude quota out until $QUOTA_WAIT; card waits (escalation_engine is not agy, class P, or agy not in its Engine allowlist; no agy, no Claude call). Re-run this round's review after the reset." > "$out"
 else
 # factory-84: the review phase marker lets the tick start one overlap round (Claude reviewer only); a hold this
 # card set on the overlap in an earlier round (its fix round went first) is released now.
@@ -456,13 +457,14 @@ elif [ -z "$v" ] && [ -z "$QUOTA_WAIT" ] && [ -z "$LOCAL_ADV" ]; then
     REVIEWER=claude
     run_review "$REVIEWER"
   elif [ "$REVIEWER" = claude ]; then
-    # claude quota out / failure -> agy for class O (factory-71: agy review is advisory only,
-    # never mergeable; the status must NOT say verdict=APPROVE when the final reviewer is agy).
-    is_class_p=$(grep -iE '^[*_ #]*Data class:[[:space:]]*P\b' "$T/$card.md" 2>/dev/null || true)
-    if [ -z "$is_class_p" ]; then
+    # claude quota out / failure -> agy only when opted in (escalation_engine: agy), class O,
+    # and agy allowlisted (factory-71: agy review is advisory only, never mergeable).
+    if $PY -c "import sys; from factory.runner.engine_quota import may_swap_to_agy; sys.exit(0 if may_swap_to_agy(sys.argv[1], sys.argv[2], sys.argv[3] or None) is None else 1)" "$card" "$T" "${WT:-}"; then
       log_reviewer_fallback "claude" "agy" "no verdict / quota from claude (rc=$crc)"
       REVIEWER=agy
       run_review "$REVIEWER"
+    else
+      CLAUDE_HOLD=1
     fi
   fi
 fi
@@ -471,7 +473,7 @@ fi
 # An agy APPROVE is advisory: if Claude has not reviewed this round yet, run a Claude review now;
 # if Claude already failed (quota / no verdict) or still gives no verdict, HOLD for a Claude review
 # retry (verdict=none, hold=claude-review-retry) instead of recording APPROVE or queueing a fix round.
-AGY_ADVISORY=""; CLAUDE_HOLD=""
+AGY_ADVISORY=""; CLAUDE_HOLD="${CLAUDE_HOLD:-}"
 # factory-85 exception (class O only, only when the window was active BEFORE this review started): the agy verdict
 # stands under route hermes-cron-agy-quota-window; the review file + PR comment say "reviewed by agy (Claude quota out)";
 # an APPROVE queues a read-only Claude re-review for after the window. factory-merge-pr.sh re-checks all of it (merge-ok).
@@ -511,13 +513,13 @@ $PY -m factory.runner.hooks postflight --card "$card" --engine "$engine" --round
 [ -n "$PRURL" ] && learn card-memory --pr-url "$PRURL" --post-pr >/dev/null
 if [ "$v" = APPROVE ] && [ $trc -eq 0 ] && { [ "$guest" = pass ] || [ "$guest" = skip ]; }; then rep done "APPROVED r$round engine=$engine; PR ${PRURL:-none(local branch card/$card only)} ready for orchestrator merge (factory-merge-pr.sh $card)"; LEARN_OUTCOME=approved
 elif [ "$v" = APPROVE ] && [ $trc -eq 0 ] && [ "$guest" = blocked ]; then rep needs-action "r$round approved but guest suite failed (blocked): $greason; infra issue, no code fix round queued"; LEARN_OUTCOME=stuck
-elif [ -n "$CLAUDE_HOLD" ]; then rep needs-action "r$round HOLD for Claude review retry (factory-71): agy advisory APPROVE, no Claude verdict (claude_rc=$crc); not mergeable, no fix round queued — re-run the Claude review for this round"
-elif [ -n "${QUOTA_HOLD:-}" ]; then rep needs-action "r$round HOLD (factory-85): Claude quota out until ${QUOTA_WAIT:-$QUOTA_WINDOW}; ${QUOTA_WAIT:+card waits (class P or agy not in its Engine allowlist; no Claude call)}${QUOTA_WAIT:-agy review gave no verdict}; no fix round queued - re-run this round's review after the reset"
+elif [ -n "$CLAUDE_HOLD" ]; then rep needs-action "r$round HOLD for Claude review retry (factory-71): no Claude verdict (claude_rc=$crc); not mergeable, no fix round queued — re-run the Claude review for this round"
+elif [ -n "${QUOTA_HOLD:-}" ]; then rep needs-action "r$round HOLD (factory-85): Claude quota out until ${QUOTA_WAIT:-$QUOTA_WINDOW}; ${QUOTA_WAIT:+card waits (escalation_engine is not agy, class P, or agy not in its Engine allowlist; no Claude call)}${QUOTA_WAIT:-agy review gave no verdict}; no fix round queued - re-run this round's review after the reset"
 elif [ -n "$LOCAL_ADV" ]; then rep needs-action "r$round local-advisory review (factory-121): local_advisory=$LOCAL_ADV tests rc=$trc guest=$guest; local-only install, no merge-authorizing reviewer configured - not mergeable, no fix round queued (review: $out; to merge, configure Claude: docs/SETUP.md 6.2)"
 elif [ "$mode" = build ] && [ $round -lt 4 ] && { ne=$(next_engine); [ $? -ne 3 ]; }; then
-  # factory-85: a fix round that would run on claude during an active Claude quota window runs on agy (class O, agy allowlisted); class P or an allowlist without agy waits.
+  # factory-85: a fix round that would run on claude during an active Claude quota window runs on agy only when escalation_engine is agy, the card is class O, and agy is allowlisted; otherwise the card waits.
   _qw=""; [ "$ne" = claude ] && declare -F quota_route >/dev/null && { _q=$(quota_route fix claude); case "$_q" in "agy "*) echo "ENGINE FALLBACK: claude -> agy for r$((round+1)) (Claude quota out until ${_q#agy })"; ne=agy;; "wait "*) _qw=${_q#wait };; esac; }
-  if [ -n "$_qw" ]; then rep needs-action "r$round verdict=${v:-none}: next fix round needs claude but Claude quota is out until $_qw; card waits (class P or agy not in its Engine allowlist) - queue r$((round+1)) on claude after the reset"
+  if [ -n "$_qw" ]; then rep needs-action "r$round verdict=${v:-none}: next fix round needs claude but Claude quota is out until $_qw; card waits (escalation_engine is not agy, class P, or agy not in its Engine allowlist) - queue r$((round+1)) on claude after the reset"
   else
   nr=$((round+1)); rv="${FACTORY_REVIEWER:-$ORIG_REVIEWER}"; [ "$ne" != "$engine" ] && rv=claude; w="$HOME/.hermes/scripts/fj-$card-$ne-r$nr.sh"
   # factory-63 detached wrapper (same text as factory/runner/wrappers.py): the cron script exits in ~1s.

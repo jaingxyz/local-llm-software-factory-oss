@@ -940,6 +940,16 @@ def refresh(sources: Optional[Sources] = None, runner: Optional[Runner] = None,
     except Exception as e:  # noqa: BLE001 - one bad source must not blank the whole tab
         snap["lora"] = None
         snap["gaps"].append({"source": "lora", "detail": f"lora view failed: {type(e).__name__}: {e}"})
+    # Lessons and delivery impact: KB recall artifacts, dreaming lesson counts, cohort delivery metrics
+    try:
+        from factory.metrics import lessons_view
+        lesson_events = lessons_view.collect(src.jobs_dir)
+        snap["lessons"] = lessons_view.from_events(lesson_events, rounds, snap["cards"]["table"])
+        snap["gaps"].extend(snap["lessons"]["gaps"])
+    except Exception as e:  # noqa: BLE001 - one bad source must not blank the whole tab
+        lesson_events = None
+        snap["lessons"] = None
+        snap["gaps"].append({"source": "lessons", "detail": f"lessons view failed: {type(e).__name__}: {e}"})
     snap["sources"] = {"jobs_dir": src.jobs_dir, "tasks_dir": src.tasks_dir, "kanban_db": src.kanban_db,
                        "repo_dir": src.repo_dir, "git_ref": src.git_ref, "serve_log": src.serve_log,
                        "serve_log_offset": (serve or {}).get("offset"), "bench_glob": src.bench_glob,
@@ -958,7 +968,8 @@ def refresh(sources: Optional[Sources] = None, runner: Optional[Runner] = None,
             "token": token, "authorship": authorship, "repo_url": repo_url,
             "gaps": base_gaps, "tokens": token_events, "sources": snap["sources"],
             "publish": snap.get("publish"), "memory": snap.get("memory"), "lora": snap.get("lora"),
-            "lora_gaps": [g for g in snap["gaps"] if g["source"].startswith("lora")]})
+            "lora_gaps": [g for g in snap["gaps"] if g["source"].startswith("lora")],
+            "lessons": lesson_events})
     return snap
 
 

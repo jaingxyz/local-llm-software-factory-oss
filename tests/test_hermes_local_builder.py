@@ -54,7 +54,7 @@ def test_fallback_chain_skips_strands_when_flag_is_hermes(tmp_path: Path):
     while e and len(walk) < 10:
         walk.append(e)
         e = auto_recovery.next_fallback_coder(e, hermes)
-    assert walk == ["hermes", "claude", "agy"]
+    assert walk == ["hermes", "claude"]  # no automatic claude -> agy hop
     assert auto_recovery.next_fallback_coder("strands", hermes) == "claude"
     assert auto_recovery.CODER_FALLBACK_CHAIN["hermes"] == "strands"  # historical / flag-off map
 
@@ -65,7 +65,7 @@ def test_fallback_chain_restored_when_flag_is_strands(tmp_path: Path):
     while e and len(walk) < 10:
         walk.append(e)
         e = auto_recovery.next_fallback_coder(e, strands)
-    assert walk == ["hermes", "strands", "claude", "agy"]
+    assert walk == ["hermes", "strands", "claude"]  # no automatic claude -> agy hop
 
 
 def test_auto_recovery_does_not_queue_strands_when_flag_is_hermes(tmp_path: Path):

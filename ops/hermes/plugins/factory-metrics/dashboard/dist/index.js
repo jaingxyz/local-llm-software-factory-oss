@@ -237,6 +237,58 @@
         rows: pending.map((d) => [d.card, num(d.round), d.stage, d.kind, d.created_iso, num(d.attempts), d.last_error || "", d.pr || ""]) }));
   }
 
+  // Lessons and delivery impact: KB recall per round, top lessons, lessons added per day, and
+  // delivery metrics for on / shadow / off cohorts. Ids, types, names and counts only, never entry text.
+  function gapText(v) { return v === null || v === undefined ? "gap" : v; }
+  function LessonsView(props) {
+    const l = props.lessons;
+    const title = "Lessons and delivery impact";
+    if (!l) return h(Section, { title }, h("div", { className: "fm-empty" }, "Lessons view not present (see gaps)."));
+    const t = l.recall_totals;
+    const co = l.cohorts || {};
+    const names = { on: "Injected (on)", shadow: "Shadow (baseline)", off: "No recall (off)" };
+    const gaps = l.gaps || [];
+    return h(Section, { title },
+      gaps.length ? h("ul", { className: "fm-muted", "aria-label": "Lessons data gaps" },
+        gaps.map((g, i) => h("li", { key: i }, g.detail))) : null,
+      h("h4", { className: "fm-h4" }, "Delivery by recall cohort"),
+      h(KeyValueTable, { columns: ["Cohort", "Cards", "Merged", "First-pass approval", "Rounds to merge (median)",
+        "Escalated cards (agy/Claude)", "Escalation rounds", "Median h to merge"],
+        rows: ["on", "shadow", "off"].map((k) => { const c = co[k] || {}; const fp = c.first_pass || {};
+          return [names[k], num(c.cards), num(c.merged),
+            fp.reviewed ? pct(fp.rate) + " (" + fp.approved + "/" + fp.reviewed + ")" : "—",
+            num(c.rounds_to_merge_median), num(c.escalated_cards), num(c.escalation_rounds),
+            num(c.time_to_merge_h_median)]; }) }),
+      h("p", { className: "fm-muted" }, l.cohort_note || ""),
+      h("h4", { className: "fm-h4" }, "Recalls"),
+      t ? h("div", { className: "fm-stats" },
+        h(Stat, { label: "Rounds with recall", value: num(t.rounds) }),
+        h(Stat, { label: "Injected rounds", value: num(t.injected_rounds) }),
+        h(Stat, { label: "Shadow rounds", value: num(t.shadow_rounds) }),
+        h(Stat, { label: "Lessons injected", value: num(t.injected) }),
+        h(Stat, { label: "Lessons in shadow", value: num(t.shadow) }),
+        h(Stat, { label: "Dropped", value: num(t.dropped) }),
+        h(Stat, { label: "Truncated", value: num(t.truncated) }),
+        h(Stat, { label: "Timeouts", value: num(t.timeouts) }))
+        : h("div", { className: "fm-empty" }, "No recall artifacts: recall figures are a gap, not zero."),
+      t ? h(KeyValueTable, { columns: ["Card", "Round", "Time (PT)", "Mode", "Injected", "Shadow", "Dropped", "Truncated"],
+        empty: "No recall rounds in this window",
+        rows: (l.recalls || []).map((r) => [r.card, num(r.round), fmtTime(r.time), r.mode + (r.timeout ? " (timeout)" : ""),
+          num(r.injected_count), num(r.shadow_count), num(r.dropped_count), num(r.truncated_count)]) }) : null,
+      h("div", { className: "fm-grid" },
+        h("div", null, h("h4", { className: "fm-h4" }, "Top lessons used"),
+          l.top_lessons ? h(KeyValueTable, { columns: ["Lesson id", "Name", "Type", "Injected", "Shadow", "Cards"],
+            empty: "No lessons recalled in this window",
+            rows: l.top_lessons.map((u) => [u.id || "—", u.withheld ? "withheld (private)" : (u.name || "—"),
+              u.type || "—", num(u.injected_uses), num(u.shadow_uses), num(u.cards)]) })
+            : h("div", { className: "fm-empty" }, "Unknown: no recall artifacts.")),
+        h("div", null, h("h4", { className: "fm-h4" }, "Lessons added per day (dreaming)"),
+          l.lessons_per_day ? h(BarChart, { label: "Lessons added per day",
+            data: l.lessons_per_day.map((d) => ({ label: d.date, value: d.added })) })
+            : h("div", { className: "fm-empty" }, "Unknown: no dreaming reports found."),
+          h("p", { className: "fm-muted" }, "Total added: " + gapText(l.lessons_added_total)))));
+  }
+
   // factory-91: memory headroom, admission queue/refusals, DEGRADE/OOM events (docs/oom-guard.md)
   function MemoryView(props) {
     const m = props.memory;
@@ -527,6 +579,7 @@
       h(PublishView, { publish: data.publish }),
       h(MemoryView, { memory: data.memory }),
       h(LoraView, { lora: data.lora }),
+      h(LessonsView, { lessons: data.lessons }),
       h("div", { className: "fm-grid" },
         h(Section, { title: "Builder engines" },
           h(KeyValueTable, { columns: ["Engine", "Class", "Rounds", "Reviewed", "Approved", "Rate", "Failed", "Median min"],

@@ -1,13 +1,13 @@
-"""Standing coder fallbacks (factory-39, docs/engine-fallback.md): agy is the escalation and
+"""Standing coder fallbacks (factory-39, docs/engine-fallback.md): Claude is the default escalation and
 fallback coder, Claude the reviewer and the final fallback coder.
 
-Local (hermes/strands) failures escalate to agy; a failed agy round, or agy being unavailable
+Local (hermes/strands) failures escalate to Claude by default; a failed agy round, or agy being unavailable
 (headless probe fails, not allowlisted, class-P), hands the round to Claude (see "agy first,
-Claude last" below). When a build round coded by Claude fails (stalled, watchdog timeout, aborted
-rc, EMPTY ROUND, quota) the next round is queued on agy, with Claude kept as
-the reviewer. Guards, in order:
+Claude last" below). The standing claude -> agy hop is opt-in (escalation_engine: agy): when that
+flag is set and a Claude build round fails (stalled, watchdog timeout, aborted rc, EMPTY ROUND,
+quota) the next round is queued on agy, with Claude kept as the reviewer. Guards, in order:
 
-- engine must have agy next in CODER_FALLBACK_CHAIN (i.e. claude);
+- engine must have agy next in the active fallback chain (i.e. claude, and only when opted in);
 - round cap (task file "Round cap: N", default 4 like factory-job.sh);
 - class-P guard (auto_recovery.agy_allowed): refused unless the maintainer override;
 - engine allowlist in the task file (if present) must include agy;
@@ -33,9 +33,9 @@ switch off. Every other guard above applies unchanged; the agy probe runs only
 when the target is agy. A non-OOM failure of a local coder is handled by a declared task-file fallback
 (below) or, if none, only by escalation (below).
 
-agy first, Claude last (docs/engine-fallback.md): the escalation target and the automatic
-empty-round target are agy (flag escalation_engine, default agy; ``claude`` restores the old
-Claude-first routing). When agy is the chosen coder for a failed local round and the headless
+Claude first by default (docs/engine-fallback.md): the escalation target and the automatic
+empty-round target are Claude (flag escalation_engine, default claude; ``agy`` is an opt-in
+that restores agy-first routing). When agy is the chosen coder for a failed local round and the headless
 probe fails (e.g. not signed in) or agy is not in the card allowlist, the same round is queued on
 Claude instead (allowlist, class-P, kill switch and Claude breaker still apply); if Claude cannot
 take it either, nothing is queued and the usual needs-action is reported. A failed agy round
@@ -106,13 +106,13 @@ class FallbackDecision:
     card: str
     prev_round: int
     from_engine: str
-    to_engine: str = "agy"
+    to_engine: str = "claude"
     reason: str = ""
     failure: str = ""
     oom: bool = False
     skipped: List[str] = field(default_factory=list)  # OOM path: "<engine>: <why>"
     headroom: bool = False  # factory-43e: preflight headroom insufficient, engine never started
-    escalated: bool = False  # factory-50: N failed local rounds => agy (claude if agy unusable) (escalation_route)
+    escalated: bool = False  # factory-50: N failed local rounds => escalation target (default claude) (escalation_route)
     escalation_reason: str = ""
     agy_preferred: bool = False  # agy was the first-choice coder for a failed local round; claude is the final fallback
     scope_retry: bool = False  # empty local round with many scope denials => one local retry, strong reminder
@@ -500,8 +500,8 @@ def decide(
             and (engine or "").lower() != "claude"
             and not empty_cloud_fallback_used(card, jobs_dir, scripts_dir)
         ):
-            # Empty rc=0 (or any empty) Hermes/Strands round: queue the escalation coder (agy by default,
-            # claude as the final fallback) once even when the card header omitted a fallback. Capped to
+            # Empty rc=0 (or any empty) Hermes/Strands round: queue the escalation coder (Claude by default;
+            # agy if escalation_engine is agy) once even when the card header omitted a fallback. Capped to
             # one automatic cloud empty-round fallback per card; timeouts still take timeout-split.
             from factory.s0 import escalation as _esc
             d.to_engine = _esc.escalation_target(flags_path)
@@ -517,7 +517,12 @@ def decide(
                 d.to_engine = "claude"
                 declared = True
                 agy_final = True
-        elif auto_recovery.next_fallback_coder(engine, flags_path) != "agy":
+        elif auto_recovery.next_fallback_coder(engine, flags_path) == "agy":
+            # Opt-in only: the claude -> agy hop exists when escalation_engine is agy.
+            # agy_preferred stays False: a failed headless probe is needs-action, not a
+            # second Claude round (Claude already just failed).
+            d.to_engine = "agy"
+        else:
             d.reason = f"no agy fallback after engine {engine} (and no OOM crash)"
             return d
     prior = already_reported(card, d.next_round, tasks_dir, state_dir)
@@ -764,6 +769,7 @@ def main(argv: Optional[List[str]] = None,
     p.add_argument("--calling-pid", dest="calling_pid", type=int, default=None)
     p.add_argument("--state-dir", dest="state_dir", default=os.environ.get("FACTORY_LEARN_STATE_DIR"))
     p.add_argument("--health-dir", dest="health_dir", default=None)
+    p.add_argument("--flags-path", dest="flags_path", default=None)
     a = p.parse_args(argv)
     hh = os.path.expanduser("~/.hermes")
     jobs_dir = a.jobs_dir or os.path.join(hh, "handoffs", "jobs")
@@ -776,9 +782,9 @@ def main(argv: Optional[List[str]] = None,
         jobs_dir=jobs_dir, tasks_dir=tasks_dir, scripts_dir=scripts_dir,
         worktree=a.worktree, active_crons=get_active_cron_names(runner=runner),
         agent_running=lambda: auto_recovery.refuse_if_agent_running(a.calling_pid, a.card),
-        state_dir=a.state_dir, health_dir=a.health_dir,
+        state_dir=a.state_dir, health_dir=a.health_dir, flags_path=a.flags_path,
     )
-    queued = apply(d, jobs_dir, scripts_dir, runner=runner, state_dir=a.state_dir, tasks_dir=tasks_dir, worktree=a.worktree, flags_path=None)
+    queued = apply(d, jobs_dir, scripts_dir, runner=runner, state_dir=a.state_dir, tasks_dir=tasks_dir, worktree=a.worktree, flags_path=a.flags_path)
     print(f"coder-fallback: {d.action} {a.card} r{d.next_round}: {d.reason}")
     return 0 if queued else 1
 

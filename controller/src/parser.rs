@@ -293,6 +293,7 @@ mod tests {
 
     /// Fresh, empty scratch directory under the system temp dir.
     fn scratch(name: &str) -> PathBuf {
+        // nosemgrep: rust.lang.security.temp-dir.temp-dir -- scratch dir for tests, unique per process
         let dir = std::env::temp_dir()
             .join(format!("fcc-parser-{}-{name}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);

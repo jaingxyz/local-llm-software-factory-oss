@@ -235,6 +235,7 @@ def recall_kb(
         result["entry_texts"] = [t for t in result["entry_texts"] if t]
     except Exception as exc:
         logger.warning("kb_recall: recall failed (%s); returning no text", exc)
+        result["error"] = type(exc).__name__  # lets the leak check fail closed
         result["elapsed_seconds"] = clock() - start
         _write_artifact(jobs_dir, card, round_num, result, mode)
         return result

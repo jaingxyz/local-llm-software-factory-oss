@@ -40,6 +40,9 @@ CI_TEMPLATE = "ops/oss/ci.yml"
 EXPORT_TEMPLATES = (
     (CI_TEMPLATE, ".github/workflows/ci.yml"),
     ("ops/oss/image-build.yml", ".github/workflows/image-build.yml"),
+    ("ops/oss/codeql.yml", ".github/workflows/codeql.yml"),
+    ("ops/oss/semgrep.yml", ".github/workflows/semgrep.yml"),
+    ("ops/oss/scorecard.yml", ".github/workflows/scorecard.yml"),
     ("ops/oss/dependabot.yml", ".github/dependabot.yml"),
     ("ops/oss/SECURITY.md", "SECURITY.md"),
 )
@@ -166,6 +169,11 @@ ALLOWED_HITS = [
     ("personal email", "factory/export_pipeline.py", "jane@fastmail.fm"),
     ("personal email", "factory/export_pipeline.py", "bob@proton.me"),
     ("personal email", "factory/export_pipeline.py", "x@yahoo.co"),
+    ("personal email", "tests/test_leak_check.py", "someone@private-mail.net"),
+    ("personal email", "tests/test_pr_description.py", "someone@private-mail.net"),
+    ("personal email", "tests/test_metrics_lessons.py", "jane.doe@gmail.com"),
+    ("personal email", "factory/export_pipeline.py", "someone@private-mail.net"),
+    ("personal email", "factory/export_pipeline.py", "jane.doe@gmail.com"),
 ]
 
 

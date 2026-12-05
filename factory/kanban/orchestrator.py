@@ -677,8 +677,8 @@ def tick(
             # A next round is already queued (e.g. factory-job.sh's coder fallback): leave it alone.
             if coder_fallback.is_round_queued(c, rn + 1, jobs_dir, scripts_dir, active_crons, state_dir):
                 continue
-            # Standing claude -> agy coder fallback (factory-39); a failed agy round hands the card to claude
-            # (agy first, claude last); not gated by auto_stall_recovery.
+            # Standing coder fallback (factory-39); Claude by default, agy only if escalation_engine is agy.
+            # A failed agy round hands the card to claude. Not gated by auto_stall_recovery.
             # Skipped once the card is blocked so a failed probe is reported only once.
             # factory-43c: a local coder round that ended in an OOM crash takes the same path
             # onto the next healthy engine in CODER_FALLBACK_CHAIN (docs/oom-guard.md); so does

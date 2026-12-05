@@ -54,7 +54,8 @@ def target_dir(repo_root: str = REPO_ROOT) -> str:
     ``release/factory-cell-controller`` while cargo considers another worktree's
     sources fresh and does not re-uplift, so tests ran a stale binary.
     """
-    tag = hashlib.sha1(os.path.realpath(repo_root).encode()).hexdigest()[:10]
+    # nosemgrep: python.lang.security.insecure-hash-algorithms.insecure-hash-algorithm-sha1 -- non-security identifier, not used for integrity
+    tag = hashlib.sha1(os.path.realpath(repo_root).encode(), usedforsecurity=False).hexdigest()[:10]
     return f"{TARGET_DIR}-{tag}"
 # tasks/ files the selection reads (specs and markers); everything else is not copied.
 _TASK_SUFFIXES = (".md", ".hold", ".failed", ".done")

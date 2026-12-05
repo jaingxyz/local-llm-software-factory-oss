@@ -1,0 +1,34 @@
+name: Semgrep
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  schedule:
+    - cron: "27 4 * * 1"
+
+permissions:
+  contents: read
+
+jobs:
+  semgrep:
+    name: SAST scan
+    runs-on: ubuntu-latest
+    container:
+      image: semgrep/semgrep
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      # Known false positives carry an inline "nosemgrep: <rule> -- reason".
+      - name: Run Semgrep CI
+        run: |
+          semgrep ci \
+            --config p/python \
+            --config p/rust \
+            --config p/dockerfile \
+            --config p/github-actions \
+            --config p/security-audit \
+            --config p/owasp-top-ten \
+            --config p/secrets

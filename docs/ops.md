@@ -143,7 +143,7 @@ Operational failures during review should never cause the factory to stall or re
 1. Primary reviewer runs (defaults to `claude` or `$FACTORY_REVIEWER`).
 2. If the review output lacks a valid `VERDICT: APPROVE` or `VERDICT: CHANGES REQUESTED`:
    - If initial reviewer was `agy`: automatically falls back to `claude`.
-   - If initial reviewer was `claude` (and fails or quotas out): for open/class-O cards, automatically falls back to `agy`.
+   - If initial reviewer was `claude` (and fails or quotas out): only when `escalation_engine` is `agy` and the card is class O, fall back to `agy`; otherwise hold for a Claude retry (no agy).
 3. The fallback event is recorded in the L0 decision log (`state/learn/decisions.jsonl`) with `row_type: "reviewer_fallback"`.
 4. Reviewer output files are preserved as `<review>.md.<reviewer>` so failure messages are never lost.
 5. The fallback applies only to the current round. Next-round wrappers export `${FACTORY_REVIEWER:-$ORIG_REVIEWER}` to restore the primary configured reviewer.

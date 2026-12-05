@@ -11,8 +11,8 @@ at each card's worktree, so a repo-relative file would be per-card and the opera
 file no job reads. FACTORY_CLAUDE_QUOTA_FILE overrides the path (tests).
 
 While the window is active (status exhausted and now < until):
-  * reviewer claude -> agy (factory-62 safe mode) for class O; class P waits (no agy, no Claude call);
-  * a build/fix round that would run on claude runs on agy for class O; class P waits.
+  * reviewer/build/fix claude -> agy only when escalation_engine is agy (opt-in) and the card is class O;
+    otherwise the card waits (no agy, no Claude call) until the window ends.
 After ``until`` the window is over by itself; the next Claude call is the (cheap, single) re-probe:
 success clears the file, another usage-limit error records a new window (parsed reset, else +1h).
 
@@ -307,7 +307,9 @@ def agy_refused(card: str, tasks_dir: Optional[str], worktree: Optional[str] = N
     """Why the quota window may NOT swap this card to agy, or None when it may.
 
     Same rules as the reactive agy fallback (docs/engine-fallback.md): class P (or unknown class)
-    never goes to agy, and an explicit ``Engine allowlist:`` must name agy."""
+    never goes to agy, and an explicit ``Engine allowlist:`` must name agy. This does not
+    consult escalation_engine; use may_swap_to_agy() before *starting* a new agy run.
+    """
     if card_is_class_p(card, tasks_dir, worktree):
         return "class P (or unknown class)"
     from factory.runner.auto_recovery import read_card_policy
@@ -317,16 +319,28 @@ def agy_refused(card: str, tasks_dir: Optional[str], worktree: Optional[str] = N
     return None
 
 
+def may_swap_to_agy(card: str, tasks_dir: Optional[str], worktree: Optional[str] = None,
+                    flags_path: Optional[str] = None) -> Optional[str]:
+    """Why a live quota-window or no-verdict path must not start agy, or None if allowed.
+
+    Refuses when escalation_engine is not agy (the default), then applies agy_refused().
+    """
+    from factory.s0.escalation import escalation_target
+    if escalation_target(flags_path) != "agy":
+        return "escalation_engine is not agy"
+    return agy_refused(card, tasks_dir, worktree)
+
+
 def route(engine: str, card: str, tasks_dir: Optional[str], worktree: Optional[str] = None,
-          now: Optional[dt.datetime] = None, path: Optional[str] = None) -> str:
-    """engine unchanged, 'agy <until>' (class O, agy allowlisted) or 'wait <until>' (class P, or
-    an Engine allowlist without agy)."""
+          now: Optional[dt.datetime] = None, path: Optional[str] = None,
+          flags_path: Optional[str] = None) -> str:
+    """engine unchanged, 'agy <until>' (opt-in, class O, agy allowlisted) or 'wait <until>'."""
     if engine != "claude":
         return engine
     until = active_until(now, path)
     if until is None:
         return engine
-    return f"{'wait' if agy_refused(card, tasks_dir, worktree) else 'agy'} {_iso_pt(until)}"
+    return f"{'wait' if may_swap_to_agy(card, tasks_dir, worktree, flags_path) else 'agy'} {_iso_pt(until)}"
 
 
 def log_decision(row_type: str, card: str, rnd: int, use: str, frm: str, to: str, reason: str) -> None:
@@ -562,6 +576,7 @@ def _parser() -> argparse.ArgumentParser:
     ro.add_argument("--card", required=True)
     ro.add_argument("--tasks-dir")
     ro.add_argument("--worktree")
+    ro.add_argument("--flags-path")
     ro.add_argument("--round", type=int, default=0)
     ro.add_argument("--log-decision", action="store_true")
     ob = sub.add_parser("observe")
@@ -620,13 +635,15 @@ def main(argv: Optional[List[str]] = None) -> int:
                           "state": st, "rereview_pending": len(rereview_pending())}, indent=2))
         return 0
     if a.cmd == "route":
-        res = route(a.engine, a.card, a.tasks_dir, a.worktree)
+        flags_path = getattr(a, "flags_path", None)
+        res = route(a.engine, a.card, a.tasks_dir, a.worktree, flags_path=flags_path)
         kind, _, until = res.partition(" ")
         # the job logs the review swap itself (log_reviewer_fallback); everything else is logged here
         if a.log_decision and res != a.engine and not (a.use == "review" and kind == "agy"):
+            why_wait = may_swap_to_agy(a.card, a.tasks_dir, a.worktree, flags_path)
             log_decision("reviewer_fallback" if a.use == "review" else "engine_fallback", a.card, a.round,
                          a.use, a.engine, "agy" if kind == "agy" else "", f"Claude quota out until {until}"
-                         + (f" ({agy_refused(a.card, a.tasks_dir, a.worktree)}: card waits, no agy)" if kind == "wait"
+                         + (f" ({why_wait}: card waits, no agy)" if kind == "wait"
                             else " (class O -> agy safe mode)"))
         print(res)
         return 0

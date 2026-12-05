@@ -227,7 +227,8 @@ def check_round(
                 # Compute diff hashes for comparison if start_state was a diff hash / shasum
                 _, diff_out = _git_cmd(wt, ["diff", "HEAD"])
                 diff_sha256 = hashlib.sha256(diff_out.encode("utf-8")).hexdigest()
-                diff_sha1 = hashlib.sha1(diff_out.encode("utf-8")).hexdigest()
+                # nosemgrep: python.lang.security.insecure-hash-algorithms.insecure-hash-algorithm-sha1 -- non-security identifier, not used for integrity
+                diff_sha1 = hashlib.sha1(diff_out.encode("utf-8"), usedforsecurity=False).hexdigest()
 
                 if clean_start in (curr_fp, diff_sha256, diff_sha1):
                     return FAILED("empty round")

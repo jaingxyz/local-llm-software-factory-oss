@@ -54,11 +54,11 @@ def test_empty_hermes_round_with_declared_agy_fallback_queues_agy(tmp_path):
     assert (d.action, d.to_engine) == ("queue", "agy")
 
 
-def test_empty_hermes_round_without_declared_fallback_queues_agy(tmp_path):
+def test_empty_hermes_round_without_declared_fallback_queues_claude(tmp_path):
     env = _env(tmp_path, engine_line="Engine: hermes.")
     d = _decide(env)
     assert d.action == "queue"
-    assert d.to_engine == "agy"
+    assert d.to_engine == "claude"
     assert "empty" in d.reason.lower()
 
 
@@ -71,6 +71,7 @@ def test_declared_agy_fallback_goes_to_claude_when_agy_is_not_signed_in(tmp_path
 
 def test_automatic_empty_round_fallback_goes_to_claude_when_agy_is_unavailable(tmp_path):
     env = _env(tmp_path, engine_line="Engine: hermes.")
+    Path(env["flags"]).write_text(Path(env["flags"]).read_text() + "escalation_engine: agy\n")
     d = _decide(env, probe=AGY_DOWN)
     assert (d.action, d.to_engine) == ("queue", "claude")
 

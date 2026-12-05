@@ -227,6 +227,7 @@ def _create_isolated_worktree_copy(
             pre_push = os.path.join(hooks_dir, "pre-push")
             with open(pre_push, "w", encoding="utf-8") as f:
                 f.write("#!/bin/sh\necho 'Push forbidden in shadow run' >&2\nexit 1\n")
+            # nosemgrep: python.lang.security.audit.insecure-file-permissions.insecure-file-permissions -- intended mode for a private dir or an executable the factory runs
             os.chmod(pre_push, 0o755)
             return True
 

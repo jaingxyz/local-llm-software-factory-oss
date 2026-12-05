@@ -320,6 +320,7 @@ def _http_json(method: str, url: str, body: Optional[dict], timeout: float) -> A
     data = json.dumps(body).encode() if body is not None else None
     req = urllib.request.Request(url, data=data, method=method,
                                  headers={"Content-Type": "application/json"})
+    # nosemgrep: python.lang.security.audit.dynamic-urllib-use-detected.dynamic-urllib-use-detected -- URL comes from local config or env, not request input
     with urllib.request.urlopen(req, timeout=timeout) as resp:  # noqa: S310 (configured endpoint)
         return json.loads(resp.read().decode("utf-8", errors="replace") or "null")
 

@@ -42,7 +42,11 @@ def env(tmp_path):
     d = {k: tmp_path / k for k in ("tasks", "jobs", "scripts", "learn")}
     for p in d.values():
         p.mkdir()
-    return {k: str(v) for k, v in d.items()}
+    flags = tmp_path / "flags.yaml"
+    flags.write_text("escalation_engine: agy\n")
+    out = {k: str(v) for k, v in d.items()}
+    out["flags"] = str(flags)
+    return out
 
 
 def _task(env, header="Data class: O. Engine allowlist: strands, hermes, claude, agy. Round cap: 5."):
@@ -54,12 +58,12 @@ def _status(env, rnd, text):
 
 
 def _decide(env, status="failed empty round engine=claude rc=1", rnd=1, engine="claude",
-            crons=(), probe=OK, agent_running=lambda: False):
+            crons=(), probe=OK, agent_running=lambda: False, flags_path=None):
     return coder_fallback.decide(
         card=CARD, round=rnd, engine=engine, status=status,
         jobs_dir=env["jobs"], tasks_dir=env["tasks"], scripts_dir=env["scripts"],
         active_crons=set(crons), agent_running=agent_running, probe=probe,
-        state_dir=env["learn"],
+        state_dir=env["learn"], flags_path=flags_path or env.get("flags"),
     )
 
 
@@ -69,14 +73,32 @@ def _rows(env):
 
 # --- chain order ---------------------------------------------------------------
 
-def test_chain_order_agy_after_claude(tmp_path):
-    strands = str(tmp_path / "flags.yaml")
-    open(strands, "w").write("engine: strands\n")
-    assert auto_recovery.next_fallback_coder("claude", strands) == "agy"
-    assert auto_recovery.next_fallback_coder("hermes", strands) == "strands"
-    assert auto_recovery.next_fallback_coder("agy", strands) is None  # end of chain: no loops
-    assert auto_recovery.next_fallback_coder("strands", strands) == "claude"  # factory-43a
-    assert list(auto_recovery.CODER_FALLBACK_CHAIN.items())[-1] == ("claude", "agy")
+def test_chain_order_default_has_no_agy_after_claude(tmp_path):
+    flags = str(tmp_path / "flags.yaml")
+    open(flags, "w").write("engine: strands\n")
+    assert auto_recovery.next_fallback_coder("claude", flags) is None
+    assert auto_recovery.next_fallback_coder("hermes", flags) == "strands"
+    assert auto_recovery.next_fallback_coder("agy", flags) is None  # end of chain: no loops
+    assert auto_recovery.next_fallback_coder("strands", flags) == "claude"  # factory-43a
+    assert "claude" not in auto_recovery.CODER_FALLBACK_CHAIN
+
+
+def test_chain_order_agy_after_claude_when_opted_in(tmp_path):
+    flags = str(tmp_path / "flags.yaml")
+    open(flags, "w").write("engine: strands\nescalation_engine: agy\n")
+    assert auto_recovery.next_fallback_coder("claude", flags) == "agy"
+    assert auto_recovery.next_fallback_coder("hermes", flags) == "strands"
+    assert auto_recovery.next_fallback_coder("agy", flags) is None  # end of chain: no loops
+    assert auto_recovery.next_fallback_coder("strands", flags) == "claude"  # factory-43a
+    assert auto_recovery.active_fallback_chain(flags)["claude"] == "agy"
+
+
+def test_default_claude_failure_does_not_queue_agy(env, tmp_path):
+    default = tmp_path / "default-flags.yaml"
+    default.write_text("escalation_engine: claude\n")
+    _task(env)
+    d = _decide(env, flags_path=str(default))
+    assert d.action == "skip" and d.to_engine != "agy"
 
 
 @pytest.mark.parametrize("engine", ["agy", "hermes", "strands"])
@@ -155,7 +177,7 @@ def test_class_p_task_file_refused_without_override(env):
 @requires_class_p_repos
 def test_class_p_repo_refused_and_auto_recovery_guard_kept(env, tmp_path):
     flags = tmp_path / "flags.yaml"
-    flags.write_text("auto_stall_recovery: on\nengine: strands\n")
+    flags.write_text("auto_stall_recovery: on\nengine: strands\nescalation_engine: agy\n")
     # garvis-memory is class P in config/repos.yaml
     card = "factory-77-garvis-memory-x"
     assert auto_recovery.agy_allowed(card, env["tasks"])[0] is False
@@ -187,7 +209,7 @@ def test_override_honoured(env, tmp_path):
     assert d.action == "queue" and "override" in d.reason
     # auto_recovery.decide honours the same override
     flags = tmp_path / "flags.yaml"
-    flags.write_text("auto_stall_recovery: on\nengine: strands\n")
+    flags.write_text("auto_stall_recovery: on\nengine: strands\nescalation_engine: agy\n")
     plan = auto_recovery.decide(card=CARD, round=1, engine="hermes", status="aborted stalled",
                                 jobs_dir=env["jobs"], tasks_dir=env["tasks"], flags_path=str(flags),
                                 candidate_engine="agy")
@@ -296,7 +318,8 @@ def test_cron_list_failure_fails_closed(env):
     _task(env)
     d = coder_fallback.decide(card=CARD, round=1, engine="claude", status="aborted stalled",
                               jobs_dir=env["jobs"], tasks_dir=env["tasks"], scripts_dir=env["scripts"],
-                              active_crons=None, probe=OK, state_dir=env["learn"])
+                              active_crons=None, probe=OK, state_dir=env["learn"],
+                              flags_path=env["flags"])
     assert d.action == "defer"
 
 
@@ -331,6 +354,7 @@ def test_cli_end_to_end_with_stubs(env, monkeypatch):
         "--status", "failed empty round engine=claude rc=1",
         "--jobs-dir", env["jobs"], "--tasks-dir", env["tasks"],
         "--scripts-dir", env["scripts"], "--state-dir", env["learn"],
+        "--flags-path", env["flags"],
     ], runner=run)
     assert rc == 0
     assert any(c[:3] == ["hermes", "cron", "create"] for c in calls)
@@ -340,6 +364,7 @@ def test_cli_end_to_end_with_stubs(env, monkeypatch):
         "--card", CARD, "--round", "1", "--engine", "claude", "--status", "aborted stalled",
         "--jobs-dir", env["jobs"], "--tasks-dir", env["tasks"],
         "--scripts-dir", env["scripts"], "--state-dir", env["learn"],
+        "--flags-path", env["flags"],
     ], runner=run) == 1
     assert sum(1 for c in calls if c[:3] == ["hermes", "cron", "create"]) == 1
 
@@ -366,7 +391,7 @@ def _board_runner(calls):
 def test_orchestrator_tick_falls_back_for_claude_round(env, tmp_path):
     from factory.kanban.orchestrator import tick
     flags = tmp_path / "flags.yaml"
-    flags.write_text("kanban_orchestrator: on\nauto_stall_recovery: off\nlearning_log: on\n")
+    flags.write_text("kanban_orchestrator: on\nauto_stall_recovery: off\nlearning_log: on\nescalation_engine: agy\n")
     _task(env)
     _status(env, 1, "failed empty round engine=claude rc=1")
     calls = []
@@ -388,7 +413,7 @@ def test_orchestrator_tick_falls_back_for_claude_round(env, tmp_path):
 def test_orchestrator_tick_probe_failure_blocks_with_needs_action(env, tmp_path, auto_rec):
     from factory.kanban.orchestrator import tick
     flags = tmp_path / "flags.yaml"
-    flags.write_text(f"kanban_orchestrator: on\nauto_stall_recovery: {auto_rec}\nlearning_log: on\n")
+    flags.write_text(f"kanban_orchestrator: on\nauto_stall_recovery: {auto_rec}\nlearning_log: on\nescalation_engine: agy\n")
     _task(env)
     _status(env, 1, "aborted stalled engine=claude")
     calls, reports, probes = [], [], []
@@ -409,7 +434,7 @@ def test_orchestrator_does_not_repeat_factory_job_report(env, tmp_path):
     """factory-job.sh's coder_fallback already reported r2; the tick must stay quiet."""
     from factory.kanban.orchestrator import tick
     flags = tmp_path / "flags.yaml"
-    flags.write_text("kanban_orchestrator: on\nauto_stall_recovery: on\nlearning_log: on\nengine: strands\n")
+    flags.write_text("kanban_orchestrator: on\nauto_stall_recovery: on\nlearning_log: on\nengine: strands\nescalation_engine: agy\n")
     _task(env)
     _status(env, 1, "failed empty round engine=claude rc=0")
     d = _decide(env, status="failed empty round engine=claude rc=0",

@@ -5,7 +5,7 @@ description: >
   Use this skill on every factory build, plan, review, queue change, model
   switch, status report, card finish, plan update, skill promotion, or rollback — even
   if the request does not name the skill. It encodes the standing factory
-  rules (inbox-only queue changes, Hermes with agy fallback and Claude review, $0 caps,
+  rules (inbox-only queue changes, Hermes with Claude fallback and Claude review, $0 caps,
   host safety, model switches, records, and card size) and a versioned
   Learned section that may improve through the promote loop.
 metadata:
@@ -43,13 +43,11 @@ section below. A candidate that alters these rules is rejected.
 
 ### Engine and caps
 
-- Default engine is Hermes, with fallback to agy (the Antigravity CLI):
-  `Engine: hermes (fallback: agy)`. Claude reviews every round and is the final
-  fallback coder, used only if agy errors or is unavailable.
-- Escalate to agy after 2 failed local rounds
-  (`escalate_after_one_round` stays off unless the maintainer flips it). If agy cannot
-  take the round (not signed in, probe fails, not in the card's engine allowlist,
-  class P), the same round goes to Claude instead.
+- Default engine is Hermes, with fallback to Claude:
+  `Engine: hermes (fallback: claude)`. Claude reviews every round. The factory
+  does not drive agy unless the maintainer sets `escalation_engine: agy`.
+- Escalate to Claude after 2 failed local rounds
+  (`escalate_after_one_round` stays off unless the maintainer flips it).
 - Never go past a card's round cap without the maintainer.
 - Keep cost caps at $0. Paid or cloud steps need the maintainer's approval.
 - the maintainer's held cards stay held.
@@ -146,13 +144,12 @@ and for how this meets the planning step when that step is present.
   on a WIP branch (`wip/timeout-split/<parent>-rN`) and start each child worktree from
   that branch (the child's `Base:` line). Do not start children from a clean main if
   the parent left uncommitted work.
-- Child cards use `Engine: hermes (fallback: agy).` so an empty or failed Hermes
-  round can fall back to agy (and to Claude if agy is unavailable). The parent
-  timeout or stall itself still goes through the split path, not a cloud takeover
-  of the parent.
-- An empty round (exit 0, no new commits, no worktree diff) must queue a fallback
-  round (agy, else Claude) instead of only writing a failed marker. At most one
-  automatic empty-round cloud fallback per card, and never past the card's round cap.
+- Child cards use `Engine: hermes (fallback: claude).` so an empty or failed Hermes
+  round can fall back to Claude. The parent timeout or stall itself still goes
+  through the split path, not a cloud takeover of the parent.
+- An empty round (exit 0, no new commits, no worktree diff) must queue a Claude
+  fallback instead of only writing a failed marker. At most one automatic
+  empty-round cloud fallback per card, and never past the card's round cap.
 - Before accepting a split, check that file paths named in each child's scope and
   tests exist in the WIP worktree, unless the line clearly marks the path as new
   (Add, Create, New…). Refuse the split if a required path is missing.

@@ -155,6 +155,7 @@ def _utc_stamp(now: Optional[datetime] = None) -> str:
 
 def _private_dir(path: Path) -> Path:
     path.mkdir(parents=True, exist_ok=True)
+    # nosemgrep: python.lang.security.audit.insecure-file-permissions.insecure-file-permissions -- intended mode for a private dir or an executable the factory runs
     os.chmod(path, 0o700)
     return path
 

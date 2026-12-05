@@ -224,6 +224,7 @@ def install(home: Optional[str] = None, dry_run: bool = False, now: Optional[str
     if dry_run:
         return _install_local_factory_skill(home, True, out)
     os.makedirs(ph, mode=0o700, exist_ok=True)
+    # nosemgrep: python.lang.security.audit.insecure-file-permissions.insecure-file-permissions -- intended mode for a private dir or an executable the factory runs
     os.chmod(ph, 0o700)
     tmp = cp + ".tmp"
     fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)

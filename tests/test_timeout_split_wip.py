@@ -141,7 +141,7 @@ def test_apply_saves_wip_sets_child_base_and_prepares_worktrees(tmp_path, env):
     assert result.wip_branch == f"wip/timeout-split/{PARENT}-r1"
     a = Path(env["tasks"], f"{PARENT}-a.md").read_text()
     assert f"Base: {result.wip_branch}." in a
-    assert "Engine: hermes (fallback: agy)." in a
+    assert "Engine: hermes (fallback: claude)." in a
     dest = child_root / f"{PARENT}-a"
     assert dest.is_dir()
     assert "parent partial" in (dest / "factory" / "vm_ondemand.py").read_text()

@@ -210,7 +210,8 @@ def base_slug(model: str) -> str:
         raise LoraConfigError(f"cannot make an adapter folder name from base model {model!r}")
     clean = raw == raw.strip("/") and slug == raw.lower().replace("/", "--") and ".." not in raw
     if not clean or len(slug) > 80:
-        slug = f"{slug[:60].rstrip('-.')}-{hashlib.sha1(raw.encode()).hexdigest()[:8]}"
+        # nosemgrep: python.lang.security.insecure-hash-algorithms.insecure-hash-algorithm-sha1 -- non-security identifier, not used for integrity
+        slug = f"{slug[:60].rstrip('-.')}-{hashlib.sha1(raw.encode(), usedforsecurity=False).hexdigest()[:8]}"
     return slug
 
 

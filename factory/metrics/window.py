@@ -274,6 +274,13 @@ def window_view(events: dict[str, Any], w: Window, now: Optional[float] = None) 
     # factory-98 LoRA view (serving, pair gate, cron, runs, evals, history): as of now, not windowed.
     snap["lora"] = events.get("lora")
     snap["gaps"].extend(dict(g) for g in events.get("lora_gaps") or [])
+    # Lessons and delivery impact: recalls, top lessons, lessons/day and cohorts for this window.
+    from factory.metrics import lessons_view
+    snap["lessons"] = lessons_view.from_events(events.get("lessons"), rounds, snap["cards"]["table"], bounds)
+    if snap["lessons"] is None:
+        snap["gaps"].append({"source": "lessons", "detail": "events file has no lesson rows: run a collector refresh"})
+    else:
+        snap["gaps"].extend(snap["lessons"]["gaps"])
     snap["series"] = series(w_rounds, w_merges, token_points, w.lo, w.hi if w.hi is not None else now)
     snap["window"] = describe(w, now, snap["series"]["granularity"])
     snap["window"]["data_as_of"] = col._fmt_ts(events.get("generated_ts"))

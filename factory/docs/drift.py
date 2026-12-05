@@ -96,9 +96,9 @@ FLAG_ALLOWED: dict[str, tuple[str, ...]] = {
 # ---------------------------------------------------------------------------
 JOB_LINE_PINS: dict[str, tuple[str, tuple[str, ...]]] = {
     "422": ("VERDICT extraction", ("grep -iE '^[*_ #]*VERDICT",)),
-    "495": ("verdict echoed to log/status", ('REVIEW route=$route', 'verdict=${v:-none}')),
+    "497": ("verdict echoed to log/status", ('REVIEW route=$route', 'verdict=${v:-none}')),
     "380-385": ("ALLOW/DENY + read-only review prompt", ("ALLOW=", "DENY=", "READ-ONLY code review")),
-    "509": ("review posted as PR comment", ('gh pr comment "$PRURL"',)),
+    "511": ("review posted as PR comment", ('gh pr comment "$PRURL"',)),
 }
 
 

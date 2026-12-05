@@ -156,7 +156,8 @@ def _card_text(card: str, tasks_dir: str) -> str:
 
 
 def _sha(text: str) -> str:
-    return hashlib.sha1(text.encode("utf-8", "ignore")).hexdigest()[:12]
+    # nosemgrep: python.lang.security.insecure-hash-algorithms.insecure-hash-algorithm-sha1 -- non-security identifier, not used for integrity
+    return hashlib.sha1(text.encode("utf-8", "ignore"), usedforsecurity=False).hexdigest()[:12]
 
 
 # --- findings -------------------------------------------------------------------------------

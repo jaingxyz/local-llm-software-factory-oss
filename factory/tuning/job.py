@@ -2886,6 +2886,7 @@ class LoRATrainingJob:
             f"adapter={adapter_id} {decision.reason}",
         ]
         try:
+            # nosemgrep: python.lang.security.audit.dangerous-subprocess-use-tainted-env-args.dangerous-subprocess-use-tainted-env-args -- argv list without a shell; the operator controls the env
             subprocess.run(cmd, capture_output=True, text=True, check=False)
         except Exception:
             pass

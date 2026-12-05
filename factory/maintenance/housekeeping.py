@@ -455,7 +455,7 @@ def card_text(card: str, findings: List[Dict[str, str]], online: str) -> str:
     return (f"# {card} — dependency/security audit findings from the weekly maintenance run\n"
             "Repo: local-llm-software-factory. Data class: O. Engine allowlist: strands, hermes, agy, claude. "
             "Reviewer: claude. Base: main. Round cap: 3.\n"
-            "Engine: hermes (fallback: agy).\n\n"
+            "Engine: hermes (fallback: claude).\n\n"
             "## Context\n"
             "Filed by the weekly maintenance job (factory/maintenance/housekeeping.py). The audit is read-only; "
             f"nothing was upgraded. Online vulnerability lookup: {online}.\n\n"

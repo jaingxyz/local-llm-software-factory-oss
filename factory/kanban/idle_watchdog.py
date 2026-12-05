@@ -132,6 +132,7 @@ def send_idle_checkin(summary: str, status: str = WATCHDOG_EVENT, env_file: Opti
         },
     )
     try:
+        # nosemgrep: python.lang.security.audit.dynamic-urllib-use-detected.dynamic-urllib-use-detected -- URL comes from local config or env, not request input
         with urllib.request.urlopen(req, timeout=20) as resp:
             return 200 <= getattr(resp, "status", 0) < 300
     except (urllib.error.URLError, TimeoutError, OSError, ValueError):

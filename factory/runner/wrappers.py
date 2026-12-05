@@ -45,5 +45,6 @@ def write_wrapper(scripts_dir: str, card: str, engine: str, round_num: int,
     path = os.path.join(scripts_dir, wrapper_name(card, engine, round_num) + ".sh")
     with open(path, "w", encoding="utf-8") as f:
         f.write(wrapper_text(card, engine, round_num, reviewer=reviewer, mode=mode))
+    # nosemgrep: python.lang.security.audit.insecure-file-permissions.insecure-file-permissions -- intended mode for a private dir or an executable the factory runs
     os.chmod(path, 0o755)
     return path

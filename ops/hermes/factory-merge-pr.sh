@@ -116,8 +116,8 @@ if ! gh pr view "$PR" --json title --jq .title >"$_tf" 2>"$GE"; then
   rm -f "$_bf" "$_tf"; ghdown pr; fail "cannot read PR title for $PR; refusing to merge (standalone PR description gate)"
 fi
 # factory-141: title and body must stand alone (no card id or local path in visible text;
-# hidden <!-- factory-card: <card> --> present and matching). Fails closed, before pytest.
-_pd=$(PYTHONPATH="$_fr${PYTHONPATH:+:$PYTHONPATH}" $PY -m factory.pr_description check --title-file "$_tf" --body-file "$_bf" --card "$card" 2>&1); _pdrc=$?
+# hidden <!-- factory-card: <card> --> present and matching; no recalled KB text or class-P content in title, body or origin/$B..head commits). Fails closed, before pytest.
+_pd=$(PYTHONPATH="$_fr${PYTHONPATH:+:$PYTHONPATH}" $PY -m factory.pr_description check --title-file "$_tf" --body-file "$_bf" --card "$card" --repo "$R" --range "origin/$B..$_head" 2>&1); _pdrc=$?
 echo "PR description gate rc=$_pdrc: $_pd"
 if [ $_pdrc -ne 0 ]; then
   rm -f "$_bf" "$_tf"
@@ -218,6 +218,9 @@ res=$(awk '/[0-9]+ (failed|passed|error)/{s=$0} END{print s}' "$J/$card.merge-$t
   fail "merged $PR but pytest on $B failed rc=$trc: $res (FAILED test ids: ${failed:-none}, see $card.merge-$ts.tests.log)"
 }
 rep done "MERGED $PR into $B at $(git rev-parse --short $B); pytest ok: $res"
+# factory-147 KB recall soak (docs/design/flags-and-kill-switch.md): at shadow, three clean merged cards flip factory_kb_recall to on (backup first). Reports a flip or a failed soak; never fails the merge.
+_ks=$(PYTHONPATH="$_fr${PYTHONPATH:+:$PYTHONPATH}" $PY -m factory.memory.kb_recall_soak --card "$card" --jobs-dir "$J" --flags-path "$R/config/factory-flags.yaml" --backup-dir "$HOME/.hermes/backups" 2>&1); _ksrc=$?
+echo "$_ks"; [ $_ksrc -eq 0 ] || rep needs-action "merged $PR; KB recall soak (rc=$_ksrc): $(printf '%s' "$_ks" | tail -1)"
 # factory-143 stale-artifact check: the installed factory-cell-controller must match the
 # controller sources on origin/main; rebuilt (with backup) when stale, card held + alert when
 # the rebuild fails. The post-merge health watch runs on the status-reaper tick, not here.

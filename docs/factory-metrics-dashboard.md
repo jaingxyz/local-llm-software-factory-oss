@@ -18,6 +18,7 @@ The page shows:
 - factory-59 tokens and authorship survival
 - **Memory headroom (local MLX)** (factory-91): current headroom, available RAM, Metal headroom, free %, swap, in-flight and queued model requests, 24 h counts of queued / refused / OOM / DEGRADE events, pending rounds while the factory is paused for memory, and the latest events. As of now, not filtered by the time window. See [oom-guard.md](oom-guard.md#memory-admission-and-graceful-degrade-factory-91)
 - **LoRA (weekly QLoRA, :8000 serving)** (factory-98): see [LoRA section](#lora-section-factory-98). As of now, not filtered by the time window
+- **Lessons and delivery impact**: KB lesson recalls per card and round, top lessons used, lessons added per day by dreaming, and delivery metrics for cards with lessons injected, in the shadow period, and with no recall. Filtered by the time window. See [Lessons and delivery impact](#lessons-and-delivery-impact)
 - a **Notes and gaps** list
 
 All times are America/Los_Angeles.
@@ -189,6 +190,27 @@ Missing or unparseable sources go under `gaps` with a `lora_*` source, and their
 
 - `FACTORY_METRICS_LORA_KB_ROOT`: the KB root for this view only.
 - `FACTORY_METRICS_LORA_PROBE_URL`: `off` disables the :8000 probe. Only loopback URLs are probed, with a 3 s timeout.
+
+## Lessons and delivery impact
+
+`factory/metrics/lessons_view.py` builds this section on each collector refresh. It is the `lessons` block of the snapshot. Its raw rows are stored under `lessons` in `factory-metrics-events.json`, so time-window views filter them with the same `range` / `from` / `to` parameters. It is local and read-only: no network, no KB or job writes, no flag changes.
+
+| Shown | Source |
+|---|---|
+| Recalls per card and round: lessons injected, lessons in shadow, dropped (by category), truncated, timeouts | `<jobs>/<card>.r<N>.kb-recall.json`, written by the KB recall step (`factory/memory/kb_recall.py`). An artifact counts at its file time |
+| Top lessons used | The `recalled` entries of those artifacts, ranked by uses (injected uses first on a tie). Only `id`, `type`, `name` and use counts are shown |
+| Lessons added per day | `$KB/reports/dreaming-<YYYY-MM-DD>.md`, the nightly dreaming reports. Only the `- Added: N` lines are read and summed per day |
+| Delivery by cohort | The collector's own rounds and card table, joined by card: first-pass review approval (round 1 verdict), rounds to merge, escalations (cards and rounds built by agy or Claude), and median hours from first round start to merge |
+
+Cohorts are per card, from all of its artifacts, whatever the time window:
+
+- **on**: at least one round had lessons injected into the coding prompt.
+- **shadow**: recall ran (shadow mode, or on mode with nothing to inject) but no round was injected. This is the no-injection baseline.
+- **off**: no recall artifact at all (flag `factory_kb_recall: off`, or history from before the flag).
+
+Privacy: recalled entry bodies and every other artifact field are never copied. Drop reasons are shown only as a fixed category (`denied_type`, `class_p`, …). An entry of a denied type (preference, episodic, trace), or whose id or name matches the class-P content guards used by recall, is shown as `withheld-<hash>` with no name.
+
+Missing data is a visible gap, not zero: with no recall artifacts, the recall table and top lessons are `null` with a `kb_recall` gap; with no dreaming reports, lessons per day is `null` with a `dreaming` gap; an empty on or shadow cohort adds a gap saying the comparison is not available. The rest of the page still renders.
 
 ## Manual or cron refresh
 

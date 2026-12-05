@@ -242,6 +242,7 @@ class ModelClient:
     def models(self) -> ModelsResponse:
         url = f"{self.endpoint.base_url.rstrip('/')}/models"
         req = urllib.request.Request(url, headers=self._headers(), method="GET")
+        # nosemgrep: python.lang.security.audit.dynamic-urllib-use-detected.dynamic-urllib-use-detected -- URL comes from local config or env, not request input
         with urllib.request.urlopen(req, timeout=self.timeout) as resp:
             body = resp.read().decode("utf-8")
             data = json.loads(body)
@@ -268,6 +269,7 @@ class ModelClient:
         data = json.dumps(payload).encode("utf-8")
         headers = self._headers({"Content-Type": "application/json"})
         req = urllib.request.Request(url, data=data, headers=headers, method="POST")
+        # nosemgrep: python.lang.security.audit.dynamic-urllib-use-detected.dynamic-urllib-use-detected -- URL comes from local config or env, not request input
         with urllib.request.urlopen(req, timeout=self.timeout) as resp:
             body = resp.read().decode("utf-8")
             return json.loads(body)
@@ -288,6 +290,7 @@ class ModelClient:
         data = json.dumps(payload).encode("utf-8")
         headers = self._headers({"Content-Type": "application/json", "Accept": "text/event-stream"})
         req = urllib.request.Request(url, data=data, headers=headers, method="POST")
+        # nosemgrep: python.lang.security.audit.dynamic-urllib-use-detected.dynamic-urllib-use-detected -- URL comes from local config or env, not request input
         with urllib.request.urlopen(req, timeout=self.timeout) as resp:
             for raw_line in resp:
                 line = raw_line.decode("utf-8").strip()

@@ -23,6 +23,7 @@ CLI (``factory-job.sh`` calls ``prepare``; ``check`` is the standalone checker):
   python -m factory.pr_description prepare --card C --spec-file P --worktree W --base B
          --tests-log L --out-prefix O [--pr-url URL]
   python -m factory.pr_description check --title-file P --body-file P [--card C]
+         [--repo R --range BASE..HEAD]
   python -m factory.pr_description title --spec-file P
   python -m factory.pr_description template --spec-file P --card C [--diff-stat-file P]
          [--tests-log L] [--out P]
@@ -110,8 +111,14 @@ def validate_body(body: str) -> List[str]:
     return errors
 
 
-def check(title: str, body: str, card: str = "") -> List[str]:
-    """The checker: every reason the pair may not be applied (empty list = valid)."""
+def check(title: str, body: str, card: str = "", recalled_texts: Optional[List[str]] = None,
+          personal_terms: Optional[List[str]] = None, kb_root: Optional[str] = None) -> List[str]:
+    """The checker: every reason the pair may not be applied (empty list = valid).
+
+    Also runs the fail-closed leak check (factory/leak_check.py). With ``card`` and
+    no ``recalled_texts``, it loads the round's recalled KB text itself (none while
+    the ``factory_kb_recall`` flag is off or shadow)."""
+    from factory.leak_check import check_pr_text, load_context
     errors = validate_title(title) + validate_body(body)
     if card:
         ids = HIDDEN_COMMENT_RE.findall(body)
@@ -119,6 +126,11 @@ def check(title: str, body: str, card: str = "") -> List[str]:
             errors.append("body is missing the hidden factory-card comment")
         elif any(i != card for i in ids):
             errors.append(f"hidden factory-card comment is {ids[0]!r}, expected {card!r}")
+        if recalled_texts is None:
+            ctx = load_context(card, kb_root=kb_root)
+            errors.extend(ctx.problems)
+            recalled_texts, kb_root = ctx.recalled_texts, ctx.kb_root
+    errors.extend(check_pr_text(title, body, recalled_texts, personal_terms, kb_root))
     return errors
 
 
@@ -285,10 +297,12 @@ def _default_run(cmd: List[str]) -> Tuple[int, str]:
 
 
 def build(card: str, spec_text: str, diff_stat: str, tests_line: str,
-          engine_title: str = "", engine_body: str = "") -> Tuple[str, str, str]:
-    """(title, body, source). Engine files win when they pass the checker; otherwise
-    fail closed to the template (source "template")."""
-    if engine_title.strip() and engine_body.strip() and not check(engine_title, engine_body, card):
+          engine_title: str = "", engine_body: str = "", recalled_texts: Optional[List[str]] = None,
+          kb_root: Optional[str] = None) -> Tuple[str, str, str]:
+    """(title, body, source). Engine files win when they pass the checker (including the
+    leak check); otherwise fail closed to the template (source "template")."""
+    if engine_title.strip() and engine_body.strip() and not check(
+            engine_title, engine_body, card, recalled_texts, kb_root=kb_root):
         return engine_title.strip(), wrap_body(engine_body, card), "engine"
     return generate_title(spec_text), generate_body(spec_text, diff_stat, tests_line, card), "template"
 
@@ -301,15 +315,35 @@ def prepare(card: str, *, spec_file: str, worktree: str, base: str, tests_log: s
     remain. A pre-factory-141 auto-opened stub is replaced in full (title and body),
     because it has no markers to refresh; Design impact / Plan update exemption
     lines on the stub are carried onto the new body. Never raises: any error writes the clean
-    default title and template."""
+    default title and template.
+
+    Leak check (factory/leak_check.py): the branch's commit messages (``base..HEAD``) are
+    checked for recalled KB text and class-P content. On a hit, or when the check cannot
+    run, it writes no files, edits no PR and returns "leak" (fail closed)."""
+    from factory.leak_check import check_branch_commits, load_context
     run = run or _default_run
     title, body, source = DEFAULT_TITLE, generate_body("", "", TESTS_NOT_RECORDED, card), "default"
+    recalled, kb_root = None, None
+    try:
+        ctx = load_context(card)
+        recalled, kb_root, leaks = ctx.recalled_texts, ctx.kb_root, list(ctx.problems)
+        if worktree:
+            leaks += check_branch_commits(worktree, f"{base}..HEAD", recalled, kb_root=kb_root, run=run)
+    except Exception as e:  # fail closed: an unrun leak check is a refusal
+        leaks = [f"leak check failed to run ({type(e).__name__})"]
+    if leaks:
+        for p in leaks:
+            print(f"LEAK: {p}", file=sys.stderr)
+        for suffix in (".title", ".body"):
+            Path(f"{out_prefix}{suffix}").unlink(missing_ok=True)
+        return "leak"
     try:
         rc, stat = run(["git", "-C", worktree, "diff", "--stat", f"{base}..HEAD"]) if worktree else (1, "")
         title, body, source = build(
             card, read_text(spec_file), stat if rc == 0 else "", tests_line_from_log(read_text(tests_log)),
             read_text(os.path.join(worktree, "PR_TITLE")) if worktree else "",
-            read_text(os.path.join(worktree, "PR_BODY.md")) if worktree else "")
+            read_text(os.path.join(worktree, "PR_BODY.md")) if worktree else "",
+            recalled_texts=recalled, kb_root=kb_root)
     except Exception as e:  # fail closed to the clean default
         print(f"pr_description: {type(e).__name__}: {e}; using the default template", file=sys.stderr)
     Path(f"{out_prefix}.title").write_text(title + "\n", encoding="utf-8")
@@ -342,13 +376,24 @@ def prepare(card: str, *, spec_file: str, worktree: str, base: str, tests_log: s
 
 
 def _cmd_prepare(a: argparse.Namespace) -> int:
-    print(prepare(a.card, spec_file=a.spec_file, worktree=a.worktree, base=a.base,
-                  tests_log=a.tests_log, out_prefix=a.out_prefix, pr_url=a.pr_url))
-    return 0
+    source = prepare(a.card, spec_file=a.spec_file, worktree=a.worktree, base=a.base,
+                     tests_log=a.tests_log, out_prefix=a.out_prefix, pr_url=a.pr_url)
+    print(source)
+    return 2 if source == "leak" else 0
 
 
 def _cmd_check(a: argparse.Namespace) -> int:
-    errors = check(read_text(a.title_file), read_text(a.body_file), a.card)
+    from factory.leak_check import check_branch_commits, load_context
+    if bool(a.repo) != bool(a.range):
+        print("INVALID: --repo and --range must be given together", file=sys.stderr)
+        return 2
+    ctx = load_context(a.card) if a.card else None
+    recalled = ctx.recalled_texts if ctx else None
+    kb_root = ctx.kb_root if ctx else None
+    errors = list(ctx.problems) if ctx else []
+    errors += check(read_text(a.title_file), read_text(a.body_file), a.card, recalled, kb_root=kb_root)
+    if a.repo:
+        errors += check_branch_commits(a.repo, a.range, recalled, kb_root=kb_root)
     for e in errors:
         print(f"INVALID: {e}", file=sys.stderr)
     return 2 if errors else 0
@@ -385,6 +430,8 @@ def main(argv: Optional[List[str]] = None) -> int:
     p.add_argument("--title-file", required=True)
     p.add_argument("--body-file", required=True)
     p.add_argument("--card", default="")
+    p.add_argument("--repo", default="", help="repo dir whose commit messages are leak-checked")
+    p.add_argument("--range", default="", help="git rev range for --repo, e.g. origin/main..HEAD")
     p.set_defaults(func=_cmd_check)
     p = sub.add_parser("title", help="print a descriptive title from the spec")
     p.add_argument("--spec-file", required=True)

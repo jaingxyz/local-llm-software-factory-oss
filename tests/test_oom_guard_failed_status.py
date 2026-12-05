@@ -172,10 +172,10 @@ def test_fallback_chain_order_strands_claude_agy(tmp_path):
     while e and len(walk) < 10:
         walk.append(e)
         e = auto_recovery.next_fallback_coder(e, strands)
-    assert walk == ["hermes", "strands", "claude", "agy"]  # terminates: no loops
+    assert walk == ["hermes", "strands", "claude"]  # terminates: no automatic claude -> agy hop
     assert auto_recovery.next_fallback_coder("strands", strands) == "claude"
     assert auto_recovery.next_fallback_coder("STRANDS", strands) == "claude"
-    assert list(auto_recovery.CODER_FALLBACK_CHAIN)[-2:] == ["strands", "claude"]
+    assert list(auto_recovery.CODER_FALLBACK_CHAIN)[-2:] == ["hermes", "strands"]
 
 
 # --- other status readers treat the mid-round mark like `running` -------------------

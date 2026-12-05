@@ -13,6 +13,7 @@
 #   Job skips until >=133 review/fix pairs exist; first promotion is standing-approved (the maintainer 2026-11-26 11:05 AM PT) if the recorded eval beats the baseline by the promotion margin (0.05), with auto-rollback.
 # 2026-11-02 22:32 PT: the maintainer approved circuit_breaker shadow -> on (after factory-25 r3 OOM). Rollback: ~/.hermes/scripts/rollback-breaker-20261102.sh (-> shadow).
 # 2026-12-03 7:02 AM PT: factory-147 recall split — factory_kb_recall flag added (default off).
+#   Post-merge shadow approved at the same time: factory_kb_recall=shadow; the merge-step soak flips it to on after three clean cards (docs/design/flags-and-kill-switch.md "KB recall soak"). Rollback: off.
 version: 1
 kill_switch: off            # on = stop all paid paths/cloud workers, route everything local (see cost-caps.yaml)
 model_registry: on          # S1  off|on      off => http://localhost:8000/v1 direct
@@ -20,7 +21,7 @@ circuit_breaker: on         # S1b off|shadow|on  off => fixed routing (local, Cl
 grok_interim_review: off    # S1b off|on   only effective when circuit_breaker=on and Claude breaker open
 claude_rereview_queue: on   # kept/drained even when circuit_breaker=off so no grok-reviewed merge goes unchecked (queue is empty today)
 stall_detection: on         # S0  off|shadow|on  (proposed N=15 min; factory/s0/stall.py)
-escalation_engine: agy      # agy|claude  agy => escalation and automatic empty-round fallback rounds are built by agy (headless safe mode); Claude only reviews and is the final fallback coder if agy errors or is unavailable. claude => previous Claude-first routing (rollback). Approved by the maintainer 2026-12-03 (docs/engine-escalation.md)
+escalation_engine: claude   # agy|claude  claude (default; the maintainer 4 Dec 2026) => escalation and automatic empty-round fallback rounds are built by Claude; Hermes stays the default builder and Claude stays the reviewer. The factory does not drive agy unless this flag is set back to agy (opt-in). docs/engine-escalation.md
 escalate_after_one_round: off  # S0 off|on   off => 2 failed local (strands/hermes) rounds before the next round is built by Claude ($0, credits off); on => 1 (factory-50, docs/engine-escalation.md)
 langfuse_scores: on         # S0 off|on   per-card Langfuse scores (factory/s0/langfuse_scores.py); spools locally if Langfuse down
 engine: hermes              # S2/S3 hermes|strands  live local builder (choose_engine honors this from the installed checkout). Default hermes (the maintainer 2026-11-22: switch off Strands, Hermes uses MLX :8000 directly). Rollback: set strands.
@@ -68,4 +69,4 @@ local_factory_skill_promote: on  # default local-factory skill versioned self-im
 hermes_timeout_split: on  # t-ref off|on  on = a hermes watchdog-timeout or stall does not hand coding to Claude; Claude reviews the partial work and the card is split into smaller sub-cards queued on engine hermes (factory/runner/timeout_split.py, docs/engine-fallback.md). Rollback = off (restores Engine-line hermes timeout/stall -> claude coding fallback). Default on even when the key is missing.
 card_intake_plan: on     # factory-133 off|shadow|on  intake planning: gather lessons (approved lessons used today, KB recall, engine-scope learnings) + size estimate, log to state/intake-plan.jsonl. off = no-op (existing behaviour); shadow = intake runs and skips the sizing-review gate but never holds; on = intake runs, holds the card when the plan is not approved (round cap), defers on infrastructure/availability reasons, and skips the sizing-review gate. Missing key/bad value reads as on. Rollback = set off.
 vm_idle_stop: off  # factory-127 off|on  off = the on-demand offline VM is never auto-stopped; on = `python -m factory.vm_ondemand idle-stop` asks for a CLEAN stop when idle (report-only today, docs/autonomy-policy.md). Never force-stops.
-factory_kb_recall: off  # factory-147 off|shadow|on  off = no-op; shadow = recall runs and logs only; on = recall text may be injected into local hermes/strands coding prompts (never Claude/agy/review prompts). Rollback = off.
+factory_kb_recall: shadow  # factory-147 off|shadow|on  off = no-op; shadow = recall runs and logs only; on = recall text may be injected into local hermes/strands coding prompts (never Claude/agy/review prompts). Rollback = off.
