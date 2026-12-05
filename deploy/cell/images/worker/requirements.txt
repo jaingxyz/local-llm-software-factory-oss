@@ -2,7 +2,7 @@
 # requirements.txt: mlx-lm is Apple-silicon only and the worker never
 # serves a model (the stub-model sidecar / 46e vLLM does).  Pins match
 # requirements.txt; tests/test_cell_images.py enforces that.
-strands-agents[openai]==1.67.0
+strands-agents[openai]==1.68.0
 strands-agents-tools==0.9.0
 openai==3.60.0
 pyyaml==6.0.4
