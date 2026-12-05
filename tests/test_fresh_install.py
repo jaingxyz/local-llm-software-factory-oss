@@ -310,6 +310,34 @@ def test_app_job_does_not_merge_without_review_approval(tmp_path):
     assert "merge" not in log.stdout
 
 
+def test_app_job_merges_when_review_has_no_verdict(tmp_path):
+    """A missing VERDICT line is inconclusive, not a change request (OSS sync 4 Dec 2026)."""
+    chat = _fake_chat([_blocks({"app.py": GOOD_APP, "test_app.py": GOOD_TESTS})])
+    logs = []
+    ramble = (
+        "12. Server: no graceful handling of other methods — do_GET/do_POST only; other methods g"
+    )
+    ok, detail = fi.app_job(tmp_path, chat, lambda s, d: ("none", ramble), log=logs.append)
+    assert ok, detail
+    assert "app tests passed" in detail and "GET / and /about answered 200" in detail
+    log = subprocess.run(["git", "log", "--format=%s", "main"], cwd=tmp_path / "app",
+                         capture_output=True, text=True).stdout
+    assert "merge card/todo-app" in log
+    assert any("inconclusive" in m for m in logs)
+
+
+def test_app_job_retries_when_the_reviewer_errors(tmp_path):
+    chat = _fake_chat([_blocks({"app.py": GOOD_APP, "test_app.py": GOOD_TESTS})])
+    ok, detail = fi.app_job(
+        tmp_path, chat, lambda s, d: ("ERROR", "HTTPError: HTTP Error 503: Service Unavailable"),
+        rounds=2, log=lambda m: None,
+    )
+    assert not ok and "reviewer failed" in detail
+    log = subprocess.run(["git", "log", "--format=%s", "main"], cwd=tmp_path / "app",
+                         capture_output=True, text=True)
+    assert "merge" not in log.stdout
+
+
 def test_app_job_fails_when_the_smoke_check_fails(tmp_path):
     no_server = GOOD_APP.split('if __name__ == "__main__":')[0] + 'if __name__ == "__main__":\n    raise SystemExit(3)\n'
     chat = _fake_chat([_blocks({"app.py": no_server, "test_app.py": GOOD_TESTS})])

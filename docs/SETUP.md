@@ -311,7 +311,7 @@ time it serves the model.
 | :-- | :-- | :-- |
 | Rapid-MLX (Qwen 35B) | 0.15.7 | recorded in `docs/qwen-lora-tuning.md` |
 | Rapid-MLX (Inkling 2 Mini) | 1.1.3 | recorded in `docs/design/round-model-record.md` (runtime_version `rapid-mlx-1.1.3`) |
-| Python for the Rapid-MLX venv | Homebrew `python@3.12` | the interpreter of the running server in `bench/results/s0-slots-20261024-155644.jsonl` |
+| Python for the Rapid-MLX venv | Homebrew `python@3.12` | the interpreter of the running server in the original benchmark run (raw bench results are not published) |
 | Model | `mlx-community/Qwen3.6-35B-A3B-4bit` (alias `qwen3.6-35b-4bit`) | `config/model-endpoints.yaml` |
 | Model | `mlx-community/Inkling-2-Mini-4bit` (Inkling 2 Mini 4-bit) | `docs/design/round-model-record.md` |
 
@@ -1284,13 +1284,13 @@ else runs in a host terminal from the repo checkout (`cd ~/code/local-llm-softwa
    is invalid.
 7. **Stage the ISO on the stopped work VM's disk.** `factory-build` must be stopped (check `tart list`). The
    supervisor attaches no extra disks (the gate allows none), so the ISO is copied into the guest's
-   `$HOME` while the VM is off:
+   `/Users/Shared` while the VM is off:
 
    ```bash
    hdiutil attach -nomount -imagekey diskimage-class=CRawDiskImage "${TART_HOME:-$HOME/.tart}/vms/factory-build/disk.img"
    diskutil list <diskN>          # <diskN> is printed by the attach; find its APFS volume named "Data"
    diskutil mount <dataVolume>    # mounts under /Volumes/<name>
-   cp <dl>/factory-agent.iso "/Volumes/<name>$HOME/factory-agent.iso"
+   cp <dl>/factory-agent.iso "/Volumes/<name>/Users/Shared/factory-agent.iso"
    hdiutil detach <diskN>
    ```
 
@@ -1305,9 +1305,9 @@ else runs in a host terminal from the repo checkout (`cd ~/code/local-llm-softwa
    and run:
 
    ```bash
-   hdiutil attach -readonly $HOME/factory-agent.iso    # mounts /Volumes/FACTORY_AGENT
+   hdiutil attach -readonly /Users/Shared/factory-agent.iso    # mounts /Volumes/FACTORY_AGENT
    sudo /Volumes/FACTORY_AGENT/install-guest-agent.sh
-   hdiutil detach /Volumes/FACTORY_AGENT && rm $HOME/factory-agent.iso
+   hdiutil detach /Volumes/FACTORY_AGENT && rm /Users/Shared/factory-agent.iso
    ```
 
    From a host terminal, `tart exec factory-build whoami` must print `factory`. If it says the guest agent isn't
@@ -1497,8 +1497,8 @@ What it does:
    needs it. Pass the guest venv's Python version (`--guest-python-version`). A package with no wheel for
    that platform fails the step.
 4. Pipes one tar archive into the guest with `tart exec -i <vm> /usr/bin/tar -xf - -C <dest>`. The default
-   `<dest>` is `$HOME/code/factory-staged`; `--dest` must be under `$HOME/`.
-5. In the guest, makes a fresh `<dest>/repo` with the guest's git (`$HOME/.local/bin/git`), clones
+   `<dest>` is `/Users/factory/code/factory-staged`; `--dest` must be under `/Users/factory/`.
+5. In the guest, makes a fresh `<dest>/repo` with the guest's git (`/Users/factory/.local/bin/git`), clones
    the bundle and checks out the exact commit. With `--wheels`, it installs the wheelhouse into the guest
    venv with `pip install --no-index --find-links <dest>/wheels`.
 

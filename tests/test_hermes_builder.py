@@ -19,6 +19,9 @@ import yaml
 from factory.runner import hermes_builder as hb
 from factory.runner import scope
 
+# Short scoped-home root (AF_UNIX path limit): /private/tmp on macOS, plain /tmp elsewhere.
+_SHORT_TMP = "/private/tmp" if Path("/private/tmp").is_dir() else "/tmp"
+
 CARD = "factory-99-builder-test"
 SID = "local-2707cc7106f0de7fc491ec4d208c0b3008624179b76c661182a2bd2ace3aa18b"
 
@@ -309,7 +312,7 @@ def env(tmp_path, monkeypatch):
     prompt.write_text("do the card")
     # factory-114: scoped homes go to a fresh short temp dir (AF_UNIX path limit), never the
     # real /private/tmp/factory-hermes-*; the real runtime resolver must never run in tests.
-    root = tempfile.mkdtemp(prefix="fht", dir="/private/tmp")
+    root = tempfile.mkdtemp(prefix="fht", dir=_SHORT_TMP)
     monkeypatch.setattr(hb, "SCOPED_HOME_ROOT", root)
     monkeypatch.setattr(hb, "resolve_runtime", _no_real_resolve)
     yield dict(home=home, wt=wt, repo=repo, jobs=jobs, prompt=prompt, root=root)

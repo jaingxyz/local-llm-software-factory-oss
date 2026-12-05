@@ -119,7 +119,8 @@ set_controller_flag_to_launchd() {
   # Replace only the value token; spacing and any trailing comment are kept.
   if grep -q "^controller:" "$FLAGS_FILE"; then
     echo "Updating controller flag to 'launchd' in $FLAGS_FILE"
-    sed -i '' 's/^controller:[[:space:]]*[^#[:space:]]*/controller: launchd/' "$FLAGS_FILE"
+    # -i.bak (no separate suffix argument) works with both BSD and GNU sed.
+    sed -i.bak 's/^controller:[[:space:]]*[^#[:space:]]*/controller: launchd/' "$FLAGS_FILE" && rm -f "$FLAGS_FILE.bak"
   else
     echo "No 'controller:' line in $FLAGS_FILE — adding one."
     echo "controller: launchd" >> "$FLAGS_FILE"

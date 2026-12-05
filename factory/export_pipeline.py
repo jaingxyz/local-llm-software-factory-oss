@@ -39,6 +39,7 @@ CI_TEMPLATE = "ops/oss/ci.yml"
 # a missing template is skipped.
 EXPORT_TEMPLATES = (
     (CI_TEMPLATE, ".github/workflows/ci.yml"),
+    ("ops/oss/image-build.yml", ".github/workflows/image-build.yml"),
     ("ops/oss/dependabot.yml", ".github/dependabot.yml"),
     ("ops/oss/SECURITY.md", "SECURITY.md"),
 )
@@ -99,13 +100,20 @@ def _source_escaped_dots(dotted: str, *, repl: bool) -> str:
     return joiner.join(parts)
 
 
+# Non-personal home dirs that must survive the export untouched: the isolated VM's guest
+# account (code and plists address it literally) and macOS's shared folder. Rewriting them
+# to $HOME would change what the public code does.
+_NON_PERSONAL_USERS = r"(?!(?:factory|Shared)(?![A-Za-z0-9_.-]))"
+_MAC_HOME_RE = r"/Users/" + _NON_PERSONAL_USERS + r"[A-Za-z0-9_.-]+"
+
+
 def _transforms_for(rel, identifiers=None):
     # Always write com.example (not a shell parameter expansion) so quoted
     # Python heredocs, such as ops/setup/launchagents.sh, still load the
     # renamed templates.
     ids = IDENTIFIERS if identifiers is None else identifiers
     rules = [
-        ("personal home path", re.compile(r"/Users/[A-Za-z0-9_.-]+"), "$HOME"),
+        ("personal home path", re.compile(_MAC_HOME_RE), "$HOME"),
         ("personal home path (lowercase)", re.compile(r"/home/[A-Za-z0-9_.-]+"), "$HOME"),
     ]
     prefix = ids.get("launchd_prefix") or ""
@@ -164,7 +172,7 @@ ALLOWED_HITS = [
 def _build_leak_patterns(identifiers=None):
     ids = IDENTIFIERS if identifiers is None else identifiers
     pats = [
-        ("personal home path", re.compile(r"/Users/[A-Za-z0-9_.-]+")),
+        ("personal home path", re.compile(_MAC_HOME_RE)),
         ("personal home path (lowercase)", re.compile(r"/home/[A-Za-z0-9_.-]+")),
     ]
     first = ids.get("name") or ""

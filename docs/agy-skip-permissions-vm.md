@@ -41,14 +41,14 @@ takes the safe path). The skip path is used only if **all** of these hold:
 8. the VM: the running `factory-isolated-macos` `tart run` uses exactly the discard-only supervisor
    flags (`factory.autonomy_guest.isolation_problem`, same rule as the guest-suite gate; the isolation
    rules of `factory-vm-headless.sh` are unchanged), the guest agent answers `tart exec … echo`, and
-   `$HOME/.local/bin/agy` exists in the guest. This module never boots, stops or reconfigures
+   `/Users/factory/.local/bin/agy` exists in the guest. This module never boots, stops or reconfigures
    the VM. If the VM is unavailable, the round uses the safe command (no rollback, logged and audited).
 
 ## The VM run
 
 The worktree HEAD goes to the guest as a git bundle over `tart exec -i` stdin. The guest script
 (`GUEST_SCRIPT`, run with the guest's python `-I`) clones it fresh into
-`$HOME/code/factory-agy-vm/<card>` and runs
+`/Users/factory/code/factory-agy-vm/<card>` and runs
 
     agy -p <prompt> --dangerously-skip-permissions --sandbox --output-format json --print-timeout 40m
 

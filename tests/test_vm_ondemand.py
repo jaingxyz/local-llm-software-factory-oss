@@ -288,7 +288,7 @@ def test_recent_use_prevents_idle_stop(tmp_path):
 
 
 def test_active_guest_exec_prevents_idle_stop(tmp_path):
-    ps = GOOD_PS + "/fake/tart exec -i factory-isolated-macos $HOME/.venvs/factory/bin/python -I -c x\n"
+    ps = GOOD_PS + "/fake/tart exec -i factory-isolated-macos /Users/factory/.venvs/factory/bin/python -I -c x\n"
     out = _idle(tmp_path, FakeRunner([ps]), clean_stop=lambda *a, **k: (True, "x"))
     assert out["state"] == "skip" and "guest phase active" in out["reason"]
 

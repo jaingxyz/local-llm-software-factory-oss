@@ -135,11 +135,11 @@ def test_on_writes_hermes_skill(env, tmp_path):
 
 
 def test_home_paths_normalized(env, tmp_path):
-    spec = TASK_SPEC.replace("factory/widget.py.", "$HOME/code/factory/widget.py.")
+    spec = TASK_SPEC.replace("factory/widget.py.", "/Users" "/someone/code/factory/widget.py.")
     _card(env, spec=spec)
     _run(env, tmp_path, "shadow")
     skill = (env["candidates_dir"] / CARD / "SKILL.md").read_text()
-    assert "$HOME" not in skill
+    assert "/Users" "/someone" not in skill
     assert "~/code/factory/widget.py" in skill
 
 

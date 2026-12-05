@@ -187,6 +187,11 @@ def _is_class_p(card: str, worktree: Optional[str] = None) -> bool:
         for entry in class_p_entries:
             repo_path = os.path.expanduser(entry.get("path", ""))
             repo_name = os.path.basename(repo_path.rstrip("/"))
+            # Basename substring of the card id. A short public-library basename would also
+            # match factory cards that merely mention that library, which is why that public
+            # memory-only library is not listed under class_p (4 Dec 2026). Keep this match
+            # for remaining private repos (the personal KB path in config/repos.yaml).
+            # Worktree path matching below is unchanged.
             if repo_name and repo_name in card:
                 return True
             if worktree:

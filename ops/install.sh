@@ -268,7 +268,7 @@ install_git_hooks() {
 
 # --- host-newer guard (factory-63) ---------------------------------------------------------------
 sha_of() { shasum -a 256 "$1" | awk '{print $1}'; }
-mtime_of() { stat -f %m "$1" 2>/dev/null || stat -c %Y "$1"; }
+mtime_of() { stat -c %Y "$1" 2>/dev/null || stat -f %m "$1"; }
 # Last-commit time of a clean tracked repo file (checkout mtimes say nothing); else its mtime.
 repo_ts() {
   local f=$1 rel ct=""

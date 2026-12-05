@@ -128,7 +128,7 @@ def test_host_only_files_are_labelled_host_only():
 
 def test_guide_has_no_personal_paths_or_ips():
     text = GUIDE.read_text(encoding="utf-8")
-    users = [m for m in re.findall(r"/Users/[\w.-]+", text) if m not in ("$HOME", "$HOME")]
+    users = [m for m in re.findall(r"/Users/[\w.-]+", text) if m not in ("/Users/factory", "/Users/Shared")]
     assert users == [], f"personal home paths in guide: {users}"
     ips = [ip for ip in re.findall(r"\b\d{1,3}(?:\.\d{1,3}){3}\b", text) if ip != "127.0.0.1"]
     assert ips == [], f"non-loopback IPs in guide: {ips}"

@@ -38,7 +38,7 @@ from typing import Callable, Iterable, List, Optional, Sequence
 
 VM_NAME = "factory-isolated-macos"
 DEFAULT_TART = "~/.hermes/vm-tools/tart/tart.app/Contents/MacOS/tart"
-GUEST_HOME = "$HOME"
+GUEST_HOME = "/Users/factory"
 GUEST_PY = f"{GUEST_HOME}/.venvs/factory/bin/python"
 GUEST_GIT = f"{GUEST_HOME}/.local/bin/git"
 GUEST_WT_ROOT = f"{GUEST_HOME}/code/factory-guest-suite"

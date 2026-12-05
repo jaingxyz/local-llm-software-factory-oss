@@ -1,0 +1,56 @@
+name: Image builds
+
+on:
+  pull_request:
+    paths:
+      - "deploy/cell/images/worker/Dockerfile"
+      - "deploy/cell/images/stub-model/Dockerfile"
+      - "deploy/cell/images/worker/requirements.txt"
+      - "scripts/cell-images-build.sh"
+      - "scripts/cell-images-smoke.sh"
+      - "ops/oss/image-build.yml"
+      - ".github/workflows/image-build.yml"
+  push:
+    branches: [main]
+    paths:
+      - "deploy/cell/images/worker/Dockerfile"
+      - "deploy/cell/images/stub-model/Dockerfile"
+      - "deploy/cell/images/worker/requirements.txt"
+      - "scripts/cell-images-build.sh"
+      - "scripts/cell-images-smoke.sh"
+      - "ops/oss/image-build.yml"
+      - ".github/workflows/image-build.yml"
+  schedule:
+    # Weekly Monday 07:17 America/Los_Angeles (15:17 UTC).
+    - cron: "17 15 * * 1"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: image-builds-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  image:
+    name: ${{ matrix.image }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - image: worker
+            tag: factory-cell-worker:local
+            dockerfile: deploy/cell/images/worker/Dockerfile
+          - image: stub-model
+            tag: factory-stub-model:local
+            dockerfile: deploy/cell/images/stub-model/Dockerfile
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - name: Build
+        env:
+          CELL_IMAGES_REQUIRE_DOCKER: "1"
+        run: scripts/cell-images-build.sh --build --only ${{ matrix.image }}
+      - name: Smoke test
+        run: scripts/cell-images-smoke.sh ${{ matrix.tag }} ${{ matrix.dockerfile }}

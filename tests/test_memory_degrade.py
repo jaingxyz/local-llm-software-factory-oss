@@ -19,6 +19,9 @@ from factory.runner import memory_admission as ma
 from factory.runner import memory_degrade as md
 from factory.runner import scope
 
+# Short scoped-home root (AF_UNIX path limit): /private/tmp on macOS, plain /tmp elsewhere.
+_SHORT_TMP = "/private/tmp" if Path("/private/tmp").is_dir() else "/tmp"
+
 REPO = Path(__file__).resolve().parents[1]
 JOB_SH = REPO / "ops" / "hermes" / "factory-job.sh"
 ORCH_SH = REPO / "scripts" / "factory-kanban-orchestrator.sh"
@@ -174,7 +177,7 @@ def hermes_env(tmp_path, monkeypatch):
     # never the real `hermes --print-runtime-command` or activation on the host).
     import shutil
     import tempfile
-    root = tempfile.mkdtemp(prefix="fht", dir="/private/tmp")
+    root = tempfile.mkdtemp(prefix="fht", dir=_SHORT_TMP)
     monkeypatch.setattr(hb, "SCOPED_HOME_ROOT", root)
     monkeypatch.setattr(hb, "resolve_runtime", lambda env: (list(_RT), {}, "runtime=fake"))
     monkeypatch.setattr(hb, "activate_outside", lambda rt, env, log: hb.Activation(None, ["/opt/rt/lib"], {}))

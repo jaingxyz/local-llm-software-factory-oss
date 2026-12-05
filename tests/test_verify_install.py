@@ -57,6 +57,7 @@ class Fixture:
         self.launchctl_state = ""  # "" = launchctl prints nothing (job not found)
         self.brew_log = tmp_path / "brew-calls.log"
         self.formulae = ["colima", "docker", "gh", "python@3.14"]
+        self.path_tail = "/usr/bin:/bin"
 
     def build(self, *, hermes=True, crons=tuple(CRONS), scripts=True, endpoints=True, model_up=False):
         b = self.bin
@@ -109,10 +110,21 @@ class Fixture:
                 p.write_text("#!/bin/bash\n")
         return self
 
+    def hide_system_tool(self, prefix: str) -> None:
+        """Make a tool the host happens to ship in /usr/bin or /bin invisible (a CI runner may have
+        its own python3.14): PATH's tail becomes a directory of links to everything else."""
+        shadow = self.tmp / "sysbin"
+        shadow.mkdir(exist_ok=True)
+        for d in ("/usr/bin", "/bin"):
+            for entry in Path(d).iterdir() if Path(d).is_dir() else ():
+                if not entry.name.startswith(prefix) and not (shadow / entry.name).exists():
+                    (shadow / entry.name).symlink_to(entry)
+        self.path_tail = str(shadow)
+
     def run(self, *args: str) -> subprocess.CompletedProcess:
         env = {
             "HOME": str(self.home),
-            "PATH": f"{self.bin}:/usr/bin:/bin",
+            "PATH": f"{self.bin}:{self.path_tail}",
             "LANG": "en_US.UTF-8",
             "PYTHONDONTWRITEBYTECODE": "1",
         }
@@ -179,6 +191,7 @@ def test_missing_factory_script_fails_section_5(fx):
 def test_missing_prereq_fails_section_1(fx):
     fx.build()
     (fx.bin / "python3.14").unlink()
+    fx.hide_system_tool("python3.14")
     r = fx.run()
     assert r.returncode == 1
     assert sections(r.stdout)["§1"] == "FAIL"

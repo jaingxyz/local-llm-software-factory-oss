@@ -8,6 +8,7 @@ import re
 from pathlib import Path
 
 import pytest
+import yaml
 
 from factory.learn.decisions import DecisionStore
 from factory.runner import auto_recovery, coder_fallback
@@ -18,6 +19,17 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 JOB_SH = REPO_ROOT / "ops" / "hermes" / "factory-job.sh"
 CARD = "factory-99-demo"
 OK = lambda: ProbeResult(True)  # noqa: E731
+
+
+def _class_p_repos_defined() -> bool:
+    cfg = yaml.safe_load((REPO_ROOT / "config" / "repos.yaml").read_text()) or {}
+    return bool((cfg.get("class_p") or {}).get("repos"))
+
+
+requires_class_p_repos = pytest.mark.skipif(
+    not _class_p_repos_defined(),
+    reason="the public export strips the maintainer's private class-P repo list from config/repos.yaml",
+)
 
 
 class P:
@@ -140,6 +152,7 @@ def test_class_p_task_file_refused_without_override(env):
     assert _rows(env)[-1]["outcome"] == "refused" and _rows(env)[-1]["to_engine"] == ""
 
 
+@requires_class_p_repos
 def test_class_p_repo_refused_and_auto_recovery_guard_kept(env, tmp_path):
     flags = tmp_path / "flags.yaml"
     flags.write_text("auto_stall_recovery: on\nengine: strands\n")

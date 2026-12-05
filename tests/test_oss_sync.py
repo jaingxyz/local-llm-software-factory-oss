@@ -256,7 +256,7 @@ def test_export_ok_fails_closed_on_hits_and_scanners(tmp_path):
     assert info["exported_tree"]
     assert info["forbid_list_hits"] == 0
 
-    bad_hits = _export_artifact(tmp_path / "hits", hits=["ops/foo.py:3 [home] $HOME"])
+    bad_hits = _export_artifact(tmp_path / "hits", hits=["ops/foo.py:3 [home] /Users" "/someone"])
     ok, info = oss.export_ok(bad_hits)
     assert ok is False
     assert info["forbid_list_hits"] == 1
@@ -497,12 +497,12 @@ def test_sanitize_uses_export_pipeline_name_rules():
 
 def test_sanitize_and_leak_scan_catch_residual_home_path():
     # After transforms, a leftover personal path is still a forbid-list hit.
-    text = "notes at $HOME/secret"
+    text = "notes at /Users" "/someone/secret"
     # even with empty identifiers, the generic home-path rule applies
     cleaned = oss.sanitize_text(text, identifiers={}, env={"HOME": "/tmp/x"})
     assert "/Users/" not in cleaned
     # A path that sneaks into a finished message is refused.
-    hits = oss.leak_hits_in_text("touch $HOME/secret", identifiers={})
+    hits = oss.leak_hits_in_text("touch /Users" "/someone/secret", identifiers={})
     assert hits and any(h["kind"].startswith("personal home path") for h in hits)
 
 
@@ -527,7 +527,7 @@ def test_cmd_sync_refuses_commit_when_message_still_leaks(isolated, tmp_path, mo
     monkeypatch.setattr(oss.fresh_install, "gate_status", lambda *a, **k: "pass")
     monkeypatch.setattr(
         oss, "leak_hits_in_text",
-        lambda *a, **k: [{"kind": "personal home path", "match": "$HOME"}],
+        lambda *a, **k: [{"kind": "personal home path", "match": "/Users" "/someone"}],
     )
     local = home / "code/oss"
     oss.seed_local_oss(local, seed)

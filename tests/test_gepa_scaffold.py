@@ -127,7 +127,7 @@ def test_sde_baseline_missing_line_raises(tmp_path):
 def test_parse_review_keeps_blocking_major_only():
     review = "\n".join([
         "Summary: fine.",
-        "1. **BLOCKING** — tests write into $HOME/state directly (tests/test_a.py:3)",
+        "1. **BLOCKING** — tests write into /Users" "/someone/state directly (tests/test_a.py:3)",
         "2. (MAJOR) missing flag check in the CLI path",
         "3. MINOR: typo in docs",
         "Only BLOCKING/MAJOR => CHANGES REQUESTED",

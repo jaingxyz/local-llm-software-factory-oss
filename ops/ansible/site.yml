@@ -63,8 +63,9 @@
     - name: Install Homebrew packages
       community.general.homebrew:
         name: "{{ brew_packages }}"
+        # state: present only installs what is missing and never upgrades what is already there
+        # (recent community.general releases dropped the old no_upgrade option).
         state: present
-        no_upgrade: true
       when: brew_packages | length > 0
 
 # ── Hermes scripts (matching ops/install.sh layout) ───────────────────────
@@ -271,8 +272,9 @@
     - name: Ensure Homebrew python@3.12 for the Rapid-MLX venv
       community.general.homebrew:
         name: python@3.12
+        # state: present only installs what is missing and never upgrades what is already there
+        # (recent community.general releases dropped the old no_upgrade option).
         state: present
-        no_upgrade: true
 
     - name: Install the chosen Rapid-MLX version into its own venv
       ansible.builtin.pip:

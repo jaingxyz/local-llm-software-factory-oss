@@ -7,9 +7,12 @@ tmp_path, so the suite never reads the live ~/.hermes/config.yaml and never writ
 the tracked ops/hermes/config.example.yaml.
 """
 
+import atexit
 import os
 import re
+import shutil
 import subprocess
+import tempfile
 from pathlib import Path
 
 import pytest
@@ -19,7 +22,20 @@ REPO = Path(__file__).resolve().parent.parent
 EXPORT_SCRIPT = REPO / "ops" / "hermes" / "export-config.sh"
 EXAMPLE_FILE = REPO / "ops" / "hermes" / "config.example.yaml"
 ALLOWLIST = REPO / "ops" / "hermes" / "export-allowlist.txt"
-FIXTURE = REPO / "tests" / "fixtures" / "hermes" / "config.fake.yaml"
+FIXTURE_TEMPLATE = REPO / "tests" / "fixtures" / "hermes" / "config.fake.yaml"
+
+
+def _materialize_fixture() -> Path:
+    # The committed template spells the fake home as @USERS@/fakeuser so the open-source export
+    # (which rewrites every literal home path to $HOME) cannot change what this test feeds the script.
+    d = Path(tempfile.mkdtemp(prefix="hermes-fixture-"))
+    atexit.register(shutil.rmtree, d, ignore_errors=True)
+    f = d / "config.fake.yaml"
+    f.write_text(FIXTURE_TEMPLATE.read_text().replace("@USERS@", "/Users"))
+    return f
+
+
+FIXTURE = _materialize_fixture()
 SETUP_MD = REPO / "docs" / "SETUP.md"
 
 # Every fake secret / personal value planted in FIXTURE.
@@ -161,7 +177,7 @@ def test_leak_case_redacted(tmp_path, name):
 
 
 def test_personal_paths_and_emails(tmp_path):
-    config = "mcp_servers:\n  s:\n    command: $HOME/bin/x\n    args:\n      - $HOME/a.js\n"
+    config = "mcp_servers:\n  s:\n    command: /home" "/someone/bin/x\n    args:\n      - /Users" "/someone/a.js\n"
     proc, out = _run(tmp_path, config)
     assert proc.returncode == 0, proc.stderr
     text = out.read_text()
@@ -242,7 +258,7 @@ def test_check_mode_passes_on_committed_example():
 @pytest.mark.parametrize("bad", [
     "model:\n  api_key: sk-leaked-0000aaaa1111\n",
     "# api_key: sk-leaked-in-comment-0000\n",
-    "model:\n  command: $HOME/bin/x\n",
+    "model:\n  command: /Users" "/realperson/bin/x\n",
     "model:\n  token: plain\n",
     "model:\n  id: 0f8fad5b-d9cb-469f-a165-70867728950e\n",
 ])

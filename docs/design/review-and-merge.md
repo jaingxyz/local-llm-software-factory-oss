@@ -196,7 +196,7 @@ The OSS export (`python -m factory.export_pipeline`) is publication-ready only w
 1. Exports the tree with the export pipeline (dry-run artifact, never pushed) and takes the squashed commit's tree hash (`git rev-parse HEAD^{tree}`; the same content gives the same hash on every export).
 2. Clones the artifact into an isolated directory and refuses it if private config came along: `.env` files, `config/*.local.yaml`, a `.hermes` directory, class-P entries in `config/repos.yaml`, or a symlink out of the tree.
 3. Runs the isolated tree's own `ops/install.sh` with a throw-away `HOME`, a scrubbed environment (no host tokens or settings), and stub `hermes`, `brew` and `launchctl`, so no host cron, package or LaunchAgent changes. The skills step runs as on any fresh install (`factory skills: installed`, or `NOT installed` with exit 0 when the skills repo is unreachable).
-4. From the isolated tree, `app-job`: the local model writes a plan, builds `app.py` and `test_app.py` (a to-do app with `/`, `/about` and a JSON API) on a branch, the branch's tests run, the local reviewer (`factory.runner.local_review`, no tools) reviews the diff, and only an `APPROVE` is merged into `main`. Failing tests or a change request feed the next round (3 rounds).
+4. From the isolated tree, `app-job`: the local model writes a plan, builds `app.py` and `test_app.py` (a to-do app with `/`, `/about` and a JSON API) on a branch, the branch's tests run, and the local reviewer (`factory.runner.local_review`, no tools) reviews the diff. An `APPROVE` is merged into `main`. An explicit `CHANGES REQUESTED` or a reviewer error (for example the model server returning 503) feeds the next round (3 rounds). An inconclusive review (`advisory_verdict=none`, usually because the local model looped or the repetition guard cut the answer before the `VERDICT:` line) is not a change request: if that round's tests already passed, the branch is merged and the HTTP smoke check still has to pass.
 5. Passes only when the merged app's tests pass **and** an HTTP smoke check loads `/` and `/about` from the app on a free loopback port.
 
 The result (`pass` or `fail`) is written to `~/.hermes/state/oss-fresh-install.json` (`FACTORY_FRESH_INSTALL_RECORD` overrides) against the tree hash.
@@ -243,3 +243,13 @@ See also:
 - [Card Lifecycle](card-lifecycle.md) — states, markers, rounds
 - [Flags & Kill Switch](flags-and-kill-switch.md) — circuit_breaker, grok_interim_review, claude_rereview_queue flags
 - [Architecture](architecture.md) — CircuitBreaker, Router, ReviewQueue modules
+
+## Merge-progress watch
+
+Activity is not progress. The idle and stall watches look at running jobs and at `jobs/` files changing, and a card that times out, is split and is retried keeps rewriting those files. On 4 Dec 2026 one card family ran about seven hours without a merge while the queue grew from 4 to 8 cards, and every watch said healthy.
+
+`factory/progress_watch.py` (read-only) compares the newest card merge (`jobs/*.merged`, else the newest merge on main) with now. When nothing has merged for `FACTORY_NO_PROGRESS_HOURS` (default 3) and a card is queued or running, the status is `no-progress`. The report names the card family (an id without its trailing split letters) with the most rounds that ended failed, aborted or empty and the most split children created since that merge. Run it by hand with `python -m factory.progress_watch --jobs-dir J --tasks-dir T --queue-file Q --repo R` (exit 3 = no-progress, `--json` for machine output).
+
+`ops/hermes/factory-status-reaper.sh` runs it on every 5-minute tick and sends one `escalation` report per hour while the condition holds. Escalations always pass the report gate. A no-progress report means: fix the loop (task scope, engine, test hang, model memory) instead of letting more splits pile up.
+
+Limits: merge time is the latest of `jobs/*.merged`, `tasks/*.done` and the newest merge commit on main, so hand-made merges count. Only timeout splits (task text carrying `hermes_timeout_split`) count as split children. A factory paused on purpose (kill switch, low-memory pause, disabled cron) with cards queued for more than the threshold is also reported, so read the report as a prompt to look.

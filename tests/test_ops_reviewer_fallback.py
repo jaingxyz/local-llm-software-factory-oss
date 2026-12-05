@@ -2,11 +2,18 @@
 import json
 import os
 import subprocess
+import sys
 from pathlib import Path
 import pytest
 
 REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 JOB_SH = os.path.join(REPO_ROOT, "ops", "hermes", "factory-job.sh")
+
+
+def _factory_python() -> str:
+    """The factory venv's python on the Mac; elsewhere (CI) the interpreter running the tests."""
+    venv_py = os.path.expanduser("~/.venvs/factory/bin/python")
+    return venv_py if os.path.exists(venv_py) else sys.executable
 
 
 def _extract_job_review_logic() -> str:
@@ -101,7 +108,7 @@ round="1"
 PROMPT="READ-ONLY review"
 ALLOW=""
 DENY=""
-PY="{os.path.expanduser('~/.venvs/factory/bin/python')}"
+PY="{_factory_python()}"
 FACTORY_REVIEWER="{initial_reviewer}"
 FACTORY_BASE="main"
 BASE=""

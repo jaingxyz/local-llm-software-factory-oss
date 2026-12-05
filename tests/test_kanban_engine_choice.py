@@ -2,7 +2,7 @@
 import os
 from pathlib import Path
 
-from factory.kanban.engine_choice import choose_engine, is_strands_broken
+from factory.kanban.engine_choice import choose_engine, is_class_p, is_strands_broken
 
 
 def _create_repos_yaml(tmp_path: Path) -> str:
@@ -193,3 +193,23 @@ def test_is_strands_broken_helper(tmp_path: Path):
     with open(broken_file, "w") as f:
         f.write("broken\n")
     assert is_strands_broken(jobs_dir=jobs_dir)
+
+
+def test_public_garvis_name_in_card_id_is_not_class_p(tmp_path: Path):
+    """A factory card whose id contains 'garvis' is not class P unless it also
+    names a remaining private repo such as garvis-memory, or the header says P."""
+    repos_yaml = _create_repos_yaml(tmp_path)  # only ~/code/garvis-memory
+    hermes = _flags(tmp_path, "hermes")
+    assert is_class_p("factory-147-factory-garvis-recall-d", repos_yaml_path=repos_yaml) is False
+    assert is_class_p("factory-147-factory-garvis-recall-e", repos_yaml_path=repos_yaml) is False
+    assert is_class_p("factory-16-garvis-memory", repos_yaml_path=repos_yaml) is True
+    # class O + paid-only allowlist can still return agy; a garvis-named factory card must too
+    eng = choose_engine(
+        card="factory-147-factory-garvis-recall-d",
+        data_class="O",
+        allowlist=["agy"],
+        merged_cards=set(),
+        repos_yaml_path=repos_yaml,
+        flags_path=hermes,
+    )
+    assert eng == "agy"

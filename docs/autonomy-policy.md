@@ -35,7 +35,7 @@ For guest-relevant work, `factory-job.sh` does the following after the host suit
 1. It runs `python -m factory.autonomy_guest gate` from the main checkout.
 2. The gate checks that the running `factory-isolated-macos` `tart run` process uses exactly the discard-only supervisor flags: `--net-fd=N --no-clipboard --no-audio --no-usb-accessories --no-graphics`. Any other argument blocks the gate, including NAT or softnet networking, `--dir` shares and VNC.
 3. It pings the guest agent, then sends a `git bundle` of HEAD over `tart exec -i` stdin.
-4. In the guest, it clones the bundle into a fresh `$HOME/code/factory-guest-suite/<card>` and runs pytest there.
+4. In the guest, it clones the bundle into a fresh `/Users/factory/code/factory-guest-suite/<card>` and runs pytest there.
 
 The gate talks to the guest only through `tart exec`. It never stops or reconfigures the VM. If the VM is down, the gate starts it through the existing headless launcher (see below).
 

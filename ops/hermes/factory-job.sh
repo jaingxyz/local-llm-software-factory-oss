@@ -255,7 +255,7 @@ if [ "$mode" = build ]; then
   # Empty-round guard (2026-10-26): snapshot HEAD + worktree state before the engine runs.
   h0=$(git rev-parse HEAD); d0=$(git status --porcelain; git diff HEAD | shasum)
   start_wired_sampler
-  echo engine > "$S.phase"; echo "ENGINE START engine=$engine $(date)"
+  $PY -m factory.runner.kb_recall_prompt --prompt-file "$P" --card "$card" --round "$round" --jobs-dir "$J" --engine "$engine" --flags-path "$R/config/factory-flags.yaml" 2>>"$log" || true; echo engine > "$S.phase"; echo "ENGINE START engine=$engine $(date)"
   if [ "$engine" = agy ]; then
     # factory-62 safe agy mode (docs/engine-fallback.md): headless agy auto-denies anything not on the
     # session allowlist, so the coder runs --mode accept-edits --sandbox with a per-session --settings file

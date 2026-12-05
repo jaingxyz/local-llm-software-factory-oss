@@ -27,6 +27,9 @@ import pytest
 from factory.runner import hermes_builder as hb
 from factory.runner import scope
 
+# Short scoped-home root (AF_UNIX path limit): /private/tmp on macOS, plain /tmp elsewhere.
+_SHORT_TMP = "/private/tmp" if Path("/private/tmp").is_dir() else "/tmp"
+
 CARD = "factory-99-scoped-test"
 REAL_RESOLVE = hb.resolve_runtime
 REAL_ACTIVATE = hb.activate_outside
@@ -69,7 +72,7 @@ def env(tmp_path, monkeypatch):
     monkeypatch.setenv("FACTORY_REPORTS_DIR", str(home / ".hermes" / "handoffs" / "reports"))
     prompt = jobs / f"{CARD}.r1.prompt"
     prompt.write_text("do the card")
-    root = tempfile.mkdtemp(prefix="fht", dir="/private/tmp")
+    root = tempfile.mkdtemp(prefix="fht", dir=_SHORT_TMP)
     monkeypatch.setattr(hb, "SCOPED_HOME_ROOT", root)
     monkeypatch.setattr(hb, "resolve_runtime", _no_real)
     monkeypatch.setattr(hb, "activate_outside", _no_real)
@@ -606,7 +609,7 @@ def test_activation_uses_real_home_client_uses_scoped_home(env):
     assert calls[0]["env"]["HERMES_DISABLE_LAZY_INSTALLS"] == "1"
     # Seatbelt already allows unix sockets here; the client socket is not under ~/.hermes.
     assert not hh.startswith(str(env["home"]))
-    assert hh.startswith("/private/tmp") or "/private/var/folders" in hh
+    assert hh.startswith(_SHORT_TMP) or "/private/var/folders" in hh
 
 
 def test_unscoped_launch_keeps_the_profile_command(env):
@@ -947,7 +950,8 @@ def test_scoped_boot_never_writes_installs_inside_and_connects_to_the_allowed_so
     stubbed = tee.split("client he=True stubbed=")[1].splitlines()[0].split(",")
     assert {"hermes_cli.venv_sync.prepare_launch", "pm.environments.activate_dependencies",
             "hermes_cli.runtime_state.runtime_lock"} <= set(stubbed)
-    assert re.match(scope.UNIX_SOCKET_ALLOW_RE, sock) and not sock.startswith(str(h))
+    # The Seatbelt socket allow-list only describes macOS paths; elsewhere only the "outside the home" half applies.
+    assert (re.match(scope.UNIX_SOCKET_ALLOW_RE, sock) or _SHORT_TMP != "/private/tmp") and not sock.startswith(str(h))
     assert (hh / "state.db").exists() and (hh / "gateway.lock").exists()
     assert (env["wt"] / "hermes-wrote-here").read_text() == "ok"
     # hermes_bootstrap is imported by every process (holder outside; sandboxed gateway run,

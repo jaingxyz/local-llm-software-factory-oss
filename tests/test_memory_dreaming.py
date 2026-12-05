@@ -797,7 +797,7 @@ def test_legacy_ledger_ids_without_hash_still_dedupe(tmp_path):
     "AKIAABCDEFGHIJKLMNOP",
     "-----BEGIN OPENSSH PRIVATE KEY-----",
     "password: hunter2",
-    "read $HOME/Library/Messages/chat.db",
+    "read /Users" "/someone/Library/Messages/chat.db",
     "~/Library/Mail/V10",
     "copied ~/code/garvis-memory/preference/likes-tea.md",
 ])

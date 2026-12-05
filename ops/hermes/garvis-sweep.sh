@@ -198,7 +198,7 @@ is_vip_or_otp() {
 file_age_days() {
   local filepath="$1"
   local file_mtime
-  file_mtime=$(stat -f '%m' "$filepath" 2>/dev/null || stat -c '%Y' "$filepath" 2>/dev/null || echo 0)
+  file_mtime=$(stat -c '%Y' "$filepath" 2>/dev/null || stat -f '%m' "$filepath" 2>/dev/null || echo 0)
   local now
   now=$(date +%s)
   local age_seconds=$((now - file_mtime))

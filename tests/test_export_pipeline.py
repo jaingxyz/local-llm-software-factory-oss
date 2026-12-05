@@ -26,6 +26,7 @@ def _small_repo(tmp_path, ci_text="name: from-base\n"):
     (src / "run.sh").chmod(0o755)
     (src / "ops" / "oss").mkdir(parents=True)
     (src / "ops" / "oss" / "ci.yml").write_text(ci_text)
+    (src / "ops" / "oss" / "image-build.yml").write_text("name: image-builds\n")
     (src / "ops" / "oss" / "dependabot.yml").write_text("version: 2\n")
     (src / "ops" / "oss" / "SECURITY.md").write_text("# Security Policy\n")
     _git(src, "add", "-A")
@@ -98,6 +99,7 @@ def test_dry_run_end_to_end(tmp_path, monkeypatch):
     assert ep.EXPORT_AUTHOR_EMAIL == "256215159+jaingxyz@users.noreply.github.com"
     # Public templates are read from the base ref and placed only in the exported tree
     assert (repo / ".github/workflows/ci.yml").read_text() == "name: from-base\n"
+    assert (repo / ".github/workflows/image-build.yml").read_text() == "name: image-builds\n"
     assert (repo / ".github/dependabot.yml").read_text() == "version: 2\n"
     assert (repo / "SECURITY.md").read_text() == "# Security Policy\n"
     assert (repo / "run.sh").stat().st_mode & 0o111
@@ -107,25 +109,28 @@ def test_dry_run_end_to_end(tmp_path, monkeypatch):
 def test_ci_template_comes_from_base_ref_not_worktree(tmp_path, monkeypatch):
     src = _small_repo(tmp_path)
     (src / "ops" / "oss" / "ci.yml").write_text("name: uncommitted-edit\n")
+    (src / "ops" / "oss" / "image-build.yml").write_text("name: uncommitted-image-build\n")
     (src / "ops" / "oss" / "dependabot.yml").write_text("version: uncommitted\n")
     (src / "ops" / "oss" / "SECURITY.md").write_text("# uncommitted\n")
     out = tmp_path / "out"
     _stub_scanners(monkeypatch)
     ep.main(["export", "--repo", str(src), "--out", str(out)])
     assert (out / "repo/.github/workflows/ci.yml").read_text() == "name: from-base\n"
+    assert (out / "repo/.github/workflows/image-build.yml").read_text() == "name: image-builds\n"
     assert (out / "repo/.github/dependabot.yml").read_text() == "version: 2\n"
     assert (out / "repo/SECURITY.md").read_text() == "# Security Policy\n"
 
 
 def test_export_skips_missing_optional_templates(tmp_path, monkeypatch):
     src = _small_repo(tmp_path)
-    _git(src, "rm", "-q", "ops/oss/dependabot.yml", "ops/oss/SECURITY.md")
+    _git(src, "rm", "-q", "ops/oss/dependabot.yml", "ops/oss/SECURITY.md", "ops/oss/image-build.yml")
     _git(src, "-c", "user.name=t", "-c", "user.email=t@example.com", "commit", "-q", "-m", "drop optional templates")
     out = tmp_path / "out"
     _stub_scanners(monkeypatch)
     rc = ep.main(["export", "--repo", str(src), "--out", str(out)])
     assert rc == 0
     assert (out / "repo/.github/workflows/ci.yml").is_file()
+    assert not (out / "repo/.github/workflows/image-build.yml").exists()
     assert not (out / "repo/.github/dependabot.yml").exists()
     assert not (out / "repo/SECURITY.md").exists()
 
@@ -155,13 +160,13 @@ def test_real_scanner_reports_missing_as_failure(monkeypatch, tmp_path):
 
 
 def test_leak_check_detects_personal_path(tmp_path):
-    (tmp_path / "f.txt").write_text("see $HOME/file.txt\n")
+    (tmp_path / "f.txt").write_text("see /Users" "/alice/file.txt\n")
     hits = ep._scan_tree(tmp_path)
     assert any(h["kind"] == "personal home path" for h in hits)
 
 
 def test_transform_personal_path():
-    assert ep._apply_transforms("$HOME/x") == "$HOME/x"
+    assert ep._apply_transforms("/Users" "/alice/x") == "$HOME/x"
 
 
 def test_transform_word_boundaries():
@@ -255,7 +260,8 @@ def test_export_excludes_commit_msg_and_renames_launchd_files(tmp_path, monkeypa
     assert not (out / "tree" / ".commit-msg.tmp").exists()
     renamed = repo / "ops/setup/launchagents/com.example.factory-page.plist.template"
     assert renamed.exists()
-    assert not (repo / f"ops/setup/launchagents/{prefix}.factory-page.plist.template").exists()
+    if prefix != "com.example":  # the public tree has no private prefix, so nothing is renamed
+        assert not (repo / f"ops/setup/launchagents/{prefix}.factory-page.plist.template").exists()
     body = renamed.read_text()
     assert prefix == "com.example" or prefix not in body
     assert "com.example" in body

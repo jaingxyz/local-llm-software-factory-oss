@@ -7,8 +7,10 @@ from __future__ import annotations
 
 import io
 import json
+import os
 from pathlib import Path
 import sys
+import time
 
 import pytest
 
@@ -33,9 +35,14 @@ def _flags(path: Path, promote: str = "on", extra: str = "") -> Path:
 def _status(jobs: Path, card: str, n: int, verdict: str, model: str = "") -> None:
     jobs.mkdir(parents=True, exist_ok=True)
     extra = f" coder_model={model} coder_model_version=1 reviewer_model=claude reviewer_model_version=unknown" if model else ""
-    (jobs / f"{card}.r{n}.status").write_text(
+    path = jobs / f"{card}.r{n}.status"
+    path.write_text(
         f"done engine=hermes tests=0 review_route=hermes-cron-claude-tokenfile-fallback verdict={verdict}{extra}\n"
     )
+    # Linux stamps new files with a coarse clock that can read slightly older than time.time();
+    # stamp the precise "now" so a card written after start_canary is never seen as older.
+    now = time.time()
+    os.utime(path, (now, now))
 
 
 def _install_tree(tmp: Path) -> Path:

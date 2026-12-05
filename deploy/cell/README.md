@@ -91,6 +91,18 @@ docker run --rm --network container:$cid -v "$HOME/tmp/prompt:/prompt:ro" factor
 docker rm -f $cid
 ```
 
+The same checks without publishing host ports:
+
+```bash
+scripts/cell-images-smoke.sh factory-stub-model:local deploy/cell/images/stub-model/Dockerfile
+scripts/cell-images-smoke.sh factory-cell-worker:local deploy/cell/images/worker/Dockerfile
+```
+
+GitHub Actions (template `ops/oss/image-build.yml`, also shipped as
+`.github/workflows/image-build.yml` so this repo's pull requests run it)
+builds each image and runs that smoke script when a Dockerfile, the worker
+requirements, or the workflow changes, and weekly on main.
+
 Worker entrypoint env: `CARD_WORKDIR` (`/work`), `CARD_PROMPT_FILE`
 (`/prompt/prompt.md`), `STUB_MODEL_WAIT` (seconds, `30`; `0` skips),
 `MODEL_HEALTH_URL` (`http://127.0.0.1:8000/healthz`).  Exit 64 = bad

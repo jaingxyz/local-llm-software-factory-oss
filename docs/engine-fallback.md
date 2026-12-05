@@ -123,7 +123,7 @@ limit reached"), the reason is tagged `(quota)`.
    unless the task file carries a the maintainer override (see below). In that case a `refused`
    row is logged and nothing else happens. The probe is not even run. The existing
    hermes→strands guard (`auto_recovery.decide` forcing `strands` for class P) uses the
-   same function.
+   same function. The card-id match uses the basename of each `class_p` repo as a substring. The public memory-only library (open-sourced 4 Dec 2026) is not in that list, so a factory card whose id happens to mention that library is class O unless its task file says `Data class: P` or its worktree sits under a remaining personal-data path in `config/repos.yaml` (the personal KB directory stays class P).
 5. **Engine allowlist**: if the task file has `Engine allowlist: …`, it must contain `agy`.
 6. **Kill switch** off (no cloud coder while the kill switch is on).
 7. **De-dupe**: never queue round N if any of these exist: an `fj-<card>-r<N>` cron (or an

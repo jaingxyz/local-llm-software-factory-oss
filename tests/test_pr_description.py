@@ -48,7 +48,7 @@ def test_generated_body_has_card_id_only_in_hidden_comment():
 def test_validate_body_rejects_leaks_and_accepts_standalone():
     assert validate_body(f"Summary\n\nFactory card {CARD} did it\n\n<!-- factory-card: {CARD} -->\n")
     assert validate_body(f"See ~/.hermes/handoffs/tasks/x.md\n<!-- factory-card: {CARD} -->\n")
-    assert validate_body(f"$HOME/code/x\n<!-- factory-card: {CARD} -->\n")
+    assert validate_body(f"/Users" f"/someone/code/x\n<!-- factory-card: {CARD} -->\n")
     assert validate_body(f"<!-- factory-card: {CARD} -->\n") == ["body is empty"]
     assert validate_body(f"Updated the generator.\n\n<!-- factory-card: {CARD} -->\n") == []
 
@@ -85,10 +85,10 @@ def test_tests_line_from_real_log_keeps_failures():
 
 
 def test_tests_line_not_recorded_on_traceback_or_missing_log():
-    tb = 'Traceback (most recent call last):\n  File "$HOME/x.py", line 1\nKeyError: 3 passed\n'
+    tb = 'Traceback (most recent call last):\n  File "/Users' '/someone/x.py", line 1\nKeyError: 3 passed\n'
     assert prd.tests_line_from_log(tb) == prd.TESTS_NOT_RECORDED
     assert prd.tests_line_from_log("") == prd.TESTS_NOT_RECORDED
-    body = generate_body(SPEC, "", "$HOME traceback", CARD)
+    body = generate_body(SPEC, "", "/Users" "/someone traceback", CARD)
     assert prd.TESTS_NOT_RECORDED in body
     _assert_clean(body)
 

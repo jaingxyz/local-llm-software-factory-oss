@@ -21,7 +21,7 @@ for f in "$J"/*.r[0-9]*.status; do
   [ -f "$f" ] || continue
   st=$(head -1 "$f" 2>/dev/null)
   case "$st" in running*|failed\ engine=*) ;; *) continue;; esac
-  m=$(stat -f %m "$f" 2>/dev/null || stat -c %Y "$f" 2>/dev/null || echo "$now"); age=$((now - m))
+  m=$(stat -c %Y "$f" 2>/dev/null || stat -f %m "$f" 2>/dev/null || echo "$now"); age=$((now - m))
   [ $age -gt 120 ] && [ $age -lt 259200 ] || continue
   bn=$(basename "$f" .status); card=${bn%.r*}; rn=${bn##*.r}
   if printf '%s\n' "$procs" | grep -qF "/factory-job.sh $card "; then continue; fi
@@ -72,6 +72,21 @@ if ls "$J"/*.merged >/dev/null 2>&1; then
       --inbox-dir "$(dirname "$HT")/inbox" --repo "$RR") >>"$HL" 2>&1 </dev/null; hrc=$?
     [ $hrc -eq 0 ] || "$HOME/.hermes/bin/factory-report.sh" health-watch needs-action \
       "post-merge health watch rc=$hrc: $(tail -1 "$HL" 2>/dev/null)" >/dev/null 2>&1 || true
+  fi
+fi
+# Merge-progress watch (docs/design/review-and-merge.md "Merge-progress watch"): activity is not progress. When nothing has
+# merged for FACTORY_NO_PROGRESS_HOURS (default 3) while cards are queued or running, send one escalation naming the
+# card family that keeps splitting or retrying. At most one ping per hour (marker $J/.no-progress-reported). Never fails the tick.
+RR="${FACTORY_REPO:-$HOME/code/local-llm-software-factory}"; RPY="${FACTORY_PY:-$HOME/.venvs/factory/bin/python}"
+HT="${FACTORY_TASKS_DIR:-$HOME/.hermes/handoffs/tasks}"; NPM="$J/.no-progress-reported"
+if [ -x "$RPY" ] && [ -d "$RR/factory" ] && [ -f "$RR/factory/progress_watch.py" ]; then
+  npo=$(cd "$RR" && "$RPY" -m factory.progress_watch --jobs-dir "$J" --tasks-dir "$HT" --repo "$RR" \
+    --queue-file "${FACTORY_QUEUE_FILE:-$(dirname "$HT")/inbox/state/queue.json}" --hours "${FACTORY_NO_PROGRESS_HOURS:-3}" 2>/dev/null </dev/null); nprc=$?
+  if [ $nprc -eq 3 ]; then
+    npm=$(stat -f %m "$NPM" 2>/dev/null || stat -c %Y "$NPM" 2>/dev/null || echo 0)
+    if [ $((now - npm)) -ge 3600 ]; then
+      touch "$NPM"; "$HOME/.hermes/bin/factory-report.sh" factory escalation "$npo" >/dev/null 2>&1 || true
+    fi
   fi
 fi
 exit 0
