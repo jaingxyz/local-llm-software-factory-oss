@@ -12,7 +12,9 @@ Sources (all overridable on :class:`Sources`):
   and ``.review.md.<reviewer>``; ``req-*`` (human-requested reruns).
 * ``~/.hermes/handoffs/tasks``  ``factory-*.md`` / ``.done`` / ``.failed`` /
   ``.hold`` / ``.hold-note`` and cap-raise backup markers.
-* ``~/.hermes/kanban/boards/software-factory/kanban.db`` (opened ``mode=ro``).
+* ``~/.hermes/kanban/boards/software-factory/kanban.db`` (opened ``mode=ro``), or, when a
+  boards directory is set (``$FACTORY_METRICS_BOARDS_DIR``, default ``~/.hermes/kanban/boards``),
+  every non-archived board's ``board.json`` and ``kanban.db`` (factory-157 per-board filter).
 * ``git`` history of the factory repo (merge commits + ``--shortstat``).
 * ``/tmp/rapidmlx/serve.log`` (or ``$FACTORY_METRICS_SERVE_LOG``), parsed
   incrementally from a stored byte offset.
@@ -91,9 +93,18 @@ class Sources:
     claude_projects_dir: Optional[str] = field(default_factory=lambda: os.environ.get(
         "FACTORY_METRICS_CLAUDE_PROJECTS") or _home(".claude", "projects"))
     state_dir: Optional[str] = None  # default: token_ledger.state_dir() at call time
+    # Live "now" tiles (optional in tests).  Production CLI sets queue_path and boards_dir.
+    queue_path: Optional[str] = None
+    boards_dir: Optional[str] = None
+    running_cards: Optional[set] = None  # inject for tests; None means detect running factory jobs
+    # factory-172: learning-loop lesson stores (read only); default <repo_dir>/state/learn
+    learn_dir: Optional[str] = None
 
     def resolved_state_dir(self) -> str:
         return self.state_dir or _tl.state_dir()
+
+    def resolved_learn_dir(self) -> str:
+        return self.learn_dir or os.path.join(self.repo_dir, "state", "learn")
 
     def metrics_dir(self) -> str:
         return os.path.join(self.resolved_state_dir(), "metrics")
@@ -106,6 +117,14 @@ class Sources:
 
     def cache_path(self) -> str:
         return os.path.join(self.metrics_dir(), CACHE_FILENAME)
+
+
+def production_sources() -> Sources:
+    """Defaults plus the live queue and kanban boards directory used for "now" tiles."""
+    src = Sources()
+    src.queue_path = _home(".hermes", "handoffs", "inbox", "state", "queue.json")
+    src.boards_dir = os.environ.get("FACTORY_METRICS_BOARDS_DIR") or _home(".hermes", "kanban", "boards")
+    return src
 
 
 # --------------------------------------------------------------------------- helpers
@@ -326,6 +345,7 @@ def scan_tasks(tasks_dir: str) -> dict[str, Any]:
     cards: dict[str, dict[str, bool]] = {}
     cap_raises = 0
     cap_raise_times: list[Optional[float]] = []
+    cap_raise_cards: list[Optional[str]] = []  # factory-157: card of each cap raise, for per-board counts
     try:
         names = os.listdir(tasks_dir)
     except OSError:
@@ -335,6 +355,8 @@ def scan_tasks(tasks_dir: str) -> dict[str, Any]:
             continue
         if "cap-raise" in name or "bak-before-cap" in name:
             cap_raises += 1
+            cm = re.match(r"(factory-[^.]+)\.", name)
+            cap_raise_cards.append(cm.group(1) if cm else None)
             try:
                 cap_raise_times.append(os.path.getmtime(os.path.join(tasks_dir, name)))
             except OSError:
@@ -345,7 +367,8 @@ def scan_tasks(tasks_dir: str) -> dict[str, Any]:
             continue
         c = cards.setdefault(m.group(1), {})
         c[{"md": "spec", "hold-note": "hold"}.get(m.group(2), m.group(2))] = True
-    return {"cards": cards, "cap_raises": cap_raises, "cap_raise_times": cap_raise_times, "present": True}
+    return {"cards": cards, "cap_raises": cap_raises, "cap_raise_times": cap_raise_times,
+            "cap_raise_cards": cap_raise_cards, "present": True}
 
 
 def read_kanban(db_path: str) -> Optional[dict[str, Any]]:
@@ -411,6 +434,61 @@ def git_merges(repo: str, ref: str, runner: Runner, cache: dict[str, Any]) -> Op
     return out
 
 
+def target_marker_merges(jobs_dir: str, tasks_dir: str, known: set[str], runner: Runner,
+                         cache: dict[str, Any]) -> list[dict[str, Any]]:
+    """factory-191: merges of cards whose ``Repo:`` line names a non-default target (e.g. Plumerize).
+
+    Those merges are not in the factory repo's history, so they come from the card's
+    ``jobs/<card>.merged`` marker (``PR=``, ``merge_commit=``); commit time and shortstat come from
+    the target checkout (marker mtime / no lines when that fails).  ``repo_url`` is the target's,
+    so the PR link and GitHub PR lookup never mix up the factory's PR numbers.  Factory-repo cards
+    and unresolvable ``Repo:`` lines are skipped (unchanged).
+    """
+    from factory.kanban.target_merge import card_target, config_default  # lazy: keeps the import light
+    stats: dict[str, Any] = cache.setdefault("shortstat", {})
+    out: list[dict[str, Any]] = []
+    default = config_default()
+    if default is None:
+        return out
+    for path in sorted(glob.glob(os.path.join(jobs_dir, "*.merged"))):
+        card = os.path.basename(path)[: -len(".merged")]
+        if not card or card.startswith(".") or card in known:
+            continue
+        target, is_default, _ = card_target(card, tasks_dir, default)
+        if target is None or is_default:
+            continue
+        try:
+            with open(path, encoding="utf-8", errors="replace") as fh:
+                fields = dict(ln.split("=", 1) for ln in fh.read().splitlines() if "=" in ln)
+            ts = os.path.getmtime(path)
+        except OSError:
+            continue
+        sha = fields.get("merge_commit", "").strip()
+        m = re.search(r"/pull/(\d+)", fields.get("PR", ""))
+        repo = str(target.path)
+        if re.fullmatch(r"[0-9a-f]{7,40}", sha):
+            try:
+                r = runner(["git", "-C", repo, "show", "-s", "--format=%ct", sha])
+                if getattr(r, "returncode", 1) == 0 and (r.stdout or "").strip().isdigit():
+                    ts = int(r.stdout.strip())
+            except (OSError, subprocess.SubprocessError):
+                pass
+            if not stats.get(sha):  # a failed diff is not cached: retried once the commit is fetched
+                try:
+                    r = runner(["git", "-C", repo, "diff", "--shortstat", f"{sha}^1", sha])
+                    ss = parse_shortstat(r.stdout or "") if getattr(r, "returncode", 1) == 0 else None
+                except (OSError, subprocess.SubprocessError):
+                    ss = None
+                if ss:
+                    stats[sha] = list(ss)
+        ss = stats.get(sha) if sha else None
+        out.append({"sha": sha, "ts": int(ts), "pr": int(m.group(1)) if m else None,
+                    "branch": f"card/{card}", "card": card,
+                    "added": ss[0] if ss else None, "removed": ss[1] if ss else None,
+                    "repo_url": f"https://github.com/{target.gh}"})
+    return out
+
+
 def repo_web_url(repo: str, runner: Runner) -> Optional[str]:
     try:
         r = runner(["git", "-C", repo, "config", "--get", "remote.origin.url"])
@@ -425,7 +503,12 @@ def repo_web_url(repo: str, runner: Runner) -> Optional[str]:
 
 _COMPLETION = re.compile(r"Chat completion(?: \(stream\))?: (\d+) tokens in ([\d.]+)s \(([\d.]+) tok/s\)")
 _TTFT = re.compile(r"first token after ([\d.]+)s")
-_MODEL = re.compile(r"Resolved alias profile for '([^']+)'|Model '([^']+)' (?:auto-|loaded)")
+_MODEL = re.compile(
+    r"Resolved alias profile for '([^']+)'"
+    r"|Model '([^']+)' (?:auto-|loaded)"
+    r"|Model loaded: (\S+)"
+    r"|Registered model '([^']+)'"
+)
 _START = re.compile(r"Resolved alias profile for '")
 _OOM = re.compile(r"out of memory|\bOOM\b|Killed: ?9|kIOGPUCommandBufferCallbackErrorOutOfMemory", re.I)
 # One Metal OOM writes ~5 lines (scheduler error, traceback, abort warnings); count the scheduler line.
@@ -466,7 +549,7 @@ def parse_serve_log(path: str, state: Optional[dict[str, Any]]) -> tuple[dict[st
         if mm:
             if _START.search(raw):
                 state["starts"] = state.get("starts", 0) + 1
-            state["model"] = mm.group(1) or mm.group(2)
+            state["model"] = next(g for g in mm.groups() if g)
             continue
         m = _COMPLETION.search(raw)
         if m:
@@ -564,19 +647,365 @@ def _week(ts: float) -> str:
     return (d - timedelta(days=d.weekday())).isoformat()
 
 
-def _card_state(card: str, tasks: dict[str, Any], merged: set[str], last: Optional[dict[str, Any]]) -> str:
+# --------------------------------------------------------------------------- live "now" tiles (queue + running jobs + live holds)
+
+# Boards that must never contribute to factory status / headline counts.
+_EXCLUDED_BOARD_SLUGS = frozenset({"lineage-m21", "lineage-pnangn"})
+_INACTIVE_KANBAN = frozenset({"done", "archived"})
+_CARD_ID_RE = re.compile(r"factory-[A-Za-z0-9-]+")
+
+
+def list_running_cards() -> set[str]:
+    """Cards with a live factory-job.sh or factory-merge-pr.sh process (same rules as factory-status)."""
+    try:
+        out = subprocess.run(["ps", "-axo", "pid,etime,command"], capture_output=True, text=True, timeout=5)
+    except (OSError, subprocess.SubprocessError):
+        return set()
+    running: set[str] = set()
+    for line in (out.stdout or "").splitlines():
+        m = re.match(r"\s*\d+\s+\S+\s+(?:\S*/)?(?:bash|sh|zsh)\s+\S*factory-job\.sh (\S+) (\S+) (\d+)", line)
+        if m:
+            running.add(m.group(1))
+        m = re.match(r"\s*\d+\s+\S+\s+(?:\S*/)?(?:bash|sh|zsh)?\s*\S*factory-merge-pr\.sh\s+(\S+)", line)
+        if m:
+            running.add(m.group(1))
+    return running
+
+
+def load_queue_cards(path: Optional[str]) -> Optional[list[str]]:
+    """Pending cards from inbox queue.json, or None when the file is unset/missing/unreadable."""
+    if not path:
+        return None
+    try:
+        data = json.load(open(path, encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    return [c["card"] for c in data.get("cards") or [] if isinstance(c, dict) and c.get("card")]
+
+
+def superseded_cards(tasks_dir: str, names: Iterable[str]) -> set[str]:
+    """Cards whose spec starts with ``# SUPERSEDED`` (same rule as factory-status)."""
+    out: set[str] = set()
+    for card in names:
+        md = os.path.join(tasks_dir, f"{card}.md")
+        try:
+            with open(md, encoding="utf-8", errors="ignore") as f:
+                if f.readline().upper().startswith("# SUPERSEDED"):
+                    out.add(card)
+        except OSError:
+            continue
+    return out
+
+
+def _ids_from_kanban_task(title: str, key: str, body: str) -> set[str]:
+    ids: set[str] = set()
+    t = (title or "").strip()
+    if _CARD_ID_RE.fullmatch(t):
+        ids.add(t)
+    k = (key or "").strip()
+    if k.startswith("factory-card:"):
+        ids.add(k.split(":", 1)[1].strip())
+    elif _CARD_ID_RE.fullmatch(k):
+        ids.add(k)
+    if body:
+        m = re.search(r"Factory card:\s*(factory-[A-Za-z0-9-]+)", body, re.I)
+        if m:
+            ids.add(m.group(1))
+    return {i for i in ids if i}
+
+
+def _excluded_board(slug: str) -> bool:
+    return slug in _EXCLUDED_BOARD_SLUGS or slug.startswith("lineage-")
+
+
+def live_board_membership(boards_dir: Optional[str]) -> Optional[dict[str, set[str]]]:
+    """Card id -> statuses on non-excluded, non-archived boards, excluding done/archived tasks.
+
+    ``None`` means no boards directory was given, so holds should not be filtered by board.
+    An empty dict means the directory exists but no live memberships were found.
+    """
+    if not boards_dir or not os.path.isdir(boards_dir):
+        return None
+    found: dict[str, set[str]] = {}
+    try:
+        slugs = os.listdir(boards_dir)
+    except OSError:
+        return None
+    for slug in slugs:
+        bdir = os.path.join(boards_dir, slug)
+        if not os.path.isdir(bdir):
+            continue
+        meta = _board_meta(bdir)
+        board_slug = meta.get("slug") or slug
+        if meta.get("archived") or _excluded_board(board_slug) or _excluded_board(slug):
+            continue
+        rows = _board_task_rows(os.path.join(bdir, "kanban.db"))
+        for rec in rows or []:
+            status = str(rec.get("status") or "").lower()
+            if status in _INACTIVE_KANBAN:
+                continue
+            for cid in _task_card_ids(rec):
+                found.setdefault(cid, set()).add(status)
+    return found
+
+
+def _board_meta(bdir: str) -> dict[str, Any]:
+    """``board.json`` of one board directory, or ``{}`` when missing/unreadable."""
+    try:
+        with open(os.path.join(bdir, "board.json"), encoding="utf-8") as f:
+            meta = json.load(f)
+    except (OSError, ValueError):
+        return {}
+    return meta if isinstance(meta, dict) else {}
+
+
+def _board_task_rows(db_path: str) -> Optional[list[dict[str, Any]]]:
+    """Every task row of one board DB (opened read-only), or None when missing/unreadable."""
+    if not os.path.exists(db_path):
+        return None
+    try:
+        con = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=5)
+        try:
+            cols = [c[1] for c in con.execute("PRAGMA table_info(tasks)")]
+            rows = con.execute("SELECT * FROM tasks").fetchall()
+        finally:
+            con.close()
+    except sqlite3.Error:
+        return None
+    return [dict(zip(cols, row)) for row in rows]
+
+
+def _task_card_ids(rec: dict[str, Any]) -> set[str]:
+    key = str(rec.get("idempotency_key") or rec.get("key") or "")
+    body = str(rec.get("body") or rec.get("description") or "")
+    return _ids_from_kanban_task(str(rec.get("title") or ""), key, body)
+
+
+BOARD_SLUG_RE = re.compile(r"[a-z0-9][a-z0-9_-]{0,63}")
+BOARD_NAME_MAX = 120
+
+
+def discover_boards(boards_dir: Optional[str]) -> Optional[list[dict[str, Any]]]:
+    """factory-157: every non-archived Kanban board under ``boards_dir``.
+
+    One row per board: ``slug`` and ``name`` from ``board.json`` (the directory name and the
+    slug when absent), ``counts`` (task status counts, ``{}`` without a readable DB),
+    ``cards`` (sorted factory card ids the board carries as task title, idempotency key or
+    ``Factory card:`` body line, whatever the task status) and ``db_readable``.  ``None``
+    when no boards directory is configured or present.  Slugs that are not lowercase
+    ``[a-z0-9_-]`` are skipped, so every listed slug is safe in a URL and a CLI argument.
+    """
+    if not boards_dir or not os.path.isdir(boards_dir):
+        return None
+    try:
+        names = sorted(os.listdir(boards_dir))
+    except OSError:
+        return None
+    boards: dict[str, dict[str, Any]] = {}
+    for dirname in names:
+        bdir = os.path.join(boards_dir, dirname)
+        if not os.path.isdir(bdir):
+            continue
+        meta = _board_meta(bdir)
+        if meta.get("archived"):
+            continue
+        slug = str(meta.get("slug") or dirname)
+        if not BOARD_SLUG_RE.fullmatch(slug) or slug in boards:
+            continue
+        name = " ".join(str(meta.get("name") or slug).split())[:BOARD_NAME_MAX] or slug
+        rows = _board_task_rows(os.path.join(bdir, "kanban.db"))
+        cards: set[str] = set()
+        for rec in rows or []:
+            cards |= _task_card_ids(rec)
+        boards[slug] = {"slug": slug, "name": name, "db_readable": rows is not None,
+                        "counts": dict(Counter(str(r.get("status") or "unknown") for r in rows or [])),
+                        "cards": sorted(cards)}
+    return sorted(boards.values(), key=lambda b: (b["name"].lower(), b["slug"]))
+
+
+def all_boards_kanban(boards: list[dict[str, Any]]) -> dict[str, Any]:
+    """Kanban status counts summed over every listed (non-archived) board."""
+    total: Counter = Counter()
+    for b in boards:
+        total.update(b["counts"])
+    return {"counts": dict(total)}
+
+
+def board_summary(boards: Optional[list[dict[str, Any]]], selected: Optional[dict[str, Any]] = None
+                  ) -> tuple[list[dict[str, str]], dict[str, Any], Optional[list[dict[str, Any]]]]:
+    """(selector list, current selection, per-board kanban counts) for the snapshot."""
+    listed = [{"slug": b["slug"], "name": b["name"]} for b in boards or []]
+    sel = ({"selected": selected["slug"], "slug": selected["slug"], "name": selected["name"]} if selected
+           else {"selected": "all", "slug": None, "name": "All boards"})
+    by_board = None
+    if boards is not None:
+        by_board = [{"slug": b["slug"], "name": b["name"], "counts": b["counts"]}
+                    for b in ([selected] if selected else boards)]
+    return listed, sel, by_board
+
+
+def _ancestor_ids(card: str, known: set[str]) -> list[str]:
+    parts = card.split("-")
+    out: list[str] = []
+    for i in range(len(parts) - 1, 1, -1):
+        cand = "-".join(parts[:i])
+        if cand in known and cand != card:
+            out.append(cand)
+    return out
+
+
+def live_held_cards(tasks: dict[str, Any], merged: set[str], superseded: set[str],
+                    membership: Optional[dict[str, set[str]]]) -> set[str]:
+    """Holds that still count as live: not merged, done, or superseded; not a leftover
+    child of a merged/done parent; and, when a boards dir is present, still on a live board."""
+    cards = tasks["cards"] if isinstance(tasks.get("cards"), dict) else {}
+    known = set(cards) | set(merged)
+    held: set[str] = set()
+    for card, rec in cards.items():
+        if not rec.get("hold"):
+            continue
+        if card in merged or rec.get("done") or card in superseded:
+            continue
+        if any(anc in merged or (cards.get(anc) or {}).get("done") for anc in _ancestor_ids(card, known)):
+            continue
+        if membership is not None and card not in membership:
+            continue
+        held.add(card)
+    return held
+
+
+def discover_serve_logs(serve_log: str) -> list[str]:
+    """The configured serve.log plus sibling ``serve-*.log`` files in the same directory."""
+    paths: list[str] = []
+
+    def add(path: str) -> None:
+        ap = os.path.abspath(path)
+        if ap not in paths:
+            paths.append(ap)
+
+    add(serve_log)
+    base = os.path.basename(serve_log)
+    if base != "serve.log" and not (base.startswith("serve-") and base.endswith(".log")):
+        return paths
+    directory = os.path.dirname(os.path.abspath(serve_log))
+    try:
+        names = os.listdir(directory)
+    except OSError:
+        return paths
+    for name in sorted(names):
+        if name == "serve.log" or (name.startswith("serve-") and name.endswith(".log")):
+            pth = os.path.join(directory, name)
+            if os.path.exists(pth):
+                add(pth)
+    return paths
+
+
+def _merge_serve_state(dst: dict[str, Any], src: dict[str, Any]) -> None:
+    dst["starts"] = dst.get("starts", 0) + (src.get("starts") or 0)
+    dst["ooms"] = dst.get("ooms", 0) + (src.get("ooms") or 0)
+    dst["lines"] = dst.get("lines", 0) + (src.get("lines") or 0)
+    models: dict[str, Any] = dst.setdefault("models", {})
+    for name, bucket in (src.get("models") or {}).items():
+        d = models.setdefault(name, {"tok_s": [], "ttft_s": [], "completions": 0, "tokens": 0})
+        d["completions"] += bucket.get("completions") or 0
+        d["tokens"] += bucket.get("tokens") or 0
+        d["tok_s"] = (d["tok_s"] + list(bucket.get("tok_s") or []))[-SAMPLE_CAP:]
+        d["ttft_s"] = (d["ttft_s"] + list(bucket.get("ttft_s") or []))[-SAMPLE_CAP:]
+
+
+def parse_and_merge_serve_logs(paths: list[str], cache_by_path: dict[str, Any]
+                               ) -> tuple[Optional[dict[str, Any]], dict[str, Any], list[str]]:
+    """Parse each serve log from its cached offset and merge per-model aggregates."""
+    gaps: list[str] = []
+    merged = _new_serve_state()
+    merged.pop("inode", None)
+    merged.pop("offset", None)
+    updated = dict(cache_by_path)
+    newest_mtime = -1.0
+    current: Optional[str] = None
+    any_read = False
+    for path in paths:
+        if os.path.exists(path):
+            try:
+                st, _n = parse_serve_log(path, updated.get(path))
+            except OSError as e:
+                if updated.get(path):
+                    st = updated[path]
+                    gaps.append(f"unreadable {path}: {e}; showing cached figures")
+                else:
+                    gaps.append(f"unreadable {path}: {e}")
+                    continue
+            updated[path] = st
+            any_read = True
+            _merge_serve_state(merged, st)
+            try:
+                mt = os.path.getmtime(path)
+            except OSError:
+                mt = -1.0
+            if mt >= newest_mtime and st.get("model"):
+                newest_mtime = mt
+                current = st.get("model")
+        elif updated.get(path):
+            st = updated[path]
+            _merge_serve_state(merged, st)
+            any_read = True
+            gaps.append(f"{path} gone; showing cached figures up to the last read")
+        else:
+            gaps.append(f"missing {path}: tok/s and TTFT unavailable from this log")
+    if not any_read:
+        return None, updated, gaps
+    merged["current_model"] = current
+    merged["logs"] = paths
+    if not merged.get("models"):
+        gaps.append("no completion lines matched in serve log(s)")
+    else:
+        for size, needle in (("27B", "27B"), ("4B", "4B")):
+            if not any(needle in n for n in merged["models"]):
+                gaps.append(f"no {size} model in serve.log (logs for that model are gone)")
+    return merged, updated, gaps
+
+
+def _card_state(card: str, tasks: dict[str, Any], merged: set[str], last: Optional[dict[str, Any]],
+                running: Optional[set[str]] = None, queue: Optional[set[str]] = None,
+                live_holds: Optional[set[str]] = None, superseded: Optional[set[str]] = None) -> str:
+    """Card state for the table and for "now" tiles.
+
+    When ``queue`` is provided (live inbox queue.json), in progress / held / queued follow
+    factory-status: running jobs, live holds, and the current queue — not every historical
+    status file.  When ``queue`` is omitted, the original heuristic is kept for older unit tests.
+    """
     t = tasks.get(card, {})
+    running = running or set()
+    superseded = superseded or set()
     if card in merged:
         return "merged"
+    if card in superseded:
+        return "superseded"
+    if card in running:
+        return "in_progress"
     if t.get("done"):
         return "done"
-    if t.get("hold"):
+    if live_holds is not None:
+        if card in live_holds:
+            return "held"
+    elif t.get("hold"):
         return "held"
-    if t.get("failed"):
+    if t.get("failed") and not t.get("hold"):
         return "failed"
+    if queue is not None:
+        if card in queue:
+            return "queued"
+        if last is not None:
+            if last.get("state") in ("failed", "aborted"):
+                return "failed"
+            if last.get("state") == "done":
+                return "done"
+            return "inactive"
+        return "inactive"
     if last is not None:
         return "in_progress"
     return "queued"
+
 
 
 def round_ts(r: dict[str, Any]) -> Optional[float]:
@@ -601,7 +1030,9 @@ def compute(rounds: list[dict[str, Any]], tasks: dict[str, Any], kanban: Optiona
             gh_prs: Optional[dict[int, dict[str, Any]]], token: Optional[dict[str, Any]],
             authorship: Optional[dict[str, Any]], repo_url: Optional[str],
             gaps: list[dict[str, str]], now: float,
-            window: Optional[tuple[Optional[float], Optional[float]]] = None) -> dict[str, Any]:
+            window: Optional[tuple[Optional[float], Optional[float]]] = None, *,
+            running: Optional[set[str]] = None, queue: Optional[list[str]] = None,
+            live_holds: Optional[set[str]] = None, superseded: Optional[set[str]] = None) -> dict[str, Any]:
     """The snapshot.  With ``window=(from_ts, to_ts)`` (factory-89) every count, rate, chart and
     engine/review/intervention figure uses only rounds (by :func:`round_ts`) and merges inside
     the window; card states (in progress / held / queued) stay "as of now" from all records, and
@@ -632,7 +1063,9 @@ def compute(rounds: list[dict[str, Any]], tasks: dict[str, Any], kanban: Optiona
     for card in all_cards:
         rs = sorted(by_card.get(card, []), key=lambda r: r["round"])
         last = rs[-1] if rs else None
-        state = _card_state(card, tasks.get("cards", {}), merged, last)
+        state = _card_state(card, tasks.get("cards", {}), merged, last,
+                            running=running, queue=set(queue) if queue is not None else None,
+                            live_holds=live_holds, superseded=superseded)
         states[state] += 1  # as of now, whatever the window
         if window is not None and card not in w_by_card and card not in w_merge_by_card:
             continue
@@ -651,13 +1084,14 @@ def compute(rounds: list[dict[str, Any]], tasks: dict[str, Any], kanban: Optiona
         if card in w_merged and rs:
             rounds_per_card.append(max(r["round"] for r in rs))
         pr = mg["pr"] if mg else None
-        gh = (gh_prs or {}).get(pr) if pr else None
+        pr_repo = (mg or {}).get("repo_url")  # factory-191: a target-repo merge has its own PR numbers
+        gh = (gh_prs or {}).get(pr) if pr and not pr_repo else None
         added = gh.get("additions") if gh else (mg or {}).get("added")
         removed = gh.get("deletions") if gh else (mg or {}).get("removed")
         verdict_last = next((r["verdict"] for r in reversed(rs) if r["verdict"]), None)
         row = {
             "card": card, "state": state, "pr": pr,
-            "pr_url": f"{repo_url}/pull/{pr}" if pr and repo_url else None,
+            "pr_url": f"{pr_repo or repo_url}/pull/{pr}" if pr and (pr_repo or repo_url) else None,
             "rounds": max((r["round"] for r in rs), default=0),
             "engine": last["engine"] if last else None,
             "engines": sorted({r["engine"] for r in rs}),
@@ -708,11 +1142,31 @@ def compute(rounds: list[dict[str, Any]], tasks: dict[str, Any], kanban: Optiona
 
     # --- models
     models: dict[str, Any] = {}
+    current_model = (serve or {}).get("current_model")
+    serve_note: Optional[str] = None
     if serve:
         for name, b in sorted(serve.get("models", {}).items()):
-            models[name] = {"completions": b["completions"], "tokens": b["tokens"],
-                            "median_tok_s": _median(b["tok_s"]), "median_ttft_s": _median(b["ttft_s"]),
-                            "samples": len(b["tok_s"])}
+            row = {"completions": b["completions"], "tokens": b["tokens"],
+                   "median_tok_s": _median(b["tok_s"]), "median_ttft_s": _median(b["ttft_s"]),
+                   "samples": len(b["tok_s"])}
+            if current_model and name == current_model:
+                row["current"] = True
+            models[name] = row
+        if current_model and current_model not in models:
+            models[current_model] = {"completions": 0, "tokens": 0, "median_tok_s": None,
+                                     "median_ttft_s": None, "samples": 0, "current": True}
+        if current_model:
+            logs = serve.get("logs") or []
+            extras = [os.path.basename(pth) for pth in logs if os.path.basename(pth) != "serve.log"]
+            cur = models.get(current_model) or {}
+            if not cur.get("completions"):
+                serve_note = (f"{current_model} is the current served model; no completion "
+                              "counts were parsed for it yet.")
+            elif extras:
+                serve_note = (f"{current_model} is the current served model "
+                              f"(from {', '.join(extras)} plus serve.log).")
+            else:
+                serve_note = f"{current_model} is the current served model."
 
     merged_rows = [t for t in table if t["card"] in w_merged]
     lines_rows = [t for t in (table if window is None else merged_rows) if t["lines_added"] is not None]
@@ -766,7 +1220,8 @@ def compute(rounds: list[dict[str, Any]], tasks: dict[str, Any], kanban: Optiona
                   "total_removed": sum(t["lines_removed"] or 0 for t in lines_rows) if lines_rows else None,
                   "median_added": _median(t["lines_added"] for t in lines_rows)},
         "models": {"serve_log": models, "serve_starts": (serve or {}).get("starts"),
-                   "serve_ooms": (serve or {}).get("ooms"), "bench_s0": bench, **health},
+                   "serve_ooms": (serve or {}).get("ooms"), "current": current_model,
+                   "note": serve_note, "bench_s0": bench, **health},
         "tokens": {"summary": token, "authorship": authorship},
         "gaps": gaps,
     }
@@ -841,36 +1296,43 @@ def refresh(sources: Optional[Sources] = None, runner: Optional[Runner] = None,
     if not tasks["present"]:
         gap("tasks", f"missing {src.tasks_dir}: held/queued/done states unavailable")
 
-    kanban = read_kanban(src.kanban_db)
-    if kanban is None:
-        gap("kanban", f"board DB not readable at {src.kanban_db}")
+    # factory-157: with a boards directory, "All boards" kanban counts cover every non-archived
+    # board; without one, the single factory board DB as before.
+    boards = discover_boards(src.boards_dir)
+    if boards is not None:
+        kanban = all_boards_kanban(boards)
+        for b in boards:
+            if not b["db_readable"]:
+                gap("kanban", f"board {b['slug']}: no readable kanban.db; its counts are empty")
+    else:
+        kanban = read_kanban(src.kanban_db)
+        if kanban is None:
+            gap("kanban", f"board DB not readable at {src.kanban_db}")
 
     merges = git_merges(src.repo_dir, src.git_ref, runner, cache.setdefault("git", {}))
+    if merges is not None and os.path.isdir(src.jobs_dir):
+        # factory-191: target-repo cards (e.g. Plumerize) merge outside the factory repo's history
+        try:
+            merges += target_marker_merges(src.jobs_dir, src.tasks_dir, {m["card"] for m in merges if m["card"]},
+                                           runner, cache.setdefault("git", {}))
+        except Exception as exc:  # noqa: BLE001 - never break a refresh
+            gap("git", f"target-repo merges unavailable: {type(exc).__name__}: {exc}")
     if merges is None:
         gap("git", f"git log failed for {src.repo_dir} {src.git_ref}: merges, lines, time-to-merge unavailable")
     elif any(m["added"] is None for m in merges):
         gap("git", f"{sum(m['added'] is None for m in merges)} merge(s) without shortstat")
     repo_url = repo_web_url(src.repo_dir, runner)
 
-    serve = None
-    if os.path.exists(src.serve_log):
-        try:
-            serve, _ = parse_serve_log(src.serve_log, cache.get("serve"))
-            cache["serve"] = serve
-        except OSError as e:
-            gap("serve_log", f"unreadable {src.serve_log}: {e}")
-    elif cache.get("serve"):
-        serve = cache["serve"]
-        gap("serve_log", f"{src.serve_log} gone; showing cached figures up to the last read")
-    else:
-        gap("serve_log", f"missing {src.serve_log}: tok/s and TTFT unavailable")
-    if serve is not None:
-        if not serve.get("models"):
-            gap("serve_log", "no completion lines matched in serve.log")
-        known = " ".join(serve.get("models", {}))
-        for size in ("27B", "4B"):
-            if not re.search(rf"(?<![\d.]){size}(?![a-z])", known, re.I):
-                gap("serve_log", f"no {size} model in serve.log (logs for that model are gone)")
+    log_paths = discover_serve_logs(src.serve_log)
+    serve_by_path = dict(cache.get("serve_by_path") or {})
+    if cache.get("serve") and src.serve_log not in serve_by_path:
+        serve_by_path[src.serve_log] = cache["serve"]
+    serve, serve_by_path, serve_gaps = parse_and_merge_serve_logs(log_paths, serve_by_path)
+    cache["serve_by_path"] = serve_by_path
+    if src.serve_log in serve_by_path:
+        cache["serve"] = serve_by_path[src.serve_log]
+    for detail in serve_gaps:
+        gap("serve_log", detail)
 
     bench = read_bench(src.bench_glob)
     if bench is None:
@@ -897,8 +1359,17 @@ def refresh(sources: Optional[Sources] = None, runner: Optional[Runner] = None,
         gap("authorship", "no factory-59 authorship survival (state/metrics/authorship-survival.json)")
 
     base_gaps = [dict(g) for g in gaps]
+    merge_by_card = {m["card"] for m in (merges or []) if m.get("card")}
+    merged_cards = merge_by_card if merges is not None else set()
+    running = set(src.running_cards) if src.running_cards is not None else list_running_cards()
+    queue = load_queue_cards(src.queue_path)
+    superseded = superseded_cards(src.tasks_dir, (tasks.get("cards") or {}))
+    membership = live_board_membership(src.boards_dir)
+    held_now = live_held_cards(tasks, merged_cards, superseded, membership)
     snap = compute(rounds, tasks, kanban, merges, serve, bench, health, requests, gh_prs, token,
-                   authorship, repo_url, gaps, now)
+                   authorship, repo_url, gaps, now, running=running, queue=queue,
+                   live_holds=held_now, superseded=superseded)
+    snap["boards"], snap["board"], snap["cards"]["kanban_by_board"] = board_summary(boards)
     # factory-82 tokens view: ledger rows (+ rows backfilled from job logs) per card/round/engine/role
     try:
         from factory.metrics import tokens_view
@@ -950,10 +1421,22 @@ def refresh(sources: Optional[Sources] = None, runner: Optional[Runner] = None,
         lesson_events = None
         snap["lessons"] = None
         snap["gaps"].append({"source": "lessons", "detail": f"lessons view failed: {type(e).__name__}: {e}"})
+    # factory-172 factory lessons: added (global/project per day), used, repeat-mistake rate
+    try:
+        from factory.metrics import factory_lessons_view
+        snap["factory_lessons"] = factory_lessons_view.build(src.resolved_learn_dir(), src.jobs_dir)
+        snap["gaps"].extend(snap["factory_lessons"]["gaps"])
+    except Exception as e:  # noqa: BLE001 - one bad source must not blank the whole tab
+        snap["factory_lessons"] = None
+        snap["gaps"].append({"source": "factory_lessons",
+                             "detail": f"factory lessons view failed: {type(e).__name__}: {e}"})
     snap["sources"] = {"jobs_dir": src.jobs_dir, "tasks_dir": src.tasks_dir, "kanban_db": src.kanban_db,
                        "repo_dir": src.repo_dir, "git_ref": src.git_ref, "serve_log": src.serve_log,
-                       "serve_log_offset": (serve or {}).get("offset"), "bench_glob": src.bench_glob,
-                       "health_log": src.health_log, "claude_projects_dir": src.claude_projects_dir}
+                       "serve_logs": (serve or {}).get("logs") or log_paths,
+                       "serve_log_offset": (cache.get("serve") or {}).get("offset"),
+                       "bench_glob": src.bench_glob,
+                       "health_log": src.health_log, "claude_projects_dir": src.claude_projects_dir,
+                       "queue_path": src.queue_path, "boards_dir": src.boards_dir}
     if write:
         _atomic_write_json(cache_path, cache)
         _atomic_write_json(src.snapshot_path(), snap)
@@ -969,7 +1452,9 @@ def refresh(sources: Optional[Sources] = None, runner: Optional[Runner] = None,
             "gaps": base_gaps, "tokens": token_events, "sources": snap["sources"],
             "publish": snap.get("publish"), "memory": snap.get("memory"), "lora": snap.get("lora"),
             "lora_gaps": [g for g in snap["gaps"] if g["source"].startswith("lora")],
-            "lessons": lesson_events})
+            "lessons": lesson_events, "factory_lessons": snap.get("factory_lessons"), "boards": boards,
+            "live": {"running": sorted(running), "queue": queue,
+                     "held": sorted(held_now), "superseded": sorted(superseded)}})
     return snap
 
 
@@ -990,7 +1475,7 @@ def main(argv: Optional[list[str]] = None) -> int:
     if held:
         print(f"factory-metrics: refresh paused ({lora_pause.describe(held)}); snapshot unchanged")
         return 0
-    src = Sources()
+    src = production_sources()
     if args.serve_log:
         src.serve_log = args.serve_log
     if args.state_dir:

@@ -60,6 +60,32 @@ the WIP branch (not a clean main) so they see the partial work. Before a split i
 accepted, file paths named in each child's scope and tests must exist in that
 worktree, unless the line marks the path as new (Add/Create/New…).
 
+A refused split does not dead-end the parent:
+
+- **One revision pass.** When the path check fails, Claude is asked once more with
+  the same request, its previous answer and the list of missing paths, to mark each
+  as new or correct it. The revised split goes through the same id and path checks,
+  so a typo that is still not marked new is still refused. At most one revision call.
+- **Proposal kept.** A split that is still refused writes
+  `splits/<parent>.timeout-split.md` marked `REFUSED` with the reasons, so the plan
+  is recoverable.
+- **Parent continues.** Within the parent's round cap, the parent is not held:
+  `coder_fallback` queues one more round of the parent itself on hermes (Claude
+  reviews), and the parent's header gets `Base: wip/timeout-split/<parent>-rN.` (task
+  file backed up first) so its worktree never restarts from a clean main. At the
+  cap, the parent is held and reported as before; no cap is raised.
+- **Worktree resolution.** The orchestrator tick calls the split without a worktree.
+  `timeout_split` then resolves it from the card's `Repo:` line with
+  `factory.targets.resolve` (`<root>/<card>` for this repo, `<root>/<target>/<card>`
+  for a listed target repo), the same rule `factory-job.sh` uses, and uses it for
+  the WIP save and the path check. If no worktree is found, the path check is
+  skipped and `path check skipped: worktree not found` is logged; an unknown
+  worktree never refuses a split.
+- **No repeat.** Each refusal is recorded in `splits/<parent>.r<N>.refused` with a
+  hash of the card text and worktree. A later tick for the same round with the same
+  inputs does not re-run the split, so a hold released by request is not re-created
+  and `.failed` is not rewritten.
+
 An empty Hermes/Strands round (`failed empty round`, including rc=0 with no
 commits and no worktree diff) queues a Claude coding fallback even when the
 card header omitted a fallback. If `escalation_engine` is `agy`, that automatic
@@ -68,13 +94,20 @@ cloud fallback is capped to once per card (and still respects the card's round c
 timeout or stall still takes this split path, not a Claude takeover of the
 parent.
 
+A card that is already a timeout-split child (its task text includes the
+`Split from` / flag `hermes_timeout_split` marker written by
+`timeout_split.render_subcard`) does **not** split again if that child itself
+times out or stalls. `coder_fallback` falls through to the declared Engine-line
+fallback (Claude) so a stuck child is not carved into grandchildren.
+
 Flag: `hermes_timeout_split` in `config/factory-flags.yaml` (default **on**; a missing
 key is on). Rollback: set `off` to restore the previous Engine-line Claude coding
 fallback. Reuses the sub-card prompt shape from `factory.s0.card_sizing_review` and
 `factory.s0.cardsize.estimate` (advisory only on each sub-card). The review call uses native `claude -p` first, then the same secret-file
 fallback as intake planning and the code-review route
 (`~/.hermes/secrets/claude-token`, or `FACTORY_CLAUDE_TOKEN_FILE`) on an
-auth failure only. Timeouts and quota errors do not retry. If the review
+auth failure only. Set `FACTORY_CLAUDE_AUTH=tokenfile` to reverse that order.
+Timeouts and quota errors do not retry. If the review
 is still unavailable or has no verdict, the parent is left for needs-action
 and no Claude coder is queued.
 
@@ -432,11 +465,13 @@ merge-gate exception, the re-review queue, the reaper drain, the no-retry-on-quo
 
 Background factory jobs cannot refresh the keychain OAuth session, so a Claude build can fail at once with an
 auth error ("OAuth token has expired", "not logged in", "/login", "invalid api key", "failed to authenticate").
-`factory-job.sh` then retries the build once, through the same scoped launcher, with `CLAUDE_CODE_OAUTH_TOKEN`
-read from `~/.hermes/secrets/claude-token` (override: `FACTORY_CLAUDE_TOKEN_FILE`), the file the Claude
-reviewer already falls back to (`review_route=hermes-cron-claude-tokenfile-fallback`). The log gets one
-`BUILDER FALLBACK:` line; the token itself only goes into the child environment (`scope.py` keeps it for
-claude only) and is never echoed or written. No retry when the build succeeded, the engine is not claude, the
+By default `factory-job.sh` tries native login first, then retries the build once, through the same scoped
+launcher, with `CLAUDE_CODE_OAUTH_TOKEN` read from `~/.hermes/secrets/claude-token` (override:
+`FACTORY_CLAUDE_TOKEN_FILE`), the file the Claude reviewer already falls back to
+(`review_route=hermes-cron-claude-tokenfile-fallback`). Set `FACTORY_CLAUDE_AUTH=tokenfile` (typically in
+`~/.hermes/config/factory-stall.env`) to use the token file first and native login only if that call fails
+with an auth error. The log gets one `BUILDER FALLBACK:` or `BUILDER AUTH:` line; the token itself only goes
+into the child environment (`scope.py` keeps it for claude only) and is never echoed or written. No retry when the build succeeded, the engine is not claude, the
 token file is missing or blank, or the auth text appears only before the last `ENGINE START` of the round.
 The match is limited to Claude's auth errors; a bare mention of OAuth in build output does not trigger it.
 Note: while the retry runs, commands the builder starts inside its Claude session can read the token from

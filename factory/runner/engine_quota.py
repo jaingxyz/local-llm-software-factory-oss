@@ -519,7 +519,12 @@ def rereview_run(jobs_dir: str, tasks_dir: str, max_items: int = REREVIEW_MAX_PE
             prompt = (f"READ-ONLY follow-up code review. {card} r{rnd} was approved by agy and merged while "
                       f"Claude's quota was out (factory-85). Re-review {diff_ref} against the card spec in "
                       f"{os.path.join(tasks_dir, card + '.md')}. Do not edit, create or delete files; do not commit. "
-                      "Produce a summary and numbered findings with severity (BLOCKING/MAJOR/MINOR) and file:line, "
+                      "Structure the review in two parts: (1) Spec and correctness — does the change meet the card's spec and is it correct? "
+                      "(2) Code quality and tests — do the tests fit the change, test at clearly named seams, "
+                      "and avoid depending on the job's environment (for example env vars like FACTORY_CLAUDE_AUTH leaking into tests). "
+                      "Report only real, evidenced issues; each finding must point at a file:line or a concrete failing behavior. "
+                      "Style nitpicks and speculative suggestions do not block approval — list them as optional notes at most, never as BLOCKING or MAJOR. "
+                      "Produce a summary, the two parts above, and numbered findings with severity (BLOCKING/MAJOR/MINOR) and file:line, "
                       "final line exactly VERDICT: APPROVE or VERDICT: CHANGES REQUESTED.")
             r = runner(["claude", "-p", prompt, "--setting-sources", "user", "--strict-mcp-config",
                         "--allowedTools", "Read,Grep,Glob,Bash(git show:*),Bash(git log:*),Bash(git diff:*),Bash(cat:*)",

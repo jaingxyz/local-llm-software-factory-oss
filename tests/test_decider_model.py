@@ -387,7 +387,7 @@ def test_job_hook_model_pick_never_changes_engine(tmp_path):
                           f'exec(open(\'{shim}\').read())" "$@"\n')
             py.chmod(0o755)
             script = (f'PY="{py}"; card=card-o; engine=strands; WT="{wt}"; T="{tasks}"; P="{prompt}"; '
-                      f'R="{tmp_path}"\n' + _hook_line() + '\necho "ENGINE START engine=$engine"\n')
+                      f'R="{wt}"\n' + _hook_line() + '\necho "ENGINE START engine=$engine"\n')
             res = subprocess.run(["bash", "-c", script], capture_output=True, text=True, timeout=60,
                                  env={"PATH": os.environ.get("PATH", ""), "HOME": str(tmp_path)})
             assert res.returncode == 0, res.stderr

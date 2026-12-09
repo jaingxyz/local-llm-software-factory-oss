@@ -203,7 +203,9 @@ def test_window_covering_everything_matches_all_time(events):
 PRE_89_KEYS = {"kind", "schema", "generated_at", "timezone", "headline", "cards", "rounds", "merges_per_week",
                "tests_growth", "reviews", "engines", "interventions", "cost", "lines", "models", "tokens", "gaps",
                "sources", "publish", "memory", "lora",
-               "lessons"}  # publish: factory-94, memory: factory-91, lora: factory-98, lessons: KB recall impact
+               "lessons",  # publish: factory-94, memory: factory-91, lora: factory-98, lessons: KB recall impact
+               "factory_lessons",  # two-level learning-loop lessons: added, used, repeat-mistake rate
+               "boards", "board"}  # factory-157 board selector list and current selection
 PRE_89_HEADLINE = {"first_activity", "merged_prs", "cards_merged", "cards_in_progress", "cards_held", "cards_queued",
                    "rounds_total", "avg_rounds_per_merged_card", "first_round_approval_rate",
                    "median_start_to_merge_h", "median_round_wall_min", "latest_tests_passed"}

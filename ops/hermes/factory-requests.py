@@ -124,23 +124,63 @@ def report(card, ev, msg):
     except Exception:
         pass
 
-def alive(pid):
+FACTORY_CMD_MARKERS = ("factory-job.sh", "factory-run-round.sh", "factory-merge-pr.sh", "factory-detach",
+                      "factory-runners/")
+
+def pid_command(pid):
     try:
-        os.kill(int(pid), 0); return True
+        r = subprocess.run(["ps", "-p", str(int(pid)), "-o", "command="],
+                           capture_output=True, text=True, timeout=10)
+        return r.stdout.strip() if r.returncode == 0 else ""
+    except Exception:
+        return ""
+
+def alive(pid, name=None):
+    """True only if pid exists AND its command line is a factory job (same rule as
+    factory-detach.sh): a reused pid now owned by an unrelated process is not a live runner."""
+    try:
+        os.kill(int(pid), 0)
     except Exception:
         return False
+    cmd = pid_command(pid)
+    if not cmd:
+        return False
+    return any(m in cmd for m in FACTORY_CMD_MARKERS) or bool(name and name in cmd)
 
 def pidfile_alive(name):
     p = os.path.join(J, f"{name}.pid")
     try:
-        return alive(open(p).read().strip())
+        return alive(open(p).read().strip(), name)
     except Exception:
         return False
 
 def ps():
     return subprocess.run(["ps", "-axo", "command="], capture_output=True, text=True).stdout.splitlines()
 
+def maintenance_reason():
+    """Hermes maintenance pause (same rule as factory/maintenance/lock.py): the lock counts only
+    while its pid is alive and it is younger than FACTORY_MAINTENANCE_LOCK_MAX_S (default 2 h)."""
+    p = os.environ.get("FACTORY_MAINTENANCE_LOCK") or os.path.join(H, "handoffs", "state", "maintenance.lock")
+    try:
+        d = json.load(open(p, encoding="utf-8"))
+        pid, started = int(d.get("pid") or 0), float(d.get("started") or 0)
+        max_s = float(os.environ.get("FACTORY_MAINTENANCE_LOCK_MAX_S") or 7200)
+    except Exception:
+        return ""
+    if pid <= 0 or time.time() - started >= max_s:
+        return ""
+    try:
+        os.kill(pid, 0)
+    except PermissionError:
+        pass
+    except Exception:
+        return ""
+    return f"paused: Hermes maintenance ({d.get('job') or 'unknown job'})"
+
 def busy_reason():
+    m = maintenance_reason()
+    if m:
+        return m
     for l in ps():
         if "grep" in l:
             continue

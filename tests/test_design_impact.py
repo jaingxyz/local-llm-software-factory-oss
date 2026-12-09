@@ -191,6 +191,19 @@ def test_review_prompt_makes_missing_design_impact_blocking():
     assert "BLOCKING" in line.split("Design-impact gate", 1)[1].split("$PREV", 1)[0]
 
 
+def test_review_prompt_is_two_part_and_finding_bounded():
+    """Claude's review prompt asks for two parts and real findings; verdict wording stays parseable."""
+    line = next(l for l in JOB_SH.read_text().splitlines() if l.startswith('PROMPT="${RMEM}READ-ONLY code review'))
+    assert "Structure the review in two parts" in line
+    assert "Spec and correctness" in line
+    assert "Code quality and tests" in line
+    assert "clearly named seams" in line
+    assert "FACTORY_CLAUDE_AUTH" in line
+    assert "optional notes at most" in line
+    assert "final line exactly VERDICT: APPROVE or VERDICT: CHANGES REQUESTED" in line
+    assert "(only BLOCKING/MAJOR => CHANGES REQUESTED)" in line
+
+
 def test_builder_prompt_states_design_impact_rule():
     text = JOB_SH.read_text()
     assert "Design-impact rule (factory-97)" in text

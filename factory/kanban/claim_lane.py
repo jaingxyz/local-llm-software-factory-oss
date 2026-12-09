@@ -206,10 +206,39 @@ def find_task(board: KanbanBoard, card: str) -> Optional[Dict[str, Any]]:
         return None
 
 
-def task_body(card: str, line: str) -> str:
-    return (f"STATUS: {line}\nCard spec: ~/.hermes/handoffs/tasks/{card}.md\n"
-            f"Control plane: Hermes Kanban, pulled by the {ASSIGNEE} lane (factory-job.sh executes; "
-            f"no Hermes chat worker). Updated {time.strftime('%F %T')}")
+def task_body(card: str, line: str, tasks_dir: str | None = None) -> str:
+    """Readable card body used when the claim lane updates a live task."""
+    from factory.kanban.card_text import (
+        card_body, heading_and_summary, plain_status, pr_url, repo_url_from_task,
+    )
+    md = ""
+    path = os.path.join(
+        tasks_dir or os.path.expanduser("~/.hermes/handoffs/tasks"),
+        f"{card}.md",
+    )
+    try:
+        with open(path, errors="ignore") as fh:
+            md = fh.read()
+    except OSError:
+        pass
+    _, summary = heading_and_summary(md)
+    low = (line or "").lower()
+    if low.startswith("review"):
+        key = "in-review"
+    elif low.startswith("blocked"):
+        key = "blocked"
+    elif "merged" in low:
+        key = "merged"
+    elif low.startswith("held"):
+        key = "held"
+    else:
+        key = "building"
+    return card_body(
+        card,
+        status_line=plain_status(key, line),
+        summary=summary,
+        pr=pr_url(repo_url_from_task(md), desc=line),
+    )
 
 
 def _run_hermes_snippet(snippet: str, args: Sequence[str], runner: Optional[Runner] = None) -> bool:

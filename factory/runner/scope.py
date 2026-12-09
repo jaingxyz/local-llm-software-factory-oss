@@ -137,8 +137,15 @@ def check_worktree(worktree: str, cwd: Optional[str] = None) -> bool:
     return cw == wt or cw.startswith(wt + os.sep)
 
 
-def canonical_worktree(card: str, home: Optional[str] = None) -> str:
-    return os.path.join(home or os.path.expanduser("~"), "code", "factory-wt", card)
+def canonical_worktree(card: str, home: Optional[str] = None, target: str = "") -> str:
+    """``~/code/factory-wt/<card>``; a listed non-default target (factory-155, config/targets.yaml)
+    builds in ``~/code/factory-wt/<target>/<card>``."""
+    base = os.path.join(home or os.path.expanduser("~"), "code", "factory-wt")
+    if not target:
+        return os.path.join(base, card)
+    if not re.fullmatch(r"[A-Za-z0-9_.-]+", target) or target in (".", ".."):
+        raise ValueError(f"invalid target name {target!r}")
+    return os.path.join(base, target, card)
 
 
 @dataclass
@@ -158,6 +165,10 @@ class Spec:
     session_id: str = field(default_factory=lambda: str(uuid.uuid4()))
     # Job step run under the "job" profile (tests, docs); "" for the engine itself.
     step: str = ""
+    # factory-155: a listed non-default target. target = its name (nested canonical worktree);
+    # git_repo = its checkout, whose .git the engine reads and commits through. "" = this repo.
+    target: str = ""
+    git_repo: str = ""
 
     @property
     def tag(self) -> str:
@@ -192,6 +203,9 @@ def write_card_report(card: str, round_num: int, engine: str, denials: Sequence[
     with open(path, "w", encoding="utf-8") as fh:
         fh.write(f"# {card} r{round_num}: {len(denials)} out-of-scope action(s) refused\n\n")
         fh.write(f"Engine: {engine}. Gate: factory-64 per-card engine scope (docs/engine-scope.md).\n\n")
+        fh.write("Read denials are not proof the model made them: Hermes' own start-up scans probe the host too. "
+                 "For Hermes rounds the job log's `HERMES TOOLCALLS` line counts what the model's tool calls "
+                 "actually named.\n\n")
         for line in denials:
             fh.write(f"- {line}\n")
     return path
@@ -260,7 +274,7 @@ def read_allow_paths(spec: Spec) -> List[str]:
     """Absolute paths (subtrees) under/outside $HOME the engine may read, besides its card's
     ``$J/<card>.*`` files. Everything else under $HOME is denied."""
     h = spec.home
-    paths = [_resolve(spec.worktree), os.path.join(_resolve(spec.repo), ".git")]
+    paths = [_resolve(spec.worktree), os.path.join(_resolve(spec.git_repo or spec.repo), ".git")]
     paths += [os.path.join(h, t) for t in TOOLCHAIN_READ]
     paths += [os.path.join(h, s) for s in ENGINE_STATE.get(spec.engine, ())]
     if spec.engine == "claude":
@@ -272,7 +286,7 @@ def git_dirs(spec: Spec) -> tuple:
     """(common git dir, this worktree's admin dir). A linked worktree's ``.git`` file names its
     admin dir; a plain checkout's admin dir is ``$WT/.git`` itself."""
     wt = _resolve(spec.worktree)
-    common = os.path.join(_resolve(spec.repo), ".git")
+    common = os.path.join(_resolve(spec.git_repo or spec.repo), ".git")
     dotgit = os.path.join(wt, ".git")
     if os.path.isdir(dotgit):
         return dotgit, dotgit
@@ -288,6 +302,27 @@ def git_dirs(spec: Spec) -> tuple:
     return common, admin
 
 
+def ensure_ref_dirs(spec: Spec) -> List[str]:
+    """Create (outside the sandbox) the parent directories of the card's branch ref and reflog in
+    the common git dir (``refs/heads/card``, ``logs/refs/heads/card``). The profile below allows the
+    ref file and its ``.lock`` by exact path, not creating a missing directory, and git prunes empty
+    ref dirs once the branch lives only in packed-refs (``git pack-refs`` / gc), so a round whose
+    ``git commit`` needed ``refs/heads/card/`` failed with "cannot lock ref ... unable to create
+    directory" and could never commit. ``mkdir -p`` is additive and idempotent; errors are ignored
+    (the launch proceeds exactly as before). Returns the directories that exist afterwards."""
+    common = git_dirs(spec)[0]
+    ref = "refs/heads/card/" + spec.card
+    made = []
+    for base in (common, os.path.join(common, "logs")):
+        d = os.path.dirname(os.path.join(base, ref))
+        try:
+            os.makedirs(d, exist_ok=True)
+        except OSError:
+            continue
+        made.append(d)
+    return made
+
+
 def git_write_rules(spec: Spec, msg: str) -> List[str]:
     """Writes into git metadata: objects, this card's branch ref + reflog, this worktree's admin
     dir, and (Claude only) origin remote-tracking refs so `git fetch origin` can update them.
@@ -300,6 +335,9 @@ def git_write_rules(spec: Spec, msg: str) -> List[str]:
     rx = lambda p: '(regex #"^' + re.escape(p).replace('"', '\\"') + '(\\.lock)?$")'
     allow = [f"(subpath {_q(os.path.join(common, 'objects'))})", rx(os.path.join(common, ref)),
              rx(os.path.join(common, "logs", ref)), f"(subpath {_q(admin)})"]
+    # The ref's parent dirs (refs/heads/card, logs/refs/heads/card) are NOT allowed here: a write
+    # allow on a directory path also permits rmdir / rename / symlink of it, which would let a
+    # round redirect every card's branch refs. ensure_ref_dirs creates them before launch instead.
     # Origin remote-tracking refs: minimum write set for `git fetch origin` (loose refs +
     # reflogs). Claude is the only engine that can fetch (TCP 443). Other engines and the
     # job step must not be able to forge refs/remotes/origin/* that later unsandboxed
@@ -524,6 +562,19 @@ def engine_argv(spec: Spec, prompt_file: str, settings_path: Optional[str] = Non
 _SB_LINE = re.compile(r"Sandbox: (\S+?)\((\d+)\) deny\(\d+\) (\S+) (.*)$")
 
 
+_APP_CONTAINER_RE = re.compile(r"^(.*/Library/(?:Group Containers|Containers))/[^/]+(?:/.*)?$")
+
+
+def _probe_parent(target: str) -> str:
+    """Grouping key for a denied path: its directory, except that every per-app folder under
+    ``~/Library/Containers`` (or ``Group Containers``) groups as one, so a process-cwd scan of a few
+    hundred apps reads as one summary line instead of hundreds."""
+    if not target.startswith("/"):
+        return target
+    m = _APP_CONTAINER_RE.match(target)
+    return m.group(1) if m else os.path.dirname(target)
+
+
 def parse_sandbox_log(text: str, group_over: int = 3) -> List[str]:
     """Kernel Seatbelt denials -> de-duplicated lines. ``file-read-metadata`` (stat probes) is
     folded into the matching read; more than *group_over* targets of one proc/op in the same
@@ -536,7 +587,7 @@ def parse_sandbox_log(text: str, group_over: int = 3) -> List[str]:
         proc, op, target = m.group(1), m.group(3), m.group(4).strip()
         if op.startswith("file-read"):
             op = "file-read"
-        key = (proc, op, os.path.dirname(target) if target.startswith("/") else target)
+        key = (proc, op, _probe_parent(target))
         seen.setdefault(key, [])
         if target not in seen[key]:
             seen[key].append(target)
@@ -776,7 +827,10 @@ def preflight(spec: Spec, cwd: str, env_worktree: Optional[str]) -> Optional[str
     """Return a denial reason, or None when the launch is in scope."""
     if spec.engine not in ENGINES:
         return f"engine-not-allowed engine={spec.engine}"
-    canon = _resolve(canonical_worktree(spec.card, spec.home))
+    try:
+        canon = _resolve(canonical_worktree(spec.card, spec.home, spec.target))
+    except ValueError as e:
+        return f"target-invalid {e}"
     wt = _resolve(spec.worktree)
     if wt != canon:
         return f"worktree-not-canonical worktree={wt} expected={canon}"
@@ -890,8 +944,15 @@ def run_hermes(spec: Spec, prompt_file: str, prefix: Sequence[str], wt: str, env
         ensure_kw = {"prefix": list(prefix), "runtime": runtime, "cwd": wt}
         state_db = os.path.join(hh, "state.db")
     try:
-        return _hermes_rounds(spec, prompt_file, prefix, wt, env, popen, out, clock, ensure, degrade,
-                              route, wait_headroom, git_runner, builder, state_db, runtime, ensure_kw)
+        cp = _hermes_rounds(spec, prompt_file, prefix, wt, env, popen, out, clock, ensure, degrade,
+                            route, wait_headroom, git_runner, builder, state_db, runtime, ensure_kw)
+        try:
+            line = hb.audit_line(hb.tool_call_audit(state_db, wt, home=spec.home))
+        except Exception:  # evidence only: never fail a round over it
+            line = ""
+        if line:
+            print(line, file=out)
+        return cp
     finally:
         if activation is not None:
             activation.release()
@@ -938,7 +999,8 @@ def _hermes_rounds(spec: Spec, prompt_file: str, prefix: Sequence[str], wt: str,
     if not builder:
         print(f"HERMES BUILDER profile={hb.PROFILE} not installed (python -m factory.runner.hermes_builder "
               "install); legacy default-profile launch", file=out)
-    launch_budget = hb.RUN_BUDGET_S  # the --run-budget the current session was launched with
+    budget = hb.run_budget_s(env)  # FACTORY_RUN_BUDGET or the 2700s default; captured once
+    launch_budget = budget  # the --run-budget the current session was launched with
     cp = launch(hermes_argv(spec, prompt_file, run_budget=launch_budget, route=route, runtime=runtime), 0)
     attempts, sid = 0, None
     while True:
@@ -954,7 +1016,7 @@ def _hermes_rounds(spec: Spec, prompt_file: str, prefix: Sequence[str], wt: str,
         action, reason = hb.classify(cp.returncode, text, hb.session_progress(state_db, sid), degrade=degrade)
         if action == "degrade":
             degrades += 1
-            remaining = int(hb.RUN_BUDGET_S - (clock() - t0))
+            remaining = int(budget - (clock() - t0))
             ev = dict(engine="hermes", card=spec.card, round=spec.round, attempt=degrades)
             if degrades > int(cfg["max_degrades"]) or remaining < hb.MIN_RESUME_S:
                 why = (f"fresh sessions used up ({degrades - 1}/{cfg['max_degrades']})"
@@ -967,7 +1029,7 @@ def _hermes_rounds(spec: Spec, prompt_file: str, prefix: Sequence[str], wt: str,
             events.append("checkpoint", sha=sha, detail=detail, **ev)
             out.flush()
             ok, snap = wait_headroom(max(0.0, min(float(cfg["headroom_wait_s"]), remaining - hb.MIN_RESUME_S)))
-            remaining = int(hb.RUN_BUDGET_S - (clock() - t0))
+            remaining = int(budget - (clock() - t0))
             print(f"DEGRADE headroom={'ok' if ok else 'short'} headroom_mb={snap.headroom_mb} "
                   f"remaining_s={remaining}", file=out)
             if not ok or remaining < hb.MIN_RESUME_S:
@@ -994,7 +1056,7 @@ def _hermes_rounds(spec: Spec, prompt_file: str, prefix: Sequence[str], wt: str,
         if attempts >= hb.MAX_RESUMES:
             print(f"RESUME GIVE-UP attempts={attempts} session={sid or '-'} {reason}", file=out)
             return cp
-        remaining = int(hb.RUN_BUDGET_S - (clock() - t0))
+        remaining = int(budget - (clock() - t0))
         if remaining < hb.MIN_RESUME_S:
             print(f"RESUME SKIP remaining_s={remaining} < {hb.MIN_RESUME_S} session={sid or '-'} {reason}", file=out)
             return cp
@@ -1030,6 +1092,7 @@ def run_engine(spec: Spec, prompt_file: str, cwd: str, log: Optional[str] = None
         record_denials(spec, [f"launch-refused {reason}"], log=log, out=out)
         return 2
     wt = _resolve(spec.worktree)
+    ensure_ref_dirs(spec)
     prof = spec.stem + ".scope.sb"
     Path(prof).write_text(seatbelt_profile(spec), encoding="utf-8")
     settings = None
@@ -1093,7 +1156,10 @@ def run_step(spec: Spec, cmd: Sequence[str], log: Optional[str] = None,
     when refused."""
     spec.engine = "job"
     wt = _resolve(spec.worktree)
-    canon = _resolve(canonical_worktree(spec.card, spec.home))
+    try:
+        canon = _resolve(canonical_worktree(spec.card, spec.home, spec.target))
+    except ValueError:
+        canon = ""
     reason = None
     if spec.step not in STEPS:
         reason = f"step-not-allowed step={spec.step}"
@@ -1110,6 +1176,7 @@ def run_step(spec: Spec, cmd: Sequence[str], log: Optional[str] = None,
         record_denials(spec, [f"launch-refused {reason}"], log=log, out=sink)
         _log_line(log, f"SCOPE DONE {spec.tag} engine=job rc=2 denials=1 alerts=1")
         return 2
+    ensure_ref_dirs(spec)
     prof = seatbelt_profile(spec)
     Path(spec.stem + f".{spec.step}.scope.sb").write_text(prof, encoding="utf-8")
     start = _dt.datetime.now() - _dt.timedelta(seconds=2)
@@ -1171,18 +1238,22 @@ def main(argv: Optional[List[str]] = None) -> int:
     ex.add_argument("--round", type=int, required=True)
     ex.add_argument("--worktree", default=None)
     ex.add_argument("--log", default=None)
+    for p in (rn, hr, ex):  # factory-155: listed non-default target (name + its git checkout)
+        p.add_argument("--target", default="")
+        p.add_argument("--git-repo", default="")
     ex.add_argument("command", nargs=argparse.REMAINDER)
     ns = ap.parse_args(argv)
+    tgt = getattr(ns, "target", "")
     if ns.cmd == "exec":
         cmd = ns.command[1:] if ns.command[:1] == ["--"] else ns.command
         spec = Spec(card=ns.card, round=ns.round, engine="job", step=ns.step,
                     worktree=ns.worktree or canonical_worktree(ns.card), jobs_dir=ns.jobs_dir,
-                    repo=ns.repo, python=ns.python)
+                    repo=ns.repo, python=ns.python, target=tgt, git_repo=ns.git_repo)
         return run_step(spec, cmd, log=ns.log)
     if ns.cmd == "hermes":
         spec = Spec(card=ns.card, round=ns.round, engine="hermes",
                     worktree=ns.worktree or canonical_worktree(ns.card), jobs_dir=ns.jobs_dir,
-                    repo=ns.repo, python=ns.python)
+                    repo=ns.repo, python=ns.python, target=tgt, git_repo=ns.git_repo)
         wt = _resolve(spec.worktree)
         if not wt or not os.path.isdir(wt):
             print(f"HERMES launch refused: worktree missing {spec.worktree}", file=sys.stderr)
@@ -1200,7 +1271,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         return 0
     spec = Spec(card=ns.card, round=ns.round, engine=ns.engine,
                 worktree=ns.worktree or canonical_worktree(ns.card), jobs_dir=ns.jobs_dir,
-                repo=ns.repo, python=ns.python)
+                repo=ns.repo, python=ns.python, target=tgt, git_repo=ns.git_repo)
     return run_engine(spec, ns.prompt_file, ns.cwd or os.getcwd(), log=ns.log,
                       env_worktree=os.environ.get("FACTORY_WORKTREE"))
 

@@ -336,7 +336,7 @@ def test_oom_check_runs_once_build_only_and_never_fails(tmp_path):
                        capture_output=True, text=True, timeout=30)
     assert "rc=0" in r.stdout, r.stderr
     lines = calls.read_text().splitlines()
-    assert lines == ["-m factory.runner.oom_health --card c --engine strands --log /x.log"]
+    assert lines == [f"-m factory.runner.oom_health --card c --engine strands --log /x.log --flags-path {tmp_path}/config/factory-flags.yaml"]
     calls.unlink()
     r = subprocess.run(["bash", "-c", pre.replace("mode=build", "mode=review-only") + _oom_check_def()
                         + "\noom_check"], capture_output=True, text=True, timeout=30)

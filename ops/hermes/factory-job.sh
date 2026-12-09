@@ -5,6 +5,7 @@
 # factory-stall.env) -> this script, in its own session, so the Hermes 3600s cron kill no longer reaches it
 # (docs/runner-wrappers.md). JOB_LIMIT's watchdog still bounds the round.
 # Worktree: ~/code/factory-wt/<card> on branch card/<card> (created from $FACTORY_BASE, default main, or from a card Base: wip/timeout-split/* line; PRs still target $FACTORY_BASE).
+# A card whose Repo: line names another target in config/targets.yaml uses that target's repo, worktree dir, base, slug and test command (factory-155).
 export PATH="$HOME/.local/bin:/opt/homebrew/bin:$PATH" GIT_TERMINAL_PROMPT=0 GH_PROMPT_DISABLED=1  # factory-94: a dead credential fails fast (classified github-unavailable), never hangs the round on a prompt
 _d="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"  # Python/Git resolution: ops/lib/toolchain.sh (FACTORY_PYTHON, FACTORY_GIT).
 for _c in "$_d/../lib/toolchain.sh" "$_d/lib/toolchain.sh" "$_d/../ops/lib/toolchain.sh" \
@@ -28,16 +29,30 @@ if ! [[ "$card" =~ ^[a-zA-Z0-9_.-]+$ ]]; then echo "$0: invalid card name '$card
 CAPGATE=""; for _c in "$(dirname "${BASH_SOURCE[0]}")/factory-runtime-cap.py" "$HOME/.hermes/bin/factory-runtime-cap.py"; do [ -f "$_c" ] && { CAPGATE=$_c; break; }; done
 if [ -z "$CAPGATE" ] || ! "$PY" "$CAPGATE" "$T/$card.md" "$round"; then echo "$0: round cap gate refused $card r$round (gate=${CAPGATE:-missing})" >&2; exit 2; fi
 J="$HOME/.hermes/handoffs/jobs"; mkdir -p "$J"; S="$J/$card.r$round"; log="$S.log"
-# factory-120 target-repo guard (SETUP §9, docs/design/factory-design.md §3.9): this factory builds only this repo (worktrees from $R; the push guard checks gh api repos/jaingxyz/local-llm-software-factory by name).
+# factory-120 target-repo guard (SETUP §9, docs/design/factory-design.md §3.9; factory-155: docs/design/multi-repo-factory.md).
+# A card builds this repo ($R) unless its first "Repo:" line names another target listed in config/targets.yaml of the
+# installed checkout (FACTORY_TARGETS_CONFIG overrides the file, for tests). Resolved: GR (git repo the worktree comes
+# from), GH_REPO (slug for the private-visibility push guard and the PR), WT, FACTORY_BASE (fetch/start/PR base), TGT_TEST.
+# $R itself stays the installed factory checkout (PYTHONPATH, kanban, state) for every card. The resolver runs by path
+# from $R with -P (stdlib + yaml only), before the factory-64 exports. The push guard checks the resolved slug, and a
+# non-default target also needs the worktree's origin to be that slug (origin_is_target; never an upstream).
+GR="$R"; GH_REPO="jaingxyz/local-llm-software-factory"; TGT=""; TGT_TEST=""; TGT_SETUP=""
 rep(){ "$HOME/.hermes/bin/factory-report.sh" "$card" "$@"; }  # defined before the guard; the report goes to $log only once the exec below has run, so the guard appends to $log itself.
-if [ -f "$T/$card.md" ]; then  # first "Repo:" line; accepted: local-llm-software-factory or jaingxyz/local-llm-software-factory; no Repo: line => this repo. Anything else => needs-action before any worktree, engine, git or gh step.
+foreign_repo(){ echo "=== $(date) card=$card engine=$engine round=$round mode=$mode REPO MISMATCH: card targets '$_cfr' but $1" >>"$log" 2>&1
+  echo "aborted foreign-repo" > "$S.status"
+  rep needs-action "r$round engine=$engine foreign-repo: card targets '$_cfr' but $1; not built, pushed or PR'd (see $log)"; exit 0; }
+if [ -f "$T/$card.md" ]; then  # first "Repo:" line; local-llm-software-factory or jaingxyz/local-llm-software-factory or no Repo: line => this repo, exactly as before (no resolver call). Anything else is resolved; unlisted => needs-action before any worktree, engine, git or gh step.
   _cfr=$(grep -E '^Repo:[[:space:]]+[A-Za-z0-9_./-]+' "$T/$card.md" 2>/dev/null | head -1 | sed -E 's#^Repo:[[:space:]]+([A-Za-z0-9_./-]+).*#\1#')
   _cfr="${_cfr%.}"  # a trailing dot is sentence punctuation ("Repo: local-llm-software-factory. Data class: O.")
   if [ -n "$_cfr" ] && [ "$_cfr" != "local-llm-software-factory" ] && [ "$_cfr" != "jaingxyz/local-llm-software-factory" ]; then
-    echo "=== $(date) card=$card engine=$engine round=$round mode=$mode REPO MISMATCH: card targets '$_cfr' but this factory builds only 'local-llm-software-factory'" >>"$log" 2>&1
-    echo "aborted foreign-repo" > "$S.status"
-    rep needs-action "r$round engine=$engine foreign-repo: card targets '$_cfr' but this factory builds only 'local-llm-software-factory'; not built, pushed or PR'd (see $log)"
-    exit 0
+    _tgt=$("$PY" -P "$R/factory/targets.py" resolve "$_cfr" --card "$card" --config "${FACTORY_TARGETS_CONFIG:-$R/config/targets.yaml}" 2>/dev/null) || _tgt=""
+    [ -n "$_tgt" ] || foreign_repo "it is not a target listed in config/targets.yaml"
+    _tv(){ printf '%s\n' "$_tgt" | sed -n "s/^$1: //p" | head -1; }
+    if [ "$(_tv name)" != "local-llm-software-factory" ]; then
+      TGT=$(_tv name); GR=$(_tv path); GH_REPO=$(_tv gh); WT=$(_tv worktree_dir); FACTORY_BASE=$(_tv base); TGT_TEST=$(_tv test_command); TGT_SETUP=$(_tv setup_command)
+      [[ "$TGT" =~ ^[A-Za-z0-9_.-]+$ ]] && [[ "$GH_REPO" =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ ]] && [[ "$FACTORY_BASE" =~ ^[A-Za-z0-9_./-]+$ ]] && [[ "$GR" == /* ]] && [[ "$WT" == /* ]] && [ -n "$TGT_TEST" ] \
+        || foreign_repo "its config/targets.yaml entry is incomplete or invalid"
+    fi
   fi
 fi
 # factory-64 (docs/engine-scope.md): an engine writes $WT, so no job-side python may import code from it. With
@@ -57,7 +72,7 @@ kanban(){ (cd "$R" && FACTORY_DATA_ROOT="$R" $PY -m factory.kanban.claim_lane "$
 ovl(){ (cd "$R" && FACTORY_DATA_ROOT="$R" $PY -m factory.kanban.overlap "$@" --jobs-dir "$J" --tasks-dir "$T") || true; }
 OVL=""; (cd "$R" && FACTORY_DATA_ROOT="$R" $PY -m factory.kanban.overlap is-overlap --card "$card" --round "$round" --jobs-dir "$J" 2>/dev/null) && OVL=1
 # factory-78: auto-commit respects .gitignore (plain git add -A, never -f) and refuses while backup files are tracked; BAK_RE = tests/test_no_backup_files_tracked.py BACKUP_PATTERNS.
-BAK_RE='(\.bak([^a-zA-Z0-9][^/]*)?$|\.orig$|\.moved-[^/]*$)'; auto_commit(){ local bak; [ -n "$(git status --porcelain)" ] || return 0; bak=$(git ls-files | grep -E "$BAK_RE" | head -5 | tr '\n' ' '); if [ -n "$bak" ]; then echo "AUTO-COMMIT REFUSED: backup files tracked: $bak $(date)"; echo "failed backup files tracked engine=$engine" > "$S.status"; rep needs-action "r$round engine=$engine AUTO-COMMIT REFUSED: repo tracks backup files ($bak) - git rm --cached them (copies go to ~/.hermes/backups/); review skipped (see $log)"; exit 0; fi; git add -A && git commit -qm "$card r$round: uncommitted SDE changes (auto-commit by job)"; }
+BAK_RE='(\.bak([^a-zA-Z0-9][^/]*)?$|\.orig$|\.moved-[^/]*$)'; auto_commit(){ local bak; [ -n "$(git status --porcelain)" ] || return 0; bak=$(git ls-files | grep -E "$BAK_RE" | head -5 | tr '\n' ' '); if [ -n "$bak" ]; then echo "AUTO-COMMIT REFUSED: backup files tracked: $bak $(date)"; echo "failed backup files tracked engine=$engine" > "$S.status"; rep needs-action "r$round engine=$engine AUTO-COMMIT REFUSED: repo tracks backup files ($bak) - git rm --cached them (copies go to ~/.hermes/backups/); review skipped (see $log)"; exit 0; fi; git add -A -- . ':(exclude)PR_TITLE' ':(exclude)PR_BODY.md' ':(exclude,glob)state/stall/**' && { git diff --cached --quiet || git commit -qm "$card r$round: uncommitted SDE changes (auto-commit by job)"; }; }
 # factory-63 memgate defer (host hotfix 2026-11-02, docs/runner-wrappers.md): ~/.hermes/bin/factory-memgate.sh <engine>
 # (local hermes/strands need 12 GB free or 25 %, cloud engines 6 GB or 12 %; touch ~/.hermes/memgate.disabled to
 # turn it off). Low memory => re-check every MEMGATE_SLEEP s (60) up to MEMGATE_TRIES times (15); still low =>
@@ -72,6 +87,11 @@ if [ -x "$MEMGATE" ]; then _mg=0; until "$MEMGATE" "$engine"; do _mg=$((_mg+1))
 (cd "$R" && $PY -m factory.runner.memory_degrade gate --card "$card" --round "$round" --engine "$engine"); _mdg=$?
 if [ $_mdg -eq 6 ]; then echo "deferred: memory paused $(date)"; echo "deferred: memory paused" > "$S.status"; kanban end --status "deferred: memory paused" || true
   rep queued "r$round engine=$engine deferred: factory paused for low memory (not started; re-queued automatically when headroom returns)"; exit 0; fi
+# Hermes maintenance pause (docs/oom-guard.md): while a maintenance job holds the lock the round does not start; it is
+# recorded as pending and re-queued by the orchestrator tick once the lock is released (stale locks are ignored).
+(cd "$R" && $PY -m factory.maintenance.lock gate --card "$card" --round "$round" --engine "$engine"); _mtg=$?
+if [ $_mtg -eq 6 ]; then echo "deferred: Hermes maintenance $(date)"; echo "deferred: Hermes maintenance" > "$S.status"; kanban end --status "deferred: Hermes maintenance" || true
+  rep queued "r$round engine=$engine deferred: Hermes maintenance is running (not started; re-queued automatically when it ends)"; exit 0; fi
 # factory-61 (docs/kanban-control-plane.md): Hermes Kanban is the control plane, this job the execution plane.
 # With kanban_claim_lane on, `begin` claims the card's board task (ttl >= 3600s) or adopts the tick's claim
 # (FACTORY_KANBAN_TASK_ID) and registers this PID as worker_pid; the watchdog heartbeats; fin() writes back
@@ -97,16 +117,25 @@ rep started "r$round engine=$engine mode=$mode worktree=$WT${OVL:+ overlap=1}"
 # factory-43c (docs/oom-guard.md): a hermes/strands round whose engine output ends in an OOM crash queues
 # r+1 on the next healthy engine in CODER_FALLBACK_CHAIN (Claude stays reviewer); other local failures: no-op.
 FB_DONE=""; ME=$$
+# factory: a no-change fix round may continue to tests and review when the branch is ahead of base (engine rc 0, round > 1)
+# and either the previous review was not CHANGES REQUESTED, or a commit is in the card worktree that is newer than that review (e.g. a fix committed or fetched there from outside the factory; the job does not fetch the card branch itself).
+# No new commit since a CHANGES REQUESTED review still fails as an empty round. $1 = commits ahead of base.
+nochange_ok(){ [ "${erc:-1}" -eq 0 ] && [ "$round" -gt 1 ] && [ "${1:-0}" -gt 0 ] || return 1
+  local _prev="$J/$card.r$((round-1)).review.md" _ct _rt
+  if grep -qiE '^[*_ #]*VERDICT[*_ ]*:?[*_ ]*CHANGES REQUESTED' "$_prev" 2>/dev/null; then
+    _ct=$(git log -1 --format=%ct HEAD 2>/dev/null); _rt=$($PY -c 'import os,sys; print(int(os.path.getmtime(sys.argv[1])))' "$_prev" 2>/dev/null)
+    [ -n "$_ct" ] && [ -n "$_rt" ] && [ "$_ct" -gt "$_rt" ] || return 1
+  fi; return 0; }
 coder_fallback(){ case "$engine" in claude|agy|hermes|strands) ;; *) return 1;; esac; [ "$mode" = build ] && [ -z "$FB_DONE" ] || return 1; FB_DONE=1
-  (cd "$WT" 2>/dev/null || cd "$R"; $PY -m factory.runner.coder_fallback --card "$card" --round "$round" --engine "$engine" --status "$(cat "$S.status" 2>/dev/null)" --jobs-dir "$J" --tasks-dir "$T" --worktree "$WT" --calling-pid "$ME"); }
+  (cd "$WT" 2>/dev/null || cd "$R"; $PY -m factory.runner.coder_fallback --card "$card" --round "$round" --engine "$engine" --status "$(cat "$S.status" 2>/dev/null)" --jobs-dir "$J" --tasks-dir "$T" --worktree "$WT" --calling-pid "$ME" --flags-path "$R/config/factory-flags.yaml"); }
 # factory-50 (docs/engine-escalation.md): engine for the next fix round. After N failed local (hermes/strands)
 # rounds (escalate_after_one_round off => 2, on => 1) it is Claude by default (flag escalation_engine; agy is opt-in).
 # The reviewer stays claude. Kill switch / allowlist / class-P keep it local. rc 3 = card round cap reached; other errors => same engine.
-next_engine(){ local out rc; out=$(cd "$WT" 2>/dev/null || cd "$R"; $PY -m factory.runner.escalation_route --card "$card" --round "$round" --engine "$engine" --status "$(cat "$S.status" 2>/dev/null)" --jobs-dir "$J" --tasks-dir "$T" --worktree "$WT"); rc=$?
+next_engine(){ local out rc; out=$(cd "$WT" 2>/dev/null || cd "$R"; $PY -m factory.runner.escalation_route --card "$card" --round "$round" --engine "$engine" --status "$(cat "$S.status" 2>/dev/null)" --jobs-dir "$J" --tasks-dir "$T" --worktree "$WT" --flags-path "$R/config/factory-flags.yaml"); rc=$?
   [ $rc -eq 3 ] && return 3; [ $rc -eq 0 ] && [ -n "$out" ] && echo "$out" || echo "$engine"; }
 # factory-85 quota helpers (docs/engine-fallback.md "Claude quota window"): one shared state file $HERMES_HOME/state/engines/claude-quota.json.
 # quota_route <review|build|fix> <engine> prints the engine, "agy <until>" (only if escalation_engine is agy, class O, agy allowlisted) or "wait <until>" otherwise; errors => engine unchanged.
-quota_route(){ $PY -m factory.runner.engine_quota route --use "$1" --engine "$2" --card "$card" --round "$round" --tasks-dir "$T" --worktree "$WT" --log-decision 2>/dev/null || echo "$2"; }
+quota_route(){ $PY -m factory.runner.engine_quota route --use "$1" --engine "$2" --card "$card" --round "$round" --tasks-dir "$T" --worktree "$WT" --flags-path "$R/config/factory-flags.yaml" --log-decision 2>/dev/null || echo "$2"; }
 # quota_observe <output-file> <rc> <review|build> [marker]: after every claude -p call; usage-limit error => window (parsed reset, else +1h); success => cleared.
 quota_observe(){ $PY -m factory.runner.engine_quota observe --output "$1" --rc "$2" --kind "$3" ${4:+--after-marker "$4"} 2>/dev/null || true; }
 quota_rereview_enqueue(){ $PY -m factory.runner.engine_quota rereview enqueue --card "$card" --round "$round" --pr "${PRURL:-}" --until "${QUOTA_WINDOW:-}" 2>/dev/null || true; }
@@ -121,19 +150,19 @@ ERX=""; mark_engine_exit(){ [ "${1:-0}" -ne 0 ] || return 0; ERX="engine_rc=$1 "
 # engine's breaker and marks it unhealthy with a cooldown in state/engine_health.json. Runs at most once, never fails the job.
 # Local coders only. fin() passes --settle: after a watchdog kill the orphaned engine may flush its OOM line late.
 OOM_DONE=""; oom_check(){ [ -z "$OOM_DONE" ] || return 0; OOM_DONE=1; [ "$mode" = build ] || return 0
-  (cd "$WT" 2>/dev/null || cd "$R"; $PY -m factory.runner.oom_health --card "$card" --engine "$engine" --log "$log" "$@") || true; }
-LEARN_SD="${FACTORY_LEARN_STATE_DIR:-$R/state/learn}"; LEARN_OUTCOME=""; LEARN_RECORDED=""; learn(){ local ph=$1; shift; $PY -m factory.runner.hooks "$ph" --card "$card" --round "$round" --flags-path "$WT/config/factory-flags.yaml" --jobs-dir "$J" --tasks-dir "$T" --state-dir "$LEARN_SD" "$@" || true; }; learn_memory(){ local m; m=$(learn card-memory); [ -n "$m" ] || return 0; printf '%s\n\n(card memory: regenerated cache of this card'"'"'s past reviews; GitHub PR review comments are the source of truth)\n' "$m"; }  # factory-53a learning loop (docs/learning-loop.md "factory-job.sh Integration"): Card 23 hooks from $R; learning_loop off => they print nothing (prompts unchanged); never fail the round
+  (cd "$WT" 2>/dev/null || cd "$R"; $PY -m factory.runner.oom_health --card "$card" --engine "$engine" --log "$log" --flags-path "$R/config/factory-flags.yaml" "$@") || true; }
+LEARN_SD="${FACTORY_LEARN_STATE_DIR:-$R/state/learn}"; LEARN_OUTCOME=""; LEARN_RECORDED=""; learn(){ local ph=$1; shift; $PY -m factory.runner.hooks "$ph" --card "$card" --round "$round" --flags-path "$R/config/factory-flags.yaml" --jobs-dir "$J" --tasks-dir "$T" --state-dir "$LEARN_SD" "$@" || true; }; learn_memory(){ local m; m=$(learn card-memory); [ -n "$m" ] || return 0; printf '%s\n\n(card memory: regenerated cache of this card'"'"'s past reviews; GitHub PR review comments are the source of truth)\n' "$m"; }  # factory-53a learning loop (docs/learning-loop.md "factory-job.sh Integration"): Card 23 hooks from $R; learning_loop off => they print nothing (prompts unchanged); never fail the round
 learn_lessons(){ local j; j=$(learn advise); [ -n "$j" ] || return 0; printf '%s' "$j" | $PY -I -c 'import json,sys; a=json.load(sys.stdin); print("LEARN ADVISE engine=%s expected_rounds=%s fallback=%s lessons=%d (advisory; routing unchanged)" % (a.get("recommended_engine"), a.get("expected_rounds"), a.get("fallback"), len(a.get("lessons") or [])), file=sys.stderr); sys.stdout.write(a.get("prompt_addition") or "")' || true; }; learn_record(){ case "$(cat "$S.status" 2>/dev/null)" in "aborted stalled"|"aborted watchdog-timeout") LEARN_OUTCOME=${LEARN_OUTCOME:-stuck};; esac; [ -n "$LEARN_OUTCOME" ] && [ -z "$LEARN_RECORDED" ] || return 0; LEARN_RECORDED=1; echo "LEARN record-outcome outcome=$LEARN_OUTCOME (no-op unless learning_loop on) $(date)"; learn record-outcome >/dev/null; }  # learn-end: record-outcome once from fin() after APPROVE+green or a terminal stuck/needs-action; new lessons stay proposed
-# Abnormal-exit reporting: EXIT/TERM trap + watchdog that fires before the Hermes 3600s script timeout.
+# Abnormal-exit reporting: EXIT/TERM trap + watchdog that fires before the Hermes 3600s script timeout. factory-172: fin() runs `learn capture-lessons` each round end (no-op unless learning_loop and lesson_levels are on).
 fin(){ st=$(cat "$S.status" 2>/dev/null); case "$st" in "failed engine="*) false;; done*|aborted*|failed*) ;; *) false;; esac || { echo "ABNORMAL EXIT rc=$1 status=$st $(date)"; echo "aborted rc=$1 ($2)" > "$S.status"; rep failed "r$round engine=$engine aborted: $2 rc=$1 last_status=$st (see $log)"; }; [ -n "$WD" ] && kill "$WD" 2>/dev/null; [ -n "$WS" ] && kill "$WS" 2>/dev/null
-  case "$(cat "$S.status" 2>/dev/null)" in aborted*|failed*) oom_check --settle "${OOM_SETTLE_SECS:-8}"; coder_fallback;; esac; declare -F learn_record >/dev/null && learn_record; kanban end --status "$(cat "$S.status" 2>/dev/null)" --pr "${PRURL:-}" || true; rm -f "$S.reviewing"; declare -F ovl >/dev/null && ovl round-end --card "$card" --round "$round" --status "$(cat "$S.status" 2>/dev/null)"; telemetry_write; selftune_health; }
+  case "$(cat "$S.status" 2>/dev/null)" in aborted*|failed*) oom_check --settle "${OOM_SETTLE_SECS:-8}"; coder_fallback;; esac; declare -F learn >/dev/null && learn capture-lessons >/dev/null; declare -F learn_record >/dev/null && learn_record; kanban end --status "$(cat "$S.status" 2>/dev/null)" --pr "${PRURL:-}" || true; rm -f "$S.reviewing"; declare -F ovl >/dev/null && ovl round-end --card "$card" --round "$round" --status "$(cat "$S.status" 2>/dev/null)"; telemetry_write; selftune_health; }
 # factory-43h1 (docs/self-tuning.md): one schema-v1 row per round in $HERMES_HOME/state/round-telemetry.jsonl.
 # Called once at the end of fin() (every exit path); rc args are passed only when set; never fails the job.
 telemetry_write(){ (cd "$WT" 2>/dev/null || cd "$R"; $PY -m factory.runner.hooks round-telemetry --card "$card" --engine "$engine" --round "$round" ${erc:+--engine-rc "$erc"} ${trc:+--tests-rc "$trc"} ${tsecs:+--tests-s "$tsecs" --tests-mode "$tmode" --tests-log "$S.tests.log"} $([ -f "$S.overlap.json" ] && printf -- '--overlap-file %s' "$S.overlap.json") --verdict "${v:-NONE}" --wall-s "${SECONDS:-0}" --status "$(cat "$S.status" 2>/dev/null)" --tasks-dir "$T" --log "$log") || true; }
 # factory-68 (docs/self-tuning.md): auto-rollback. No-op unless self_tuning is live; a failed round of an engine
 # under a tuned cap, or a bad applied state, writes $HERMES_HOME/state/self-tuning.disabled (tuned caps off in every
 # worktree), drops the applied caps and reports. Never edits the worktree flags file; never fails the job.
-selftune_health(){ (cd "$WT" 2>/dev/null || cd "$R"; $PY -m factory.selftune.flip health --card "$card" --engine "$engine" --round "$round" ${erc:+--engine-rc "$erc"} --status "$(cat "$S.status" 2>/dev/null)" --flags-path "$WT/config/factory-flags.yaml") || true; }
+selftune_health(){ (cd "$WT" 2>/dev/null || cd "$R"; $PY -m factory.selftune.flip health --card "$card" --engine "$engine" --round "$round" ${erc:+--engine-rc "$erc"} --status "$(cat "$S.status" 2>/dev/null)" --flags-path "$R/config/factory-flags.yaml") || true; }
 # factory-43h2 (docs/self-tuning.md): background wired-memory peak sampler -> $S.wired.json (read-only vm_stat
 # every 5s, exits when the job PID is gone); started just before ENGINE START, killed in fin() like $WD.
 WS=""; rm -f "$S.wired.json"
@@ -154,7 +183,7 @@ PAUSED=0; T0=$(date +%s)
     kanban heartbeat --note "r$round engine=$engine elapsed=${ELAPSED}s${OVL:+ paused=${PAUSED}s} phase=$(cat "$S.phase" 2>/dev/null || echo post-engine)" || true
     # --- S0 Stall Check (stall_detection flag; exit 4 = stalled) ---
     if [ -f "$S.phase" ]; then
-      (cd "$WT" && $PY -m factory.runner.hooks stall-check --card "$card" --worktree "$WT" --jobs-dir "$J" --round "$round"); src=$?
+      (cd "$WT" && $PY -m factory.runner.hooks stall-check --card "$card" --worktree "$WT" --jobs-dir "$J" --round "$round" --flags-path "$R/config/factory-flags.yaml"); src=$?
       if [ $src -eq 4 ]; then
         echo "WATCHDOG stall detected exit 4 $(date)"; echo "aborted stalled" > "$S.status"
         rep needs-action "r$round engine=$engine STALLED (${FACTORY_STALL_MINUTES:-15}m without progress); worktree $WT (see $log)"
@@ -166,17 +195,23 @@ PAUSED=0; T0=$(date +%s)
   case "$st" in done*|aborted*) ;; *) echo "WATCHDOG timeout ${LIMIT}s $(date)"; echo "aborted watchdog-timeout" > "$S.status"; rep needs-action "r$round engine=$engine TIMEOUT after ${LIMIT}s (Hermes script limit 3600s); worktree $WT may hold uncommitted edits (see $log)"; pkill -TERM -P $ME; kill -TERM $ME;; esac
 ) & WD=$!
 [ -n "${OVL:-}" ] && ovl register --card "$card" --round "$round" --pid "$ME" --wd-pid "$WD" --worktree "$WT"
-FACTORY_BASE=${FACTORY_BASE:-main}; git -C "$R" fetch -q origin $FACTORY_BASE 2>/dev/null
+FACTORY_BASE=${FACTORY_BASE:-main}; git -C "$GR" fetch -q origin "$FACTORY_BASE" 2>/dev/null  # factory-155: GR/FACTORY_BASE are the card target's (default: $R, main)
 # Timeout-split children may set Base: wip/timeout-split/<parent>-rN so this worktree
-# starts from the saved parent WIP, not a clean main. PRs still target $FACTORY_BASE.
-START_REF=$($PY -m factory.runner.card_base --task "$T/$card.md" --repo "$R" --factory-base "$FACTORY_BASE" 2>/dev/null) || START_REF=""
+# starts from the saved parent WIP, not a clean main. PRs still target $FACTORY_BASE. A card branch that already exists (the split seeds it) is reused by factory.runner.branch_reuse, never reset.
+# A pre-created worktree is only reused as-is when the card already has rounds, unique
+# commits, or a dirty tree; an unused clean tree is reset to $START_REF (usually
+# origin/main) so the first round does not start on a stale parent WIP (see
+# factory.runner.worktree_refresh).
+START_REF=$($PY -m factory.runner.card_base --task "$T/$card.md" --repo "$GR" --factory-base "$FACTORY_BASE" 2>/dev/null) || START_REF=""
 [ -n "$START_REF" ] || START_REF="origin/$FACTORY_BASE"
 if [ "$START_REF" != "origin/$FACTORY_BASE" ]; then echo "WORKTREE BASE $START_REF (card Base: line; PRs still target $FACTORY_BASE) $(date)"; fi
-if [ ! -d "$WT" ]; then git -C "$R" worktree add -q -b "card/$card" "$WT" "$START_REF" || { echo "worktree failed" > "$S.status"; exit 1; }; fi
+if [ ! -d "$WT" ]; then $PY -m factory.runner.branch_reuse --repo "$GR" --card "$card" --worktree "$WT" --start-ref "$START_REF" || { echo "worktree failed" > "$S.status"; exit 1; }
+else $PY -m factory.runner.worktree_refresh --worktree "$WT" --start-ref "$START_REF" --jobs-dir "$J" --card "$card" --round "$round" || true; fi
 cd "$WT" || exit 1
 # factory-64 per-card engine scope (docs/engine-scope.md): FACTORY_WORKTREE (from the wrapper) must equal $WT;
 # claude/strands/hermes then start only via scope_launch (cwd locked to $WT, Seatbelt profile, claude --settings).
-if [ -n "${FACTORY_WORKTREE:-}" ] && [ "$FACTORY_WORKTREE" != "$WT" ]; then
+# factory-155: a listed non-default target also accepts the flat ~/code/factory-wt/<card> path the cron wrappers still export.
+if [ -n "${FACTORY_WORKTREE:-}" ] && [ "$FACTORY_WORKTREE" != "$WT" ] && { [ -z "$TGT" ] || [ "$FACTORY_WORKTREE" != "$HOME/code/factory-wt/$card" ]; }; then
   echo "SCOPEDENIED: FACTORY_WORKTREE=$FACTORY_WORKTREE does not match worktree $WT $(date)"; echo "aborted scope-denied" > "$S.status"
   rep needs-action "r$round engine=$engine scope-denied: FACTORY_WORKTREE mismatch (see $log)"; exit 2
 fi
@@ -184,34 +219,49 @@ export FACTORY_WORKTREE="$WT"
 # Launcher module from the installed checkout $R first (an engine can't edit it), else this branch; a branch cut
 # before factory-64 with an old $R has neither => legacy launch, logged (rollout only, never silent). exec: the
 # watchdog's pkill -P reaches the launcher, which forwards TERM/INT/HUP to the engine.
-SCOPE_ROOT=""; for _c in "$R" "$WT"; do [ -f "$_c/factory/runner/scope.py" ] && { SCOPE_ROOT=$_c; break; }; done
+SCOPE_ROOT=""; for _c in "$R" "$WT"; do [ -f "$_c/factory/runner/scope.py" ] && { SCOPE_ROOT=$_c; break; }; done; SCOPE_TGT=(); [ -n "$TGT" ] && SCOPE_TGT=(--target "$TGT" --git-repo "$GR")  # factory-155: a listed non-default target's name (nested canonical worktree) and checkout (the .git it commits through); empty for this repo => launches unchanged
 # Job steps that run engine-written code (pytest, docs drift, the reviewer's pytest) run under the no-network
 # "job" profile via scope.py exec (stdlib-only, run by path; PYTHONSAFEPATH: nothing is imported from the cwd).
-scoped_step(){ local step=$1; shift; if [ -n "$SCOPE_ROOT" ]; then "$PY" -P "$SCOPE_ROOT/factory/runner/scope.py" exec --card "$card" --round "$round" --step "$step" --worktree "$WT" --jobs-dir "$J" --repo "$R" --python "$PY" --log "$log" -- "$@"
+scoped_step(){ local step=$1; shift; if [ -n "$SCOPE_ROOT" ]; then "$PY" -P "$SCOPE_ROOT/factory/runner/scope.py" exec --card "$card" --round "$round" --step "$step" --worktree "$WT" --jobs-dir "$J" --repo "$R" ${SCOPE_TGT[@]+"${SCOPE_TGT[@]}"} --python "$PY" --log "$log" -- "$@"
   else echo "SCOPE UNAVAILABLE: $step step unsandboxed $(date)" >>"$log"; env PYTHONPATH="${FACTORY_PYTHONPATH_ORIG:-}" PYTHONSAFEPATH= "$@"; fi; }
-scope_launch(){ local _cwd="$PWD"; (cd "$SCOPE_ROOT" && PYTHONPATH="$SCOPE_ROOT" exec $PY -m factory.runner.scope run --card "$card" --round "$round" --engine "$engine" --prompt-file "$P" --python "$PY" --jobs-dir "$J" --repo "$R" --worktree "$WT" --cwd "$_cwd"); }
+scope_launch(){ local _cwd="$PWD"; (cd "$SCOPE_ROOT" && PYTHONPATH="$SCOPE_ROOT" exec $PY -m factory.runner.scope run --card "$card" --round "$round" --engine "$engine" --prompt-file "$P" --python "$PY" --jobs-dir "$J" --repo "$R" ${SCOPE_TGT[@]+"${SCOPE_TGT[@]}"} --worktree "$WT" --cwd "$_cwd"); }
 # Builder token-file fallback (the maintainer-approved 2026-11-22; host hotfix ported to the repo 2026-11-23). Background
 # jobs cannot refresh the keychain OAuth session, so a Claude build that exits non-zero with an auth error after
 # the last ENGINE START is retried once with the saved factory token file (the same file the Claude reviewer falls back to).
-# The token only ever goes into the child's environment (scope.py keeps CLAUDE_CODE_OAUTH_TOKEN for claude); it is
-# never echoed, logged or written anywhere.
+# Host switch: FACTORY_CLAUDE_AUTH=tokenfile (typically in ~/.hermes/config/factory-stall.env) uses the token file
+# first when it is non-empty, and retries once with native login only if that call fails with an auth error.
+# Unset or any other value keeps the original native-first order. The token only ever goes into the child's
+# environment (scope.py keeps CLAUDE_CODE_OAUTH_TOKEN for claude); it is never echoed, logged or written anywhere.
 CLAUDE_TOKEN_FILE="${FACTORY_CLAUDE_TOKEN_FILE:-$HOME/.hermes/secrets/claude-token}"
-claude_build_needs_tokenfile(){ [ "${engine:-}" = claude ] && [ "${erc:-0}" -ne 0 ] && grep -q "[^[:space:]]" "$CLAUDE_TOKEN_FILE" 2>/dev/null || return 1
+claude_tokenfile_present(){ grep -q "[^[:space:]]" "$CLAUDE_TOKEN_FILE" 2>/dev/null; }
+claude_auth_tokenfile_first(){ [ "${FACTORY_CLAUDE_AUTH:-}" = tokenfile ] && claude_tokenfile_present; }
+claude_build_auth_failed(){ [ "${engine:-}" = claude ] && [ "${erc:-0}" -ne 0 ] || return 1
   awk '/^ENGINE START engine=claude/{b="";f=1} f{b=b $0 "\n"} END{printf "%s", b}' "$log" 2>/dev/null \
-    | grep -qiE 'oauth token (has )?expired|not logged in|invalid api key|please run /login|failed to authenticate|authentication_error' || return 1
+    | grep -qiE 'oauth token (has )?expired|not logged in|invalid api key|please run /login|failed to authenticate|authentication_error' || return 1; }
+claude_build_needs_tokenfile(){ claude_build_auth_failed && claude_tokenfile_present || return 1
   echo "BUILDER FALLBACK: claude native auth failed; retrying once with the saved token file $(date)"; }
+claude_build_needs_native(){ claude_build_auth_failed || return 1
+  echo "BUILDER FALLBACK: token file auth failed; retrying once with native login $(date)"; }
 claude_tokenfile_run(){ CLAUDE_CODE_OAUTH_TOKEN="$(tr -d '[:space:]' < "$CLAUDE_TOKEN_FILE")" "$@"; }
+target_setup(){ [ -n "$TGT" ] || return 0; $PY -m factory.runner.target_setup --worktree "$WT" --target "$TGT" --setup-command "$TGT_SETUP" --log "$S.setup.log" --cache "${FACTORY_NPM_CACHE:-$HOME/.hermes/npm-cache}" ${1:+--force}; }  # deps for a target worktree (see the call before tests; any argument forces a reinstall)
 base=${BASE:-$(git -C "$WT" merge-base HEAD origin/$FACTORY_BASE)}
 if [ "$mode" = build ]; then
+  target_setup  # target_setup pre-engine: install deps before the builder starts (failure is logged, the round continues; the pre-test call retries and fails the tests)
   P="$J/$card.r$round.prompt"; LMEM=$(learn_memory); LLES=$(learn_lessons); SREM=$($PY -m factory.runner.scope_reminder --worktree "$WT" --card "$card" --round "$round" --jobs-dir "$J" 2>>"$log") || SREM=""  # factory-53a: memory prepended, approved lessons appended (both empty while learning_loop is off); SREM: always-on scope reminder at the top and bottom, stronger after a round with many sandbox denials (docs/engine-scope.md)
   LSKILL=$($PY -m factory.runner.factory_skill_prompt --repo "$R" 2>/dev/null) || LSKILL=""
-  # factory skills (docs/design/skills-hub-and-spoke.md): the always-on hub plus up to 2 spokes that Hermes picks for this card (record: $J/$card.r$round.skills.json); rules are the fallback. Paths the card names (and, on fix rounds, $base...HEAD) add path-picked spokes. Never fails the round.
-  SKB=$($PY -m factory.runner.skill_packs builder --card "$card" --round "$round" --task-file "$T/$card.md" --jobs-dir "$J" --repo "$R" --worktree "$WT" --base "$base" --engine "$engine" 2>>"$log") || SKB=""
-  { [ -n "$SREM" ] && { echo "$SREM"; echo; }; [ -n "$LMEM" ] && { echo "$LMEM"; echo; }; cat "$T/$card.md"; echo; [ -n "$LSKILL" ] && { echo "$LSKILL"; echo; }; [ -n "$SKB" ] && { echo "$SKB"; echo; }; echo "You are working in the git worktree $WT (branch card/$card). Run tests with: PYTHONDONTWRITEBYTECODE=1 $PY -m pytest -q -p no:cacheprovider tests . Commit your work on this branch with clear messages (git add/commit only; never push, never switch branches, never edit files outside this worktree, never touch ~/.hermes/config.yaml). Design-impact rule (factory-97): update the affected docs under docs/design/ in this branch, and update the Current plan section in docs/design/factory-design-consolidated.md (move the finished item to Done or add a Done line; python -m factory.docs.cli plan-update --item '...' can do that), or, if the change truly has no design impact, put one line in a commit message: Design impact: none — <reason>. If you update other design docs but not the Current plan, put one line: Plan update: none — <reason> (factory-merge-pr.sh refuses the PR otherwise). PR description: also write two untracked files in the worktree root (never commit them): PR_TITLE (one descriptive line) and PR_BODY.md (standalone prose: what changed and why, how it works, tests run, risks; no card numbers, no local paths, no engine or round details; last line exactly <!-- factory-card: $card -->). The job checks them with python -m factory.pr_description check and otherwise uses a template.";
+  # factory skills (docs/design/skills-hub-and-spoke.md): factory-171 full set (config full_set: on) = the hub plus every installed spoke, for this repo and every target (record: $J/$card.r$round.skills.json); with full_set: off, the hub plus up to 2 spokes Hermes picks (rules fallback, path picks). Never fails the round.
+  SKB=$($PY -m factory.runner.skill_packs builder --card "$card" --round "$round" --task-file "$T/$card.md" --jobs-dir "$J" --repo "$R" --worktree "$WT" --base "$base" --engine "$engine" --local-factory "$([ -n "$LSKILL" ] && echo yes || echo no)" 2>>"$log") || SKB=""
+  # factory-171 skills check: logs the loaded names, or "skills check FAILED (builder): ..." when the expected full set was not loaded (never claims skills that are not in the prompt).
+  $PY -m factory.runner.skill_packs check --of builder --card "$card" --round "$round" --jobs-dir "$J" >>"$log" 2>&1 || true
+  { [ -n "$SREM" ] && { echo "$SREM"; echo; }; [ -n "$LMEM" ] && { echo "$LMEM"; echo; }; cat "$T/$card.md"; echo; [ -n "$LSKILL" ] && { echo "$LSKILL"; echo; }; [ -n "$SKB" ] && { echo "$SKB"; echo; }; echo "You are working in the git worktree $WT (branch card/$card). Run tests with: PYTHONDONTWRITEBYTECODE=1 $PY -m pytest -q -p no:cacheprovider tests . Commit your work on this branch with clear messages (git add/commit only; never push, never switch branches, never edit files outside this worktree, never touch ~/.hermes/config.yaml). Design-impact rule (factory-97): update the affected docs under docs/design/ in this branch, and update the Current plan section in docs/design/factory-design-consolidated.md (move the finished item to Done or add a Done line; python -m factory.docs.cli plan-update --item '...' can do that), or, if the change truly has no design impact, put one line in a commit message: Design impact: none — <reason>. If you update other design docs but not the Current plan, put one line: Plan update: none — <reason> (factory-merge-pr.sh refuses the PR otherwise). PR description: also write two untracked files in the worktree root (never commit them): PR_TITLE (one descriptive line) and PR_BODY.md (standalone prose: what changed and why, how it works, tests run, risks; no card numbers, no local paths, no engine or round details; last line exactly <!-- factory-card: $card -->). The job checks them with python -m factory.pr_description check and otherwise uses a template.${TGT:+ Target repo $TGT: do not install dependencies (no npm ci/npm install/pip install): the engine sandbox has no network. After you finish, the job installs dependencies outside the sandbox and runs the test step. If the branch already holds the right change, make no commit; the job then re-tests and reviews the existing commits.}";
     [ -f "$J/$card.r$round.note" ] && { echo; cat "$J/$card.r$round.note"; }
     if [ $round -gt 1 ]; then echo; echo "This is fix round $round. Address every BLOCKING/MAJOR finding (and cheap MINORs) of the Claude review below, add tests as needed, commit."; echo '--- REVIEW ---'; cat "$J/$card.r$((round-1)).review.md"; fi; [ -n "$LLES" ] && { echo; echo "$LLES"; }; [ -n "$SREM" ] && { echo; echo "$SREM"; }; } > "$P"
   # --- S0 Preflight: kill switch, cardsize advisory, class-P refusal (docs/s0-runner-integration.md) ---
-  pf_out=$($PY -m factory.runner.hooks preflight --card "$card" --worktree "$WT" --engine "$engine" --round "$round")
+  # A target-repo worktree (e.g. plumerize) has no config/ of its own; FACTORY_DATA_ROOT="$WT" would make the kill-switch and
+  # class-P checks read missing files and fail closed (route=local), silently turning a Claude round into a Hermes one.
+  # Read the factory's own config from $R for every card (target-repo and factory cards alike).
+  pf_root="$R"  # factory settings (kill switch, class-P repos.yaml) always from the factory checkout, for every card
+  pf_out=$(FACTORY_DATA_ROOT="$pf_root" $PY -m factory.runner.hooks preflight --card "$card" --worktree "$WT" --engine "$engine" --round "$round")
   pf_rc=$?
   echo "$pf_out"
   if [ $pf_rc -eq 3 ]; then
@@ -227,21 +277,21 @@ if [ "$mode" = build ]; then
   # factory-43f (docs/oom-guard.md): decider shadow. Flag decider: shadow => probe headroom, ask decide()
   # (headroom is an input) and append a row to $WT/state/shadow-decisions.jsonl; off => no-op; on => refused
   # (rc 2, logged). Never changes $engine: the rc is only logged. 48b bandit hook: --learn-state-dir => $R/state/learn.
-  $PY -m factory.runner.decider_shadow --card "$card" --engine "$engine" --flags-path "$WT/config/factory-flags.yaml" --tasks-dir "$T" --prompt-file "$P" --learn-state-dir "${FACTORY_LEARN_STATE_DIR:-$R/state/learn}" || echo "DECIDER SHADOW rc=$? (routing unchanged) $(date)"
+  $PY -m factory.runner.decider_shadow --card "$card" --engine "$engine" --flags-path "$R/config/factory-flags.yaml" --tasks-dir "$T" --prompt-file "$P" --state-dir "$WT/state" --learn-state-dir "${FACTORY_LEARN_STATE_DIR:-$R/state/learn}" || echo "DECIDER SHADOW rc=$? (routing unchanged) $(date)"
   # factory-43h4 (docs/self-tuning.md): self-tuning shadow. Flag self_tuning: shadow => learn per-engine caps from
   # $HERMES_HOME/state/round-telemetry.jsonl, append a row to $HERMES_HOME/state/self-tuning-shadow.jsonl and
   # refresh the digest section; off (default) => no-op. Never changes $engine.
-  $PY -m factory.selftune --card "$card" --engine "$engine" --flags-path "$WT/config/factory-flags.yaml" || echo "SELFTUNE SHADOW rc=$? (routing unchanged) $(date)"
+  $PY -m factory.selftune --card "$card" --engine "$engine" --flags-path "$R/config/factory-flags.yaml" || echo "SELFTUNE SHADOW rc=$? (routing unchanged) $(date)"
   # factory-49: self_tuning: on => the line above also applies the safe learned caps (audit in
   # $HERMES_HOME/state/self-tuning-apply-audit.jsonl); export the tuned cap for this round only. Prints nothing
   # unless the flag is on now, so self_tuning: shadow is an instant rollback to the static caps.
-  stc=$($PY -m factory.selftune caps --engine "$engine" --flags-path "$WT/config/factory-flags.yaml" 2>/dev/null) || stc=""; case "$stc" in STRANDS_TOKEN_CAP=*[!0-9]*|STRANDS_TOKEN_CAP=) ;; STRANDS_TOKEN_CAP=[0-9]*) export "$stc"; echo "SELFTUNE APPLY engine=$engine $stc $(date)";; esac
+  stc=$($PY -m factory.selftune caps --engine "$engine" --flags-path "$R/config/factory-flags.yaml" 2>/dev/null) || stc=""; case "$stc" in STRANDS_TOKEN_CAP=*[!0-9]*|STRANDS_TOKEN_CAP=) ;; STRANDS_TOKEN_CAP=[0-9]*) export "$stc"; echo "SELFTUNE APPLY engine=$engine $stc $(date)";; esac
   # factory-43e (docs/oom-guard.md): a hermes/strands round first checks memory/context headroom on :8000
   # (flag preflight_headroom, default off => rc 0, no probes). rc 5 = still insufficient after the bounded wait
   # (HEADROOM_WAIT_SEC): the engine is not started, the round is `aborted preflight-headroom` and coder_fallback
   # queues r+1 on the next usable engine (43c path). Any other rc proceeds.
   case "$engine" in hermes|strands)
-    $PY -m factory.runner.preflight_headroom --card "$card" --engine "$engine" --prompt-file "$P"; hrc=$?
+    $PY -m factory.runner.preflight_headroom --card "$card" --engine "$engine" --prompt-file "$P" --flags-path "$R/config/factory-flags.yaml"; hrc=$?
     if [ $hrc -eq 5 ]; then
       echo "PREFLIGHT HEADROOM INSUFFICIENT engine=$engine; engine not started $(date)"
       echo "aborted preflight-headroom" > "$S.status"; OOM_DONE=1
@@ -284,18 +334,37 @@ if [ "$mode" = build ]; then
     fi
   elif [ -n "$SCOPE_ROOT" ]; then
     # factory-64: claude/strands/hermes locked to $WT; refusals => SCOPEDENIED lines here + a card report.
-    scope_launch; erc=$?
+    if [ "$engine" = claude ] && claude_auth_tokenfile_first; then
+      echo "BUILDER AUTH: token file first (FACTORY_CLAUDE_AUTH=tokenfile) $(date)"
+      claude_tokenfile_run scope_launch; erc=$?
+    else
+      scope_launch; erc=$?
+    fi
     grep -F "SCOPE DONE factory-scope:$card:r$round " "$log" | grep -q ' alerts=[1-9]' && rep needs-action "r$round engine=$engine out-of-scope action(s) refused (SCOPEDENIED lines in $log; report in ~/.hermes/handoffs/reports/)"
     grep -qF "SCOPEDENIED: factory-scope:$card:r$round engine=$engine launch-refused" "$log" && rep needs-action "r$round engine=$engine scope launch refused (see $log)"
   else
     echo "SCOPE UNAVAILABLE: factory/runner/scope.py in neither $R nor $WT; legacy launch $(date)"
     rep needs-action "r$round engine=$engine factory-64 scope launcher missing; legacy (unscoped) launch (see $log)"
-    if [ "$engine" = claude ]; then claude -p "$(cat "$P")" --dangerously-skip-permissions --add-dir "$J" --output-format json > "$S.claude.json"; erc=$?; { $PY -m factory.metrics.cloud_usage claude --json "$S.claude.json" --text-out "$S.claude-build.out" --card "${card:-}" --round "${round:-}" --role builder >/dev/null 2>&1 && cat "$S.claude-build.out"; } || cat "$S.claude.json"  # factory-92: per-round usage row (docs/token-ledger.md)
+    if [ "$engine" = claude ]; then
+      if claude_auth_tokenfile_first; then
+        echo "BUILDER AUTH: token file first (FACTORY_CLAUDE_AUTH=tokenfile) $(date)"
+        claude_tokenfile_run claude -p "$(cat "$P")" --dangerously-skip-permissions --add-dir "$J" --output-format json > "$S.claude.json"; erc=$?
+      else
+        claude -p "$(cat "$P")" --dangerously-skip-permissions --add-dir "$J" --output-format json > "$S.claude.json"; erc=$?
+      fi
+      { $PY -m factory.metrics.cloud_usage claude --json "$S.claude.json" --text-out "$S.claude-build.out" --card "${card:-}" --round "${round:-}" --role builder >/dev/null 2>&1 && cat "$S.claude-build.out"; } || cat "$S.claude.json"  # factory-92: per-round usage row (docs/token-ledger.md)
     elif [ "$engine" = strands ]; then (cd "$WT" && $PY -P "$WT/factory/engine/strands_session.py" "$WT" "$P"); erc=$?
-    else if [ -f "$R/factory/runner/hermes_builder.py" ]; then (cd "$WT" && PYTHONSAFEPATH=1 PYTHONPATH="$R" $PY -m factory.runner.scope hermes --card "$card" --round "$round" --prompt-file "$P" --python "$PY" --jobs-dir "$J" --repo "$R" --worktree "$WT"); else hermes chat --query-file "$P" --oneshot --yolo --max-turns 120 --run-budget 2700 --in "$WT"; fi; erc=$?; fi  # factory-90: builder profile + resume from the installed checkout (docs/s2-coding-engine.md); old command if absent
+    else if [ -f "$R/factory/runner/hermes_builder.py" ]; then (cd "$WT" && PYTHONSAFEPATH=1 PYTHONPATH="$R" $PY -m factory.runner.scope hermes --card "$card" --round "$round" --prompt-file "$P" --python "$PY" --jobs-dir "$J" --repo "$R" ${SCOPE_TGT[@]+"${SCOPE_TGT[@]}"} --worktree "$WT"); else hermes chat --query-file "$P" --oneshot --yolo --max-turns 120 --run-budget "${FACTORY_RUN_BUDGET:-2700}" --in "$WT"; fi; erc=$?; fi  # factory-90: builder profile + resume from the installed checkout (docs/s2-coding-engine.md); old command if absent
   fi
   # builder token-file fallback (see claude_build_needs_tokenfile): one retry on a Claude auth failure.
-  if claude_build_needs_tokenfile; then
+  # When FACTORY_CLAUDE_AUTH=tokenfile and the token file is present, the first launch already used the
+  # token file; retry once with native login if that failed with an auth error.
+  if claude_auth_tokenfile_first; then
+    if claude_build_needs_native; then
+      if [ -n "$SCOPE_ROOT" ]; then scope_launch; erc=$?
+      else claude -p "$(cat "$P")" --dangerously-skip-permissions --add-dir "$J"; erc=$?; fi
+    fi
+  elif claude_build_needs_tokenfile; then
     if [ -n "$SCOPE_ROOT" ]; then claude_tokenfile_run scope_launch; erc=$?
     else claude_tokenfile_run claude -p "$(cat "$P")" --dangerously-skip-permissions --add-dir "$J"; erc=$?; fi
   fi
@@ -318,7 +387,7 @@ if [ "$mode" = build ]; then
       fi
     fi;;
   esac
-  if [ "$(git rev-parse HEAD)" = "$h0" ] && [ "$(git status --porcelain; git diff HEAD | shasum)" = "$d0" ]; then
+  _ahead=$(git rev-list --count "$base..HEAD" 2>/dev/null || echo 0); if [ "$(git rev-parse HEAD)" = "$h0" ] && [ "$(git status --porcelain; git diff HEAD | shasum)" = "$d0" ] && ! { nochange_ok "${_ahead:-0}" && echo "NO-CHANGE ROUND: engine made no change but card/$card already has $_ahead commit(s) ahead of base; continuing to setup, tests, review, push and merge gate $(date)"; }; then  # factory: a clean no-change fix round on an already-built branch re-tests it instead of failing empty
     echo "EMPTY ROUND: no new commits and no worktree change (engine rc=$erc) $(date)"; echo "failed empty round engine=$engine rc=$erc" > "$S.status"
     coder_fallback || rep needs-action "r$round engine=$engine EMPTY ROUND (no commits, no edits; rc=$erc) - review skipped, no next round queued (see $log)"
     [ -z "${OVL:-}" ] && declare -F ovl >/dev/null && ovl review-done --card "$card" --round "$round" --verdict EMPTY; exit 0
@@ -332,15 +401,41 @@ fi
 # suite or any mapper error => the full suite. The merge gate (factory-merge-pr.sh) always runs the full suite.
 # factory-84 safe point: a paused overlap round waits here (worktree untouched) before its test step.
 [ -n "${OVL:-}" ] && ovl wait-resume --card "$card" --round "$round"
-TSEL="$S.tests.affected"; tsel=$(cd "$WT" && $PY -m factory.runner.test_batching select --worktree "$WT" --base "$base" --list-out "$TSEL" 2>>"$log") || tsel=""
+# factory-155: a non-default target runs its own test_command from config/targets.yaml (full mode, same sandboxed step).
+TSEL="$S.tests.affected"; tsel=""; [ -z "$TGT" ] && { tsel=$(cd "$WT" && $PY -m factory.runner.test_batching select --worktree "$WT" --base "$base" --list-out "$TSEL" 2>>"$log") || tsel=""; }
 TARGETS=(tests); tmode=full; case "$tsel" in affected\ *) [ -s "$TSEL" ] && { tmode=affected; TARGETS=(); while IFS= read -r _t; do TARGETS+=("$_t"); done < "$TSEL"; };; esac
 [ "$tmode" = full ] && rm -f "$TSEL"; tt0=$SECONDS
+# Target dependency install (factory.runner.target_setup; e.g. npm ci for Plumerize). It runs UNSANDBOXED because the
+# sandboxed steps (engine and tests) have no network and cannot read the npm cache under $HOME.
+# Two calls per build round:
+#   1. before the engine (target_setup pre-engine, above): the builder needs node_modules to run the target tests;
+#      without it a round churns on "cannot run tests" until the watchdog kills it (factory-184-plum-job-runner-a r2).
+#      A failure here is logged to $S.setup.log and the round continues.
+#   2. here, before the test step: forced (npm ci wipes node_modules), so nothing the engine did inside node_modules reaches
+#      the tests. Call 1 skips a repeat install only when the npm lockfile stamp node_modules/.factory-setup-stamp matches.
+# Command: the target's setup_command from config/targets.yaml, else `npm ci --ignore-scripts` detected from
+# package-lock.json (pnpm/yarn lockfiles are logged as NOT installed, never silently skipped).
+# Guards (review of PR #293): refuses a worktree .npmrc or a lockfile whose "resolved" URLs are not
+# https://registry.npmjs.org/ (engine-written files could otherwise steer an unsandboxed npm); pins registry and git
+# via env; 10-minute timeout. A refused or failed setup here makes the test step fail (trc below), so stale
+# node_modules cannot pass. Nothing is deleted. The factory repo itself ($TGT empty) uses the shared venv and is unchanged.
+# Outcomes (all in $S.setup.log and the job log, prefixed "TARGET SETUP <target>"): rc=0 installed, up to date,
+# skipped (no command and no supported lockfile), refused (guard), failed rc=N. The merge gate and pre-merge test
+# worktrees are fresh trees; their test_command installs for itself and is not affected by this step.
+# Rollback: restore the previous factory-job.sh (the install then runs only before tests, as before).
+target_setup force; _setup_rc=$?
+if [ -n "$TGT" ]; then { echo "=== TESTS $(date) mode=$tmode (target $TGT test_command)"; scoped_step tests /bin/bash -c "$TGT_TEST"; } > "$S.tests.log" 2>&1; trc=$?
+if [ -n "$TGT" ] && [ "${_setup_rc:-0}" -ne 0 ]; then { echo "=== TARGET SETUP failed rc=$_setup_rc; tests counted as failed"; cat "$S.setup.log"; } >> "$S.tests.log"; [ $trc -eq 0 ] && trc=$_setup_rc; fi
+else
 { echo "=== TESTS $(date) mode=$tmode (${tsel:-full unsure: mapper unavailable})"; scoped_step tests env PYTHONDONTWRITEBYTECODE=1 "$PY" -m pytest -q -p no:cacheprovider "${TARGETS[@]}"; } > "$S.tests.log" 2>&1; trc=$?
+fi
 tsecs=$((SECONDS - tt0))
 echo "TESTS rc=$trc mode=$tmode ${tsecs}s $(tail -1 "$S.tests.log")"
 rep tests "r$round rc=$trc mode=$tmode ${tsecs}s $(tail -1 "$S.tests.log")"
 # --- Docs↔code drift gate (factory-55b): fail closed on material drift ---
-scoped_step docs env PYTHONDONTWRITEBYTECODE=1 "$PY" -m factory.docs.cli check >"$S.docs-drift.log" 2>&1; drc=$?
+# factory-155: the drift gate checks this factory's docs, so a non-default target skips it (logged).
+if [ -n "$TGT" ]; then echo "DOCS DRIFT skipped: target repo $TGT" >"$S.docs-drift.log"; drc=0
+else scoped_step docs env PYTHONDONTWRITEBYTECODE=1 "$PY" -m factory.docs.cli check >"$S.docs-drift.log" 2>&1; drc=$?; fi
 grep -E "^SCOPE DONE factory-scope:$card:r$round:(tests|docs) " "$log" | grep -q ' alerts=[1-9]' && rep needs-action "r$round tests/docs step: out-of-scope action(s) refused (SCOPEDENIED lines in $log)"
 if [ $drc -ne 0 ]; then
   echo "DOCS DRIFT FAILED (rc=$drc): $(tail -1 "$S.docs-drift.log")" >&2
@@ -350,13 +445,15 @@ if [ $drc -ne 0 ]; then
 fi
 # --- GitHub PR flow (2026-10-25): push card branch, open/reuse PR vs $FACTORY_BASE (existing PRs on another base are retargeted), review PR diff ---
 PRURL=""; PRD="$S.pr.diff"; REVSRC="git diff $base..HEAD and git log $base..HEAD"; GHE="$S.gh.err"; : > "$GHE"; ghu(){ $PY -m factory.publish job-fail --card "$card" --round "$round" --stage "$1" --err-file "$GHE" --jobs-dir "$J" >> "$log" 2>&1; }  # factory-94: GitHub outage => pending-publish marker + one ping per outage, no per-card needs-action, local review
+origin_is_target(){ case "$(git remote get-url origin 2>/dev/null)" in *[:/]"$GH_REPO"|*[:/]"$GH_REPO".git) return 0;; esac; return 1; }
 if [ $trc -eq 0 ]; then
-  vis=$(gh api repos/jaingxyz/local-llm-software-factory --jq .visibility 2>"$GHE")
-  if [ "$vis" != private ]; then [ -z "$vis" ] && ghu visibility || rep needs-action "r$round repo visibility='$vis' (not private/unknown) - NOT pushing card/$card"
+  vis=$(gh api "repos/$GH_REPO" --jq .visibility 2>"$GHE")
+  if [ "$vis" != private ]; then [ -z "$vis" ] && ghu visibility || rep needs-action "r$round repo $GH_REPO visibility='$vis' (not private/unknown) - NOT pushing card/$card"
+  elif [ -n "$TGT" ] && ! origin_is_target; then rep needs-action "r$round origin remote of the $TGT worktree is not $GH_REPO - NOT pushing card/$card"
   elif git push -q origin "card/$card:refs/heads/card/$card" 2>"$GHE"; then
-    PRURL=$(gh pr list --head "card/$card" --state open --json url --jq '.[0].url' 2>"$GHE")
+    PRURL=$(gh pr list --repo "$GH_REPO" --head "card/$card" --state open --json url --jq '.[0].url' 2>"$GHE")
     if [ -n "$PRURL" ] && [ "$(gh pr view "$PRURL" --json baseRefName --jq .baseRefName 2>/dev/null)" != "$FACTORY_BASE" ]; then gh pr edit "$PRURL" --base "$FACTORY_BASE" >/dev/null 2>&1 || rep needs-action "r$round could not retarget $PRURL to $FACTORY_BASE"; fi
-    $PY -m factory.pr_description prepare --card "$card" --spec-file "$T/$card.md" --worktree "$WT" --base "$base" --tests-log "$S.tests.log" --out-prefix "$S.pr" --pr-url "$PRURL" >> "$log" 2>&1; [ -z "$PRURL" ] && PRURL=$(gh pr create --base "$FACTORY_BASE" --head "card/$card" --title "$(head -1 "$S.pr.title" 2>/dev/null || echo 'Update the software factory')" --body-file "$S.pr.body" 2>&1 | tee -a "$GHE" | grep -oE 'https://github.com/[^ ]+/pull/[0-9]+' | tail -1)  # factory-141: standalone title/body (engine PR_TITLE/PR_BODY.md if they pass the checker, else template); see docs/design/review-and-merge.md
+    $PY -m factory.pr_description prepare --card "$card" --spec-file "$T/$card.md" --worktree "$WT" --base "$base" --tests-log "$S.tests.log" --out-prefix "$S.pr" --pr-url "$PRURL" >> "$log" 2>&1; [ -z "$PRURL" ] && PRURL=$(gh pr create --repo "$GH_REPO" --base "$FACTORY_BASE" --head "card/$card" --title "$(head -1 "$S.pr.title" 2>/dev/null || echo 'Update the software factory')" --body-file "$S.pr.body" 2>&1 | tee -a "$GHE" | grep -oE 'https://github.com/[^ ]+/pull/[0-9]+' | tail -1)  # factory-141: standalone title/body (engine PR_TITLE/PR_BODY.md if they pass the checker, else template); see docs/design/review-and-merge.md
     if [ -n "$PRURL" ]; then $PY -m factory.publish ok --card "$card" --jobs-dir "$J" >> "$log" 2>&1; gh pr diff "$PRURL" > "$PRD" 2>&1; { echo; echo "### commits"; gh pr view "$PRURL" --json commits --jq '.commits[]|.oid[0:7]+" "+.messageHeadline'; } >> "$PRD" 2>&1
       REVSRC="the GitHub PR $PRURL; its full diff and commit list are saved at $PRD (from gh pr diff / gh pr view) - review that PR diff (you may also use git log/show/diff $base..HEAD locally for context)"
     else ghu pr || rep needs-action "r$round pushed card/$card but PR create/lookup failed; reviewing local diff"; fi
@@ -376,13 +473,14 @@ echo "GUEST state=$guest $greason $(date)"
 # never run with the reviewer's full home/network access); legacy checkout => the plain command.
 # factory-81: TESTCMD takes the test file paths as arguments; the reviewer runs targeted tests only, never the suite.
 TESTCMD="PYTHONDONTWRITEBYTECODE=1 $PY -m pytest -q -p no:cacheprovider"
-[ -n "$SCOPE_ROOT" ] && TESTCMD="$PY -P $SCOPE_ROOT/factory/runner/scope.py exec --card $card --round $round --step review-tests --worktree $WT --jobs-dir $J --repo $R --python $PY --log $log -- env $TESTCMD"
+[ -n "$SCOPE_ROOT" ] && TESTCMD="$PY -P $SCOPE_ROOT/factory/runner/scope.py exec --card $card --round $round --step review-tests --worktree $WT --jobs-dir $J --repo $R ${TGT:+--target $TGT --git-repo $GR} --python $PY --log $log -- env $TESTCMD"
 ALLOW="Read,Grep,Glob,Bash(git show:*),Bash(git log:*),Bash(git diff:*),Bash(git status:*),Bash(ls:*),Bash(cat:*),Bash($TESTCMD:*)"
 DENY="Edit,Write,NotebookEdit,Bash(git commit:*),Bash(git push:*),Bash(git checkout:*),Bash(git reset:*),Bash(rm:*),Bash(mv:*)"
 PREV=""; [ $round -gt 1 ] && PREV="Your previous review: $J/$card.r$((round-1)).review.md — check each finding was addressed."; RMEM=$(learn_memory); [ -n "$RMEM" ] && RMEM+=$'\n\n'  # factory-53a: card memory prepended to the reviewer prompt (empty while learning_loop is off)
-# factory skills: review-core + diff-security always go to the Claude reviewer (ui-review too for UI diffs).
+# factory skills: with full_set: on (factory-171) every installed reviewer skill goes to the Claude reviewer; with it off, review-core + diff-security (ui-review too for UI diffs). The check logs the loaded set or a FAILED line.
 RSKILLS=$($PY -m factory.runner.skill_packs reviewer --card "$card" --round "$round" --task-file "$T/$card.md" --jobs-dir "$J" --repo "$R" --worktree "$WT" --base "$base" 2>>"$log") || RSKILLS=""
-PROMPT="${RMEM}READ-ONLY code review (round $round). Do not edit/create/delete files or commit. Review all changes on this branch: $REVSRC, against the card spec below. Do NOT run the full test suite (factory-81: the merge gate runs it once on the merged result). This round's job test step ran mode=$tmode rc=$trc in ${tsecs}s (${tsel:-full}); its output is $S.tests.log (with mode=affected the selected test files are listed in $TSEL) - report its real pass/fail count. You may run targeted tests on files you review: $TESTCMD tests/test_<name>.py [...]. Guest-suite gate (factory-57): guest=$guest ($greason); a fail/blocked guest suite blocks merge. Factory flags must stay off unless the card spec states the maintainer approved the specific flag change (then verify only those flags changed). Design-impact gate (factory-97, docs/design/review-and-merge.md): check git diff --name-only $base...HEAD and git log --format=%B $base..HEAD; if the branch touches no docs/design/ file AND no commit message (or PR body) has a line 'Design impact: none — <reason>' with a real reason, that is a BLOCKING finding (factory-merge-pr.sh refuses the merge); if the branch touches docs/design/ but does not change the Current plan section in docs/design/factory-design-consolidated.md AND has no 'Plan update: none — <reason>' line, that is also BLOCKING; also flag as MAJOR a design doc left stale by the change. $PREV Produce: summary, numbered findings with severity (BLOCKING/MAJOR/MINOR) and file:line, final line exactly VERDICT: APPROVE or VERDICT: CHANGES REQUESTED (only BLOCKING/MAJOR => CHANGES REQUESTED). Card spec: $(cat "$T/$card.md")"
+$PY -m factory.runner.skill_packs check --of reviewer --card "$card" --round "$round" --jobs-dir "$J" >>"$log" 2>&1 || true
+PROMPT="${RMEM}READ-ONLY code review (round $round). Do not edit/create/delete files or commit. Review all changes on this branch: $REVSRC, against the card spec below. Do NOT run the full test suite (factory-81: the merge gate runs it once on the merged result). This round's job test step ran mode=$tmode rc=$trc in ${tsecs}s (${tsel:-full}); its output is $S.tests.log (with mode=affected the selected test files are listed in $TSEL) - report its real pass/fail count. You may run targeted tests on files you review: $TESTCMD tests/test_<name>.py [...]. Guest-suite gate (factory-57): guest=$guest ($greason); a fail/blocked guest suite blocks merge. Factory flags must stay off unless the card spec states the maintainer approved the specific flag change (then verify only those flags changed). Design-impact gate (factory-97, docs/design/review-and-merge.md): check git diff --name-only $base...HEAD and git log --format=%B $base..HEAD; if the branch touches no docs/design/ file AND no commit message (or PR body) has a line 'Design impact: none — <reason>' with a real reason, that is a BLOCKING finding (factory-merge-pr.sh refuses the merge); if the branch touches docs/design/ but does not change the Current plan section in docs/design/factory-design-consolidated.md AND has no 'Plan update: none — <reason>' line, that is also BLOCKING; also flag as MAJOR a design doc left stale by the change. $PREV Structure the review in two parts: (1) Spec and correctness — does the change meet the card's spec and is it correct? (2) Code quality and tests — do the tests fit the change, test at clearly named seams, and avoid depending on the job's environment (for example env vars like FACTORY_CLAUDE_AUTH leaking into tests). Report only real, evidenced issues; each finding must point at a file:line or a concrete failing behavior. Style nitpicks and speculative suggestions do not block approval — list them as optional notes at most, never as BLOCKING or MAJOR. Produce: summary, the two parts above, numbered findings with severity (BLOCKING/MAJOR/MINOR) and file:line, final line exactly VERDICT: APPROVE or VERDICT: CHANGES REQUESTED (only BLOCKING/MAJOR => CHANGES REQUESTED). Card spec: $(cat "$T/$card.md")"
 [ -n "$RSKILLS" ] && PROMPT="${PROMPT}"$'\n\n'"${RSKILLS}"
 out="$S.review.md"
 
@@ -408,6 +506,21 @@ run_review() {
     }
   else
     claude_tried=1
+    # Reuse hermes-cron-claude-tokenfile-fallback when the token file is preferred first so the
+    # merge-gate allowlist stays unchanged. Native fallback after a token-file auth error uses
+    # hermes-cron-claude-native, which is already accepted.
+    if claude_auth_tokenfile_first; then
+      route=hermes-cron-claude-tokenfile-fallback
+      echo "REVIEW AUTH: token file first (FACTORY_CLAUDE_AUTH=tokenfile) $(date)"
+      _t0=$SECONDS; CLAUDE_CODE_OAUTH_TOKEN="$(tr -d '[:space:]' < "$CLAUDE_TOKEN_FILE")" claude -p "$PROMPT" --setting-sources user --strict-mcp-config --allowedTools "$ALLOW" --disallowedTools "$DENY" --add-dir "$J" --output-format json > "$rev_out.json" 2> "$rev_out.err"; cu_text "$rev_out" "$((SECONDS-_t0))"
+      crc=$?; _qo=""; [ $crc -ne 0 ] && declare -F quota_observe >/dev/null && { _qo=$(quota_observe "$rev_out" "$crc" review); [ -n "$_qo" ] && echo "$_qo"; }  # factory-85: quota hit => no native retry (same account, same quota)
+      if [ -z "$_qo" ] && { [ $crc -ne 0 ] || grep -qiE 'not logged in|invalid api key|/login|authentication' "$rev_out" && ! grep -q 'VERDICT:' "$rev_out"; }; then
+        route=hermes-cron-claude-native
+        echo "REVIEW FALLBACK: token file auth failed; retrying once with native login $(date)"
+        _t0=$SECONDS; claude -p "$PROMPT" --setting-sources user --strict-mcp-config --allowedTools "$ALLOW" --disallowedTools "$DENY" --add-dir "$J" --output-format json > "$rev_out.json" 2> "$rev_out.err"; cu_text "$rev_out" "$((SECONDS-_t0))"
+        crc=$?
+      fi
+    else
     route=hermes-cron-claude-native
     _t0=$SECONDS; claude -p "$PROMPT" --setting-sources user --strict-mcp-config --allowedTools "$ALLOW" --disallowedTools "$DENY" --add-dir "$J" --output-format json > "$rev_out.json" 2> "$rev_out.err"; cu_text "$rev_out" "$((SECONDS-_t0))"
     crc=$?; _qo=""; [ $crc -ne 0 ] && declare -F quota_observe >/dev/null && { _qo=$(quota_observe "$rev_out" "$crc" review); [ -n "$_qo" ] && echo "$_qo"; }  # factory-85: quota hit => no token-file retry (same account, same quota)
@@ -415,6 +528,7 @@ run_review() {
       route=hermes-cron-claude-tokenfile-fallback
       _t0=$SECONDS; CLAUDE_CODE_OAUTH_TOKEN="$(tr -d '[:space:]' < "$HOME/.hermes/secrets/claude-token")" claude -p "$PROMPT" --setting-sources user --strict-mcp-config --allowedTools "$ALLOW" --disallowedTools "$DENY" --add-dir "$J" --output-format json > "$rev_out.json" 2> "$rev_out.err"; cu_text "$rev_out" "$((SECONDS-_t0))"
       crc=$?
+    fi
     fi
     [ -z "$_qo" ] && declare -F quota_observe >/dev/null && quota_observe "$rev_out" "$crc" review
   fi
@@ -507,7 +621,7 @@ echo "$card r$round: tests rc=$trc guest=$guest verdict=${v:-none}"
 rep review "r$round verdict=${v:-none} route=$route claude_rc=$crc tests_rc=$trc guest=$guest review=$out"
 # --- S0 Postflight: Langfuse scores + breaker outcome + L0 outcome log (flags: langfuse_scores, circuit_breaker, learning_log) ---
 reviewer=$REVIEWER
-$PY -m factory.runner.hooks postflight --card "$card" --engine "$engine" --round "$round" --tests-rc "$trc" --verdict "${v:-NONE}" --wall-s "${SECONDS:-0}" --worktree "$WT" --reviewer "$reviewer" ${RMOD:+--round-models "$RMOD"} || echo "postflight hook rc=$? (ignored)"
+$PY -m factory.runner.hooks postflight --card "$card" --engine "$engine" --round "$round" --tests-rc "$trc" --verdict "${v:-NONE}" --wall-s "${SECONDS:-0}" --worktree "$WT" --reviewer "$reviewer" --flags-path "$R/config/factory-flags.yaml" ${RMOD:+--round-models "$RMOD"} || echo "postflight hook rc=$? (ignored)"
 [ -n "$PRURL" ] && { { echo "**$REVIEWER review (factory r$round, engine=$engine, tests rc=$trc) — verdict: ${v:-none}${QUOTA_WINDOW:+ — reviewed by agy (Claude quota out)}${LOCAL_ADV:+ — advisory only: $LOCAL_ADV, not merge-authorizing}**"; echo; cat "$out"; } > "$S.prcomment.md"; gh pr comment "$PRURL" --body-file "$S.prcomment.md" >/dev/null 2>&1 || echo "PR comment failed"; }
 # factory-53a: after the review comment, post the open/fixed findings checklist (no-op while learning_loop is off).
 [ -n "$PRURL" ] && learn card-memory --pr-url "$PRURL" --post-pr >/dev/null

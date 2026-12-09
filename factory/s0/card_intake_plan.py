@@ -235,59 +235,75 @@ def _claude_token_file() -> str:
     return os.path.join(os.path.expanduser("~"), ".hermes", "secrets", "claude-token")
 
 
+def _prefer_tokenfile() -> bool:
+    """True when host config FACTORY_CLAUDE_AUTH=tokenfile is set."""
+    return os.environ.get("FACTORY_CLAUDE_AUTH", "").strip() == "tokenfile"
+
+
+def _read_claude_token() -> Optional[str]:
+    """Same read as factory-job.sh / timeout_split.read_claude_token (drop all whitespace)."""
+    try:
+        with open(_claude_token_file(), encoding="utf-8") as f:
+            token = "".join(f.read().split())
+    except OSError:
+        return None
+    return token or None
+
+
+def _run_claude(prompt: str, env: Optional[dict] = None):
+    return subprocess.run(
+        ["claude", "-p", "--tools", ""],
+        input=prompt,
+        capture_output=True,
+        text=True,
+        timeout=CLAUDE_TIMEOUT_S,
+        check=False,
+        env=env,
+    )
+
+
+def _is_auth_fail(proc) -> bool:
+    err = (proc.stderr or "") + " " + (proc.stdout or "")
+    return bool(re.search(
+        r"oauth token (has )?expired|not logged in|invalid api key|please run /login|failed to authenticate|authentication_error",
+        err, re.I,
+    ))
+
+
 def _claude_invocation(prompt: str) -> Optional[str]:
     """Run the read-only Claude call: native first, then the secret-file fallback.
+
+    When ``FACTORY_CLAUDE_AUTH=tokenfile`` and the token file is non-empty, the
+    secret-file call goes first and native login is the auth-error fallback.
 
     Returns raw output or None on error/timeout/missing CLI.
     Never echoes, prints or stores credentials.
 
-    The secret-file retry happens only on an auth failure (same rule as the
-    review step, factory-85: no token-file retry on timeout or quota).
+    The secret-file retry (or native retry, when token-file is first) happens
+    only on an auth failure (same rule as the review step, factory-85: no
+    retry on timeout or quota).
     """
     import shutil
     if shutil.which("claude") is None:
         return None
+    token = _read_claude_token()
+    token_env = dict(os.environ, CLAUDE_CODE_OAUTH_TOKEN=token) if token else None
+    order = ("token", "native") if (_prefer_tokenfile() and token_env) else ("native", "token")
     try:
-        proc = subprocess.run(
-            ["claude", "-p", "--tools", ""],
-            input=prompt,
-            capture_output=True,
-            text=True,
-            timeout=CLAUDE_TIMEOUT_S,
-            check=False,
-        )
-        err = (proc.stderr or "") + " " + (proc.stdout or "")
-        auth_fail = bool(re.search(
-            r"oauth token (has )?expired|not logged in|invalid api key|please run /login|failed to authenticate|authentication_error",
-            err, re.I,
-        ))
-        if proc.returncode == 0 and proc.stdout.strip() and not auth_fail:
-            return proc.stdout
-        if not auth_fail:
-            return None
+        for i, kind in enumerate(order):
+            env = token_env if kind == "token" else None
+            if kind == "token" and token_env is None:
+                return None
+            proc = _run_claude(prompt, env)
+            auth_fail = _is_auth_fail(proc)
+            if proc.returncode == 0 and proc.stdout.strip() and not auth_fail:
+                return proc.stdout
+            if not auth_fail:
+                return None
+            # auth failure: try the other route once
+            continue
     except (OSError, subprocess.TimeoutExpired):
         return None
-    # Secret-file fallback: the same route the review step uses, auth failures only.
-    try:
-        # Same read as factory-job.sh / timeout_split.read_claude_token (drop all whitespace).
-        with open(_claude_token_file(), encoding="utf-8") as f:
-            token = "".join(f.read().split())
-        if not token:
-            return None
-        env = dict(os.environ, CLAUDE_CODE_OAUTH_TOKEN=token)
-        proc = subprocess.run(
-            ["claude", "-p", "--tools", ""],
-            input=prompt,
-            capture_output=True,
-            text=True,
-            timeout=CLAUDE_TIMEOUT_S,
-            check=False,
-            env=env,
-        )
-        if proc.returncode == 0 and proc.stdout.strip():
-            return proc.stdout
-    except (OSError, subprocess.TimeoutExpired):
-        pass
     return None
 
 

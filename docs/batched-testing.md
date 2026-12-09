@@ -73,8 +73,17 @@ The allowlist is a prefix rule (`Bash($TESTCMD:*)`), so "no full run" is a promp
 ## Merge gate
 
 `factory-merge-pr.sh` is not changed by factory-81: the pre-merge full suite on `origin/$B` merged with
-the PR head is still the hard gate, and the post-merge run on `$B` still reports. A regression the
-batched step missed is caught there and fails the merge, which goes back to the card as before.
+the PR head is still the hard gate. A regression the batched step missed is caught there and fails the
+merge, which goes back to the card as before.
+
+Test once (factory-171, `docs/design/review-and-merge.md` "Test once"): the full suite runs once per
+merge. The pre-merge pass records the tested base SHA, PR head and tree hash; after `gh pr merge` the
+post-merge run on `$B` is skipped, with the log line
+`post-merge suite skipped: identical to pre-merge tested tree`, when the merged tip's first parent, second
+parent and tree match that record. If another PR landed in between (base moved) or the tree differs, the
+post-merge suite runs as before, with the flake retry and a `health_watch --record-failure` on failure.
+The rule is the same for every target in `config/targets.yaml`: a non-default target's own
+`test_command` runs before the merge and, only when the tree changed, once more after it.
 
 ## Telemetry
 

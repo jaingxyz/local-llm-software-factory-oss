@@ -77,6 +77,11 @@ class KanbanBoard:
                 by_title[t["title"]] = t
         return by_title
 
+    def get_tasks_by_card_id(self) -> Dict[str, Dict[str, Any]]:
+        """Return a mapping of factory card id -> task for non-archived tasks."""
+        from factory.kanban.card_text import index_by_card_id
+        return index_by_card_id(self.list_tasks() if hasattr(self, "list_tasks") else self.get_tasks_by_title().values())
+
     def show_task(self, task_id: str) -> Optional[Dict[str, Any]]:
         """Show full task data by ID."""
         res = self._hk("show", task_id, "--json")
@@ -102,15 +107,20 @@ class KanbanBoard:
         body: str,
         assignee: str = "factory-mirror",
         initial_status: str = "blocked",
+        card_id: Optional[str] = None,
     ) -> Optional[str]:
-        """Create a task on the board and return its ID."""
+        """Create a task on the board and return its ID.
+
+        ``card_id`` is the factory card slug used in the idempotency key, so a
+        plain-language title can change without creating a duplicate.
+        """
         res = self._hk(
             "create",
             title,
             "--body", body,
             "--assignee", assignee,
             "--initial-status", initial_status,
-            "--idempotency-key", f"factory-card:{title}",
+            "--idempotency-key", f"factory-card:{card_id or title}",
             "--created-by", "factory-kanban-orchestrator",
             "--json",
         )
@@ -126,9 +136,12 @@ class KanbanBoard:
             return m.group(0)
         return None
 
-    def edit_task(self, task_id: str, body: str) -> None:
-        """Update task body."""
-        self._hk("edit", task_id, "--body", body)
+    def edit_task(self, task_id: str, body: str, title: Optional[str] = None) -> None:
+        """Update task body, and the title when one is given."""
+        args = ["edit", task_id, "--body", body]
+        if title:
+            args.extend(["--title", title])
+        self._hk(*args)
 
     def comment(self, task_id: str, comment: str) -> None:
         """Add a comment to task."""

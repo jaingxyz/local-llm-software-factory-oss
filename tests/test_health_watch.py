@@ -279,3 +279,155 @@ def test_live_card_beside_a_failed_one_still_triggers(tmp_path):
     _merged(jobs, "factory-a", 1801)
     res = check(tasks_dir=str(tasks), jobs_dir=str(jobs), inbox_dir=str(inbox), now=NOW)
     assert res["status"] == "idle" and res["offending"] == "factory-a", res
+
+
+# --- legitimate stalls: a running round, memory deferral or pause, a waiting request ---------
+FJ_CMD = "/bin/bash /h/bin/factory-job.sh factory-154 2 claude"
+
+
+def _idle_setup(tmp_path):
+    tasks, jobs, inbox = _dirs(tmp_path, queue=("factory-b",))
+    _merged(jobs, "factory-a", 1900)
+    return tasks, jobs, inbox
+
+
+def _check(tasks, jobs, inbox, **kw):
+    return check(tasks_dir=str(tasks), jobs_dir=str(jobs), inbox_dir=str(inbox), now=NOW, **kw)
+
+
+def test_idle_without_any_cause_still_reverts_and_names_the_evidence(tmp_path):
+    tasks, jobs, inbox = _idle_setup(tmp_path)
+    (jobs / "fj-factory-x-claude-r1.pid").write_text(f"{os.getpid()}\n")
+    gate = tmp_path / "memgate.sh"
+    gate.write_text("#!/bin/bash\nexit 0\n")
+    gate.chmod(0o755)
+    r = FakeRunner()
+    res = _run(tmp_path, tasks, jobs, inbox, r, pid_command=lambda pid: "sleep 999",
+               memgate=str(gate), pause_dir=str(tmp_path / "state"))
+    assert res["status"] == "reverted", res
+    assert "no round in flight" in res["reason"] and "memory" in res["reason"]
+
+
+def test_long_round_started_before_the_merge_is_healthy(tmp_path):
+    tasks, jobs, inbox = _idle_setup(tmp_path)
+    _status(jobs, "factory-154.r2", 6000)  # started before the merge, still running
+    (jobs / "fj-factory-154-claude-r2.pid").write_text(f"{os.getpid()}\n")
+    res = _check(tasks, jobs, inbox, pid_command=lambda pid: FJ_CMD)
+    assert res["status"] == "healthy", res
+    assert "round in flight" in res["reason"] and "fj-factory-154-claude-r2" in res["reason"]
+
+
+def test_reused_pid_with_unrelated_command_is_not_a_running_round(tmp_path):
+    tasks, jobs, inbox = _idle_setup(tmp_path)
+    (jobs / "fj-factory-154-claude-r2.pid").write_text(f"{os.getpid()}\n")
+    res = _check(tasks, jobs, inbox, pid_command=lambda pid: "python -m pip install foo")
+    assert res["status"] == "idle", res
+
+
+def test_req_runner_pid_counts_as_running(tmp_path):
+    tasks, jobs, inbox = _idle_setup(tmp_path)
+    (jobs / "req-r1.pid").write_text(f"{os.getpid()}\n")
+    res = _check(tasks, jobs, inbox,
+                 pid_command=lambda pid: "/bin/bash /h/bin/factory-runners/req-fix-round.sh")
+    assert res["status"] == "healthy" and "req-r1" in res["reason"], res
+
+
+def test_recently_written_round_log_counts_as_running(tmp_path):
+    tasks, jobs, inbox = _idle_setup(tmp_path)
+    log = jobs / "factory-154.r2.log"
+    log.write_text("engine working\n")
+    os.utime(log, (NOW - 120, NOW - 120))
+    res = _check(tasks, jobs, inbox)
+    assert res["status"] == "healthy" and "factory-154.r2.log" in res["reason"], res
+
+
+def test_stale_round_log_does_not_count(tmp_path):
+    tasks, jobs, inbox = _idle_setup(tmp_path)
+    log = jobs / "factory-154.r2.log"
+    log.write_text("old\n")
+    os.utime(log, (NOW - 4000, NOW - 4000))
+    assert _check(tasks, jobs, inbox)["status"] == "idle"
+
+
+def _status_text(jobs, name, age, text):
+    p = jobs / f"{name}.status"
+    p.write_text(text + "\n")
+    os.utime(p, (NOW - age, NOW - age))
+
+
+def test_low_memory_deferral_after_the_merge_is_healthy(tmp_path):
+    tasks, jobs, inbox = _idle_setup(tmp_path)
+    _status_text(jobs, "factory-b.r1", 600, "deferred: low memory")
+    res = _check(tasks, jobs, inbox)
+    assert res["status"] == "healthy" and "deferred: low memory" in res["reason"], res
+
+
+def test_oom_resumable_round_after_the_merge_is_healthy(tmp_path):
+    tasks, jobs, inbox = _idle_setup(tmp_path)
+    _status_text(jobs, "factory-b.r1", 900, "running engine=hermes")
+    _status_text(jobs, "factory-b.r2", 600, "aborted oom-resumable engine=hermes rc=1")
+    res = _check(tasks, jobs, inbox)
+    assert res["status"] == "healthy" and "aborted oom-resumable" in res["reason"], res
+
+
+def test_memory_status_older_than_the_merge_does_not_count(tmp_path):
+    tasks, jobs, inbox = _idle_setup(tmp_path)
+    _status_text(jobs, "factory-b.r1", 5000, "deferred: low memory")
+    assert _check(tasks, jobs, inbox)["status"] == "idle"
+
+
+def test_memory_pause_is_healthy(tmp_path):
+    tasks, jobs, inbox = _idle_setup(tmp_path)
+    state = tmp_path / "state"
+    state.mkdir()
+    (state / "memory-pause.json").write_text(
+        json.dumps({"paused": True, "reason": "headroom 2 GB", "pending": []}))
+    res = _check(tasks, jobs, inbox, pause_dir=str(state))
+    assert res["status"] == "healthy" and "memory pause" in res["reason"], res
+
+
+def test_unreadable_memory_pause_fails_open(tmp_path):
+    tasks, jobs, inbox = _idle_setup(tmp_path)
+    state = tmp_path / "state"
+    state.mkdir()
+    (state / "memory-pause.json").write_text("{not json")
+    assert _check(tasks, jobs, inbox, pause_dir=str(state))["status"] == "idle"
+
+
+def test_memgate_low_is_healthy_and_missing_memgate_is_not_low(tmp_path):
+    tasks, jobs, inbox = _idle_setup(tmp_path)
+    gate = tmp_path / "memgate.sh"
+    gate.write_text("#!/bin/bash\necho memgate: avail=3GB\nexit 1\n")
+    gate.chmod(0o755)
+    res = _check(tasks, jobs, inbox, memgate=str(gate))
+    assert res["status"] == "healthy" and "memgate" in res["reason"], res
+    assert _check(tasks, jobs, inbox, memgate=str(tmp_path / "nope.sh"))["status"] == "idle"
+
+
+def _waiting(tmp_path, card, msg="after: factory-z not merged yet"):
+    rq = tmp_path / "requests"
+    (rq / "state").mkdir(parents=True, exist_ok=True)
+    (rq / "fix-1.yaml").write_text(f"id: fix-1\naction: fix_round\ncard: {card}\nround: 3\n")
+    (rq / "state" / "waiting.json").write_text(json.dumps({"fix-1.yaml": msg}))
+
+
+def test_waiting_request_for_the_queue_head_is_healthy(tmp_path):
+    tasks, jobs, inbox = _idle_setup(tmp_path)
+    _waiting(tmp_path, "factory-b")
+    res = _check(tasks, jobs, inbox)
+    assert res["status"] == "healthy" and "waiting" in res["reason"] and "factory-b" in res["reason"], res
+
+
+def test_waiting_request_for_another_card_does_not_hide_a_stall(tmp_path):
+    tasks, jobs, inbox = _idle_setup(tmp_path)
+    _waiting(tmp_path, "factory-other")
+    assert _check(tasks, jobs, inbox)["status"] == "idle"
+
+
+def test_failure_trigger_fires_even_with_a_round_in_flight(tmp_path):
+    tasks, jobs, inbox = _idle_setup(tmp_path)
+    (jobs / "fj-factory-154-claude-r2.pid").write_text(f"{os.getpid()}\n")
+    record_merged_failure(str(jobs), "factory-a", "sig", now=NOW - 500)
+    record_merged_failure(str(jobs), "factory-a", "sig", now=NOW - 50)
+    res = _check(tasks, jobs, inbox, pid_command=lambda pid: FJ_CMD)
+    assert res["status"] == "failures" and res["offending"] == "factory-a", res

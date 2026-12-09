@@ -31,6 +31,28 @@ def is_on_learning_loop(flags_path: str | None = None) -> bool:
     return val in ("on", "true")
 
 
+def lesson_levels_on(flags_path: str | None = None) -> bool:
+    """factory-172: learning_loop and its lesson_levels sub-setting are both on."""
+    from factory.learn.lesson_levels import is_on
+    return is_on(flags_path)
+
+
+def _capture_lessons(a: argparse.Namespace, history=None) -> dict | None:
+    """Capture two-level lessons for ``a.card`` (None when off or nothing to do). Never raises."""
+    try:
+        if not a.card or not a.jobs_dir or not lesson_levels_on(a.flags_path):
+            return None
+        from factory.learn import lesson_levels as ll
+        from factory.learn.lessons import is_on_lesson_auto_approve
+        state_dir = a.state_dir or os.path.join(flags.REPO_ROOT, "state", "learn")
+        outcomes = list(history.values()) if isinstance(history, dict) else history
+        return ll.capture(a.card, a.round or 1, a.jobs_dir, a.tasks_dir, state_dir,
+                          outcomes=outcomes, auto_status=bool(outcomes) and is_on_lesson_auto_approve(a.flags_path))
+    except Exception:
+        traceback.print_exc(file=sys.stderr)
+        return None
+
+
 def _contains(parent: str, child: str) -> bool:
     """Return True when child equals parent or lies under it (path-segment aware).
 
@@ -250,7 +272,8 @@ def main(argv: list[str] | None = None) -> int:
                                           "escalate", "postflight",
                                           "auto-recover", "round-check",
                                           "advise", "record-outcome",
-                                          "card-memory", "round-telemetry"],
+                                          "card-memory", "round-telemetry",
+                                          "capture-lessons"],
                         help="Phase to run")
     parser.add_argument("--card", default=None, dest="card")
     parser.add_argument("--worktree", default=None, dest="worktree")
@@ -540,6 +563,25 @@ def main(argv: list[str] | None = None) -> int:
             flags_path=a.flags_path,
             state_dir=a.state_dir,
         )
+        two_level: dict = {}
+        if lesson_levels_on(a.flags_path):
+            # factory-172: target lessons + general lessons within the lesson token budget
+            # replace the global-only list; ids, levels and tokens go to <card>.rN.lessons.json.
+            try:
+                from factory.learn import lesson_levels as ll
+                state_dir = a.state_dir or os.path.join(flags.REPO_ROOT, "state", "learn")
+                sel = ll.select_for_prompt(card, state_dir, a.tasks_dir)
+                adv.lessons = [l["text"] for l in sel.lessons]
+                adv.lesson_ids = [l["id"] for l in sel.lessons]
+                adv.prompt_addition = sel.prompt
+                two_level = {"lesson_mode": "two-level", "target": sel.target,
+                             "lesson_levels": {l["id"]: l["level"] for l in sel.lessons},
+                             "lesson_tokens": sel.token_count}
+                if a.jobs_dir:
+                    ll.write_artifact(a.jobs_dir, card, a.round, sel)
+                ll.mark_used(sel, state_dir)
+            except Exception:
+                traceback.print_exc(file=sys.stderr)
         adv_dict = adv.to_dict()
         try:
             store = DecisionStore(flags_path=a.flags_path, state_dir=a.state_dir)
@@ -555,6 +597,7 @@ def main(argv: list[str] | None = None) -> int:
                 "card_kind": adv.card_kind,
                 "fallback": adv.fallback,
                 "reason": adv.reason,
+                **two_level,
             })
         except Exception:
             pass
@@ -572,6 +615,9 @@ def main(argv: list[str] | None = None) -> int:
                 state_dir=a.state_dir,
             )
             state_dir = a.state_dir or os.path.join(flags.REPO_ROOT, "state", "learn")
+            # factory-172: capture project/global lessons first so the global auto-status below
+            # (aggregate_lessons) also sees the new proposed global lessons.
+            _capture_lessons(a, history=history)
             # factory-110: evidence-based auto-approve / auto-retire, opt-out via
             # lesson_auto_approve (learning_loop stays the master gate above).
             aggregate_lessons(
@@ -582,6 +628,14 @@ def main(argv: list[str] | None = None) -> int:
             )
         except Exception:
             traceback.print_exc(file=sys.stderr)
+        return 0
+    elif a.phase == "capture-lessons":
+        # factory-172: every round end (fin() in factory-job.sh): capture review findings, abort/fail
+        # causes and lesson:/Fix/rule: notes for this card (no-op unless lesson_levels is on).
+        res = _capture_lessons(a)
+        if res is not None:
+            import json
+            print(json.dumps(res))
         return 0
     elif a.phase == "card-memory":
         if not is_on_learning_loop(a.flags_path):

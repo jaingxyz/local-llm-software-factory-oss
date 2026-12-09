@@ -1,5 +1,14 @@
 # local-factory skill changelog
 
+## Readable board cards — 2026-12-06
+
+Cards on the Hermes kanban board must be human-readable: a plain-language
+title, a 1–3 sentence summary of what and why, a plain status line, and the
+PR link when there is one. The card id stays in the heading or in
+parentheses. `factory-kanban-sync` mirrors that standard onto every factory
+board except lineage boards. Packaged version stays v3.
+
+
 ## Routing update — 2026-12-04
 
 Default escalation and automatic empty-round fallback now use Claude, not agy.

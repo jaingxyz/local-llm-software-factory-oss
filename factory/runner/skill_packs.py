@@ -5,6 +5,11 @@ The factory uses its own small skills, kept in a separate repository and pinned 
 (Agent Skills format: one directory per skill, ``SKILL.md`` with frontmatter). They reach the agents as injected text, because Hermes builder
 rounds have no skills tool and ``claude -p`` review runs are read-only:
 
+* **full set** (``full_set: on``, the default; factory-171): every installed builder skill (hub and all spokes)
+  goes into every builder prompt and every installed reviewer skill into every review prompt, for any target
+  repo; no chooser call. Each record gets ``expected`` and a ``check`` (``ok``, ``missing``, ``reason``);
+  ``skill_packs check`` prints it and exits 1 when the expected set was not loaded (skills off, not installed,
+  dropped over a ceiling, or the local-factory rules missing). With ``full_set: off`` the chooser below applies.
 * **hub** (``factory-hub``): always in every builder prompt.
 * **spokes** (``factory-ui-web``, ``-mobile``, ``-security-build``, ``-python``, ``-rust``, ``-ops``,
   ``-debugging``): Hermes (the local model) picks at most ``max_spokes`` per card. Its answer is parsed
@@ -46,13 +51,14 @@ DEFAULTS: Dict[str, Any] = {
     "skill_packs": "on",            # on | off
     "chooser": "hermes",            # hermes | rules
     "chooser_timeout_sec": 30,
+    "full_set": "on",               # on = every installed skill for the role, each round (no chooser); off = hub + chosen spokes
     "max_spokes": 2,
     "hub_max_tokens": 450,
     "spoke_max_tokens": 900,
-    "builder_max_tokens": 2100,     # local builder: hub + spokes
-    "claude_builder_max_tokens": 6000,
-    "reviewer_max_tokens": 6000,
-    "context_share": 0.04,          # never more than this share of the served window
+    "builder_max_tokens": 7000,     # local builder: hub + every spoke (full set)
+    "claude_builder_max_tokens": 16000,
+    "reviewer_max_tokens": 8000,
+    "context_share": 0.12,          # never more than this share of the served window
     "skills": {},                   # skill name -> on|off (missing = on)
 }
 
@@ -114,7 +120,10 @@ def load_config(repo: Optional[Path] = None, home: Optional[Path] = None, env: O
         cfg["skill_packs"] = "off"
     if env.get("FACTORY_SKILL_PACKS_CHOOSER"):
         cfg["chooser"] = env["FACTORY_SKILL_PACKS_CHOOSER"]
+    if env.get("FACTORY_SKILL_FULL_SET"):
+        cfg["full_set"] = env["FACTORY_SKILL_FULL_SET"]
     cfg["skill_packs"] = _onoff(cfg["skill_packs"])
+    cfg["full_set"] = _onoff(cfg["full_set"])
     cfg["chooser"] = str(cfg["chooser"]).lower()
     return cfg
 
@@ -474,6 +483,51 @@ def render(root: Path, skills: Sequence[Skill], order: Sequence[Tuple[str, str]]
     return "\n".join(parts), used, dropped
 
 
+# --- loaded-set check (factory-171) ---------------------------------------------------------------------------
+
+LOCAL_FACTORY = "local-factory"   # the standing-rules skill factory-job.sh adds through factory_skill_prompt
+FULL_SET_REASON = "full installed set"
+
+
+def full_order(skills: Sequence[Skill]) -> List[str]:
+    """Spoke names in SPOKE_ORDER, then any other installed spoke by name."""
+    rank = {n: i for i, n in enumerate(SPOKE_ORDER)}
+    return [s.name for s in sorted(skills, key=lambda s: (rank.get(s.name, len(SPOKE_ORDER)), s.name))]
+
+
+def loaded_check(rec: Dict[str, Any]) -> Dict[str, Any]:
+    """Did the round really load the expected set? ``expected`` is the full installed set for the role
+    (plus local-factory for a builder when the job asked for it); ``loaded`` is what went into the prompt."""
+    loaded = [u["name"] for u in rec.get("skills", [])] + list(rec.get("extra_loaded", []))
+    expected = list(rec.get("expected", []))
+    missing = [n for n in expected if n not in loaded]
+    out: Dict[str, Any] = {"expected": expected, "loaded": loaded, "missing": missing}
+    if rec.get("source") == "off":
+        out.update(ok=False, reason="skill packs are off: no factory skills were loaded")
+    elif rec.get("source") == "unavailable":
+        out.update(ok=False, reason="no installed factory skills found: none were loaded")
+    elif not expected:
+        out.update(ok=False, reason="no expected skill set")
+    elif missing:
+        dropped = {d["name"]: d.get("why", "") for d in rec.get("dropped", [])}
+        why = ", ".join(f"{n} ({dropped[n]})" if n in dropped else n for n in missing)
+        out.update(ok=False, reason=f"missing {len(missing)} of {len(expected)}: {why}")
+    else:
+        out.update(ok=True, reason=f"all {len(expected)} expected skills loaded")
+    return out
+
+
+def check_line(role: str, chk: Dict[str, Any]) -> str:
+    if chk.get("ok"):
+        return f"skills check ok ({role}): {chk['reason']}: {', '.join(chk['loaded'])}"
+    return f"skills check FAILED ({role}): {chk.get('reason', 'no record')}; loaded: {', '.join(chk.get('loaded') or []) or 'none'}"
+
+
+def _finish(rec: Dict[str, Any]) -> Dict[str, Any]:
+    rec["check"] = loaded_check(rec)
+    return rec
+
+
 # --- orchestration ----------------------------------------------------------------------------------------
 
 def choose_builder(*, card: str, round_num: int, task: str, files: Sequence[str], engine: str = "hermes",
@@ -481,17 +535,21 @@ def choose_builder(*, card: str, round_num: int, task: str, files: Sequence[str]
                    call_model: Optional[Callable[[str], str]] = None,
                    model_info: Optional[Callable[[], Tuple[str, int]]] = None,
                    prior: Optional[Dict[str, Any]] = None, diff_paths: Sequence[str] = (),
-                   path_note: str = "") -> Dict[str, Any]:
+                   path_note: str = "", local_factory_loaded: Optional[bool] = None) -> Dict[str, Any]:
+    """``local_factory_loaded``: None = not tracked here; True/False = the job did/did not add the local-factory
+    standing rules, which then count in the expected set."""
     env = os.environ if env is None else env
     cfg = load_config(repo, home, env)
     rec: Dict[str, Any] = {"card": card, "round": round_num, "role": "builder", "engine": engine, "files": list(files)[:60]}
+    lf_expected = [LOCAL_FACTORY] if local_factory_loaded is not None else []
+    rec["extra_loaded"] = [LOCAL_FACTORY] if local_factory_loaded else []
     if cfg["skill_packs"] == "off":
-        rec.update(source="off", skills=[], block="")
-        return rec
+        rec.update(source="off", skills=[], block="", expected=lf_expected)
+        return _finish(rec)
     root = skills_root(repo, home, env)
     if root is None:
-        rec.update(source="unavailable", note="no skills directory found", skills=[], block="")
-        return rec
+        rec.update(source="unavailable", note="no skills directory found", skills=[], block="", expected=lf_expected)
+        return _finish(rec)
     catalog = load_catalog(root, cfg)
     spokes = [s for s in catalog if s.kind == "spoke"]
     hub = [s for s in catalog if s.kind == "hub"]
@@ -499,7 +557,15 @@ def choose_builder(*, card: str, round_num: int, task: str, files: Sequence[str]
     is_claude = engine == "claude"
     ceiling = _ceiling(cfg, "claude_builder_max_tokens" if is_claude else "builder_max_tokens", ctx, local=not is_claude)
     max_spokes = int(cfg["max_spokes"])
-    rec.update(ui=detect_ui(task, files, spokes), ceiling_tokens=ceiling, context_tokens=ctx, chooser=cfg["chooser"])
+    rec.update(ui=detect_ui(task, files, spokes), ceiling_tokens=ceiling, context_tokens=ctx, chooser=cfg["chooser"],
+               expected=[s.name for s in hub] + full_order(spokes) + lf_expected, full_set=cfg["full_set"])
+    if cfg["full_set"] == "on":
+        # factory-171: every installed builder skill, every round, for every target; no chooser call.
+        order = [(s.name, "always on") for s in hub] + [(n, FULL_SET_REASON) for n in full_order(spokes)]
+        body, used, dropped = render(root, catalog, order, ceiling, claude=is_claude)
+        rec.update(source="full set", skills=used, dropped=dropped, tokens=sum(u["tokens"] for u in used),
+                   block=block(body, "full set", card, round_num, "builder"))
+        return _finish(rec)
     chosen: Optional[List[Tuple[str, str]]] = None
     source = "rules"
     if prior is not None:
@@ -539,7 +605,7 @@ def choose_builder(*, card: str, round_num: int, task: str, files: Sequence[str]
             d["glob"], d["path"] = hits[d["name"]]
     rec.update(source=source, skills=used, dropped=dropped, tokens=sum(u["tokens"] for u in used),
                block=block(body, source, card, round_num, "builder"))
-    return rec
+    return _finish(rec)
 
 
 def reviewer_selection(*, card: str, round_num: int, task: str, files: Sequence[str], builder_rec: Optional[Dict[str, Any]],
@@ -548,22 +614,34 @@ def reviewer_selection(*, card: str, round_num: int, task: str, files: Sequence[
     cfg = load_config(repo, home, env)
     rec: Dict[str, Any] = {"role": "reviewer", "card": card, "round": round_num}
     if cfg["skill_packs"] == "off":
-        rec.update(source="off", skills=[], block="")
-        return rec
+        rec.update(source="off", skills=[], block="", expected=[])
+        return _finish(rec)
     root = skills_root(repo, home, env)
     if root is None:
-        rec.update(source="unavailable", skills=[], block="")
-        return rec
+        rec.update(source="unavailable", skills=[], block="", expected=[])
+        return _finish(rec)
     catalog = load_catalog(root, cfg)
     spokes = [s for s in catalog if s.kind == "spoke"]
+    reviewers = [s for s in catalog if s.kind == "reviewer"]
     ui = detect_ui(task, files, spokes) or bool((builder_rec or {}).get("ui"))
-    want = ["factory-review-core", "factory-diff-security"] + (["factory-ui-review"] if ui else [])
-    order = [(n, "reviewer skill: always attached for the Claude reviewer" if n != "factory-ui-review" else "UI diff") for n in want]
+    core = ["factory-review-core", "factory-diff-security"]
+    if cfg["full_set"] == "on":
+        # factory-171: every installed reviewer skill, UI diff or not.
+        want = [n for n in core if n in {s.name for s in reviewers}] + sorted(s.name for s in reviewers if s.name not in core)
+        source = "full set"
+    else:
+        want = core + (["factory-ui-review"] if ui else [])
+        source = "rules (reviewer skills always attached)"
+    order = [(n, "reviewer skill: always attached for the Claude reviewer" if n != "factory-ui-review"
+              else ("UI diff" if ui else FULL_SET_REASON)) for n in want]
     ceiling = int(cfg["reviewer_max_tokens"])
-    body, used, dropped = render(root, [s for s in catalog if s.kind == "reviewer"], order, ceiling, claude=True)
-    rec.update(ui=ui, source="rules (reviewer skills always attached)", skills=used, dropped=dropped,
-               ceiling_tokens=ceiling, tokens=sum(u["tokens"] for u in used), block=block(body, "rules", card, round_num, "reviewer"))
-    return rec
+    body, used, dropped = render(root, reviewers, order, ceiling, claude=True)
+    rec.update(ui=ui, source=source, skills=used, dropped=dropped, full_set=cfg["full_set"],
+               expected=[n for n in core if n in {s.name for s in reviewers}]
+               + sorted(s.name for s in reviewers if s.name not in core),
+               ceiling_tokens=ceiling, tokens=sum(u["tokens"] for u in used),
+               block=block(body, "full set" if source == "full set" else "rules", card, round_num, "reviewer"))
+    return _finish(rec)
 
 
 def write_record(jobs_dir: Path, card: str, round_num: int, rec: Dict[str, Any], key: str) -> Path:
@@ -588,17 +666,26 @@ def read_record(jobs_dir: Path, card: str, round_num: int, key: str) -> Optional
 
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
-    p = argparse.ArgumentParser(description="Print the factory-skills prompt block for a card round")
-    p.add_argument("role", choices=["builder", "reviewer"])
+    p = argparse.ArgumentParser(description="Print the factory-skills prompt block for a card round, or check "
+                                            "that a round's record loaded the expected set (check: exit 1 if not)")
+    p.add_argument("role", choices=["builder", "reviewer", "check"])
     p.add_argument("--card", required=True)
     p.add_argument("--round", type=int, required=True)
-    p.add_argument("--task-file", required=True)
+    p.add_argument("--task-file", default=None, help="the card (builder, reviewer)")
     p.add_argument("--jobs-dir", required=True)
     p.add_argument("--repo", default=None)
     p.add_argument("--worktree", default=None)
     p.add_argument("--base", default=None, help="git base for the diff file list (reviewer)")
     p.add_argument("--engine", default="hermes")
+    p.add_argument("--local-factory", choices=["yes", "no", "auto"], default="auto",
+                   help="builder: whether the job's prompt carries the local-factory rules (auto = look it up)")
+    p.add_argument("--of", choices=["builder", "reviewer"], default="builder", help="check: which record to check")
     a = p.parse_args(argv)
+    if a.role == "check":
+        rec = read_record(Path(a.jobs_dir), a.card, a.round, a.of)
+        chk = (rec or {}).get("check") or {"ok": False, "reason": f"no {a.of} skills record for this round"}
+        print(check_line(a.of, chk))
+        return 0 if chk.get("ok") else 1
     try:
         repo = Path(a.repo) if a.repo else None
         task = Path(a.task_file).read_text(encoding="utf-8", errors="replace")
@@ -610,8 +697,13 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             diff, note = fix_round_paths(a.worktree, a.base, prior) if a.round > 1 else ([], "")
             if prior and prior.get("source") in (None, "off", "unavailable"):
                 prior = None
+            if a.local_factory == "auto":
+                from factory.runner import factory_skill_prompt  # the job adds local-factory with this same lookup
+                lf = bool(factory_skill_prompt.prompt_block(repo=repo or REPO_ROOT))
+            else:
+                lf = a.local_factory == "yes"
             rec = choose_builder(card=a.card, round_num=a.round, task=task, files=files, engine=a.engine, repo=repo,
-                                 prior=prior, diff_paths=diff, path_note=note)
+                                 prior=prior, diff_paths=diff, path_note=note, local_factory_loaded=lf)
         else:
             rec = reviewer_selection(card=a.card, round_num=a.round, task=task, files=files, repo=repo,
                                      builder_rec=read_record(Path(a.jobs_dir), a.card, a.round, "builder"))

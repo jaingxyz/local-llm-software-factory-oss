@@ -2,6 +2,7 @@
 
 Never queues a Claude coding round when the flag is on (default). No real Claude CLI.
 """
+import json
 import subprocess
 from pathlib import Path
 
@@ -9,6 +10,17 @@ import pytest
 
 from factory.inbox.processor import load_queue
 from factory.runner import coder_fallback, timeout_split
+
+
+@pytest.fixture(autouse=True)
+def _default_claude_auth_order(monkeypatch):
+    """Start every test in native-first mode, whatever the host or job exports.
+
+    Factory jobs run with FACTORY_CLAUDE_AUTH=tokenfile, which flips the Claude
+    call order. Tests that want token-file-first set it themselves.
+    """
+    monkeypatch.delenv("FACTORY_CLAUDE_AUTH", raising=False)
+
 
 PARENT = "factory-127-vm-on-demand-guest-gate"
 
@@ -421,3 +433,170 @@ def test_call_claude_cli_retries_when_native_exits_zero_with_auth_text(tmp_path)
     assert out == "VERDICT: SPLIT\n"
     assert len(calls) == 2
     assert calls[0] is None
+
+
+def test_call_claude_cli_tokenfile_first_skips_native(tmp_path, monkeypatch):
+    token = tmp_path / "claude-token"
+    token.write_text("secret-oauth-tok\n")
+    monkeypatch.setenv("FACTORY_CLAUDE_AUTH", "tokenfile")
+    calls = []
+
+    def run(prompt, env):
+        calls.append(env)
+        assert env is not None
+        assert env.get("CLAUDE_CODE_OAUTH_TOKEN") == "secret-oauth-tok"
+        return _Proc(0, stdout="VERDICT: DONE\n")
+
+    out = timeout_split.call_claude_cli("review this", run_fn=run, token_file=str(token))
+    assert out == "VERDICT: DONE\n"
+    assert len(calls) == 1
+    assert calls[0] is not None
+
+
+def test_call_claude_cli_tokenfile_first_retries_native_on_auth_failure(tmp_path, monkeypatch):
+    token = tmp_path / "claude-token"
+    token.write_text("secret-oauth-tok\n")
+    monkeypatch.setenv("FACTORY_CLAUDE_AUTH", "tokenfile")
+    calls = []
+
+    def run(prompt, env):
+        calls.append(env)
+        if env is not None:
+            return _Proc(1, stdout="", stderr="Failed to authenticate: OAuth session expired and could not be refreshed")
+        return _Proc(0, stdout="VERDICT: DONE\n")
+
+    out = timeout_split.call_claude_cli("review this", run_fn=run, token_file=str(token))
+    assert out == "VERDICT: DONE\n"
+    assert len(calls) == 2
+    assert calls[0] is not None
+    assert calls[1] is None
+
+
+def test_call_claude_cli_tokenfile_mode_without_token_stays_native_first(tmp_path, monkeypatch):
+    monkeypatch.setenv("FACTORY_CLAUDE_AUTH", "tokenfile")
+    calls = []
+
+    def run(prompt, env):
+        calls.append(env)
+        return _Proc(0, stdout="VERDICT: DONE\n")
+
+    out = timeout_split.call_claude_cli("review this", run_fn=run, token_file=str(tmp_path / "missing"))
+    assert out == "VERDICT: DONE\n"
+    assert calls == [None]
+
+
+def _no_git(cmd, cwd):
+    return 1, "unexpected"
+
+
+def test_collect_partial_work_drops_denial_lines_and_flags_context_pressure(env):
+    Path(env["jobs"], f"{PARENT}.r1.log").write_text(
+        "ENGINE START engine=hermes\n"
+        "SCOPEDENIED: tag engine=hermes sandbox proc=python3.14 op=file-read target=/h/Library/Containers/x/Data\n"
+        "SCOPEDENIED: tag engine=hermes sandbox proc=bash op=file-write-create target=/h/wt/blocked.txt\n"
+        "WATCHDOG timeout 3480s\n"
+    )
+    Path(env["jobs"], f"{PARENT}.r1.hermes.out").write_text(
+        "Session compressed 9 times — accuracy may degrade.\n"
+    )
+    blob = timeout_split.collect_partial_work(env["worktree"], env["jobs"], PARENT, 1, runner=_no_git)
+    assert "WATCHDOG timeout" in blob
+    assert "Library/Containers" not in blob
+    assert "1 line(s) omitted" in blob
+    assert "op=file-write-create" in blob  # non-read denials are kept: they could be the real cause
+    assert "compressed 9 times" in blob
+
+
+def test_split_evidence_never_carries_a_bare_denial_total(env):
+    """A reviewer given 'denials=126' once wrote that the round spent its window walking ~/Library."""
+    Path(env["jobs"], f"{PARENT}.r1.log").write_text(
+        "ENGINE START engine=hermes\n"
+        "SCOPEDENIED: tag engine=hermes sandbox proc=python3.14 op=file-read target=/h/Library/Containers/x/Data\n"
+        "SCOPEDENIED: tag engine=hermes (+79 more in the card report)\n"
+        "SCOPE DONE factory-scope:c:r1 engine=hermes rc=-2 denials=126 alerts=3\n"
+        "HERMES TOOLCALLS total=176 outside_worktree=0 library=0 (the model's own tool calls)\n"
+    )
+    blob = timeout_split.collect_partial_work(env["worktree"], env["jobs"], PARENT, 1, runner=_no_git)
+    assert "denials=126" not in blob and "more in the card report" not in blob
+    assert "SCOPE DONE factory-scope:c:r1 engine=hermes rc=-2 alerts=3" in blob
+    assert "HERMES TOOLCALLS total=176 outside_worktree=0" in blob
+    assert "2 line(s) omitted" in blob and "Do not cite them as a cause" in blob
+
+
+def test_apply_split_children_take_the_parents_place_in_the_queue(env):
+    other = {"card": "other-card", "after": None, "order": "listed", "rebase_to": "main", "source": "t", "ts": "x"}
+    waiter = {"card": "waits-on-parent", "after": PARENT, "order": "sequential", "rebase_to": "main",
+              "source": "t", "ts": "x"}
+    Path(env["inbox"], "state", "queue.json").write_text(json.dumps({"cards": [other, waiter], "updated": "x"}))
+    result = timeout_split.apply(
+        card=PARENT, rnd=1, status="aborted watchdog-timeout",
+        tasks_dir=env["tasks"], jobs_dir=env["jobs"], worktree=env["worktree"],
+        inbox_dir=env["inbox"], flags_path=env["flags"],
+        claude_fn=lambda prompt: SPLIT_PLAN,
+    )
+    assert result.ok is True
+    queue = load_queue(env["inbox"])
+    assert [e["card"] for e in queue] == ["other-card", f"{PARENT}-a", f"{PARENT}-b", "waits-on-parent"]
+    assert queue[-1]["after"] == f"{PARENT}-b"
+    assert queue[1]["after"] is None and queue[2]["after"] == f"{PARENT}-a"
+    before = [e["card"] for e in queue]
+    again = timeout_split.apply(  # a retried split keeps the same order
+        card=PARENT, rnd=1, status="aborted watchdog-timeout",
+        tasks_dir=env["tasks"], jobs_dir=env["jobs"], worktree=env["worktree"],
+        inbox_dir=env["inbox"], flags_path=env["flags"],
+        claude_fn=lambda prompt: SPLIT_PLAN,
+    )
+    assert again.ok is False  # sub-cards already exist, so nothing is rewritten
+    assert [e["card"] for e in load_queue(env["inbox"])] == before
+
+
+def test_is_split_child_detects_render_subcard_marker(env):
+    child = f"{PARENT}-a"
+    sub = timeout_split.SubCard(card_id=child, title="Helper", order=1, scope=["one"])
+    Path(env["tasks"], f"{child}.md").write_text(
+        timeout_split.render_subcard(sub, PARENT, _parent_text(), 1, "review")
+    )
+    assert timeout_split.is_split_child(child, env["tasks"]) is True
+    assert timeout_split.is_split_child(PARENT, env["tasks"]) is False
+    assert timeout_split.is_split_child(child, None) is False
+    assert timeout_split.is_split_child(None, env["tasks"]) is False
+    assert timeout_split.is_split_child("missing-card", env["tasks"]) is False
+
+
+def test_coder_fallback_split_child_timeout_escalates_to_claude(env):
+    """A timeout-split child that times out again must not split into grandchildren."""
+    child = f"{PARENT}-a"
+    sub = timeout_split.SubCard(card_id=child, title="Helper", order=1, scope=["one"])
+    Path(env["tasks"], f"{child}.md").write_text(
+        timeout_split.render_subcard(sub, PARENT, _parent_text(), 1, "review")
+    )
+    Path(env["jobs"], f"{child}.r1.log").write_text(
+        "ENGINE START engine=hermes\nWATCHDOG timeout 3480s\n"
+    )
+    d = coder_fallback.decide(
+        card=child, round=1, engine="hermes", status="aborted watchdog-timeout",
+        jobs_dir=env["jobs"], tasks_dir=env["tasks"], scripts_dir=env["scripts"],
+        active_crons=set(), agent_running=lambda: False,
+        state_dir=env["learn"], flags_path=env["flags"],
+    )
+    assert d.action == "queue"
+    assert d.to_engine == "claude"
+    assert d.action != "timeout-split"
+
+
+def test_coder_fallback_split_child_stalled_escalates_to_claude(env):
+    child = f"{PARENT}-a"
+    sub = timeout_split.SubCard(card_id=child, title="Helper", order=1, scope=["one"])
+    Path(env["tasks"], f"{child}.md").write_text(
+        timeout_split.render_subcard(sub, PARENT, _parent_text(), 1, "review")
+    )
+    d = coder_fallback.decide(
+        card=child, round=1, engine="hermes", status="aborted stalled",
+        jobs_dir=env["jobs"], tasks_dir=env["tasks"], scripts_dir=env["scripts"],
+        active_crons=set(), agent_running=lambda: False,
+        state_dir=env["learn"], flags_path=env["flags"],
+    )
+    assert d.action == "queue"
+    assert d.to_engine == "claude"
+    assert d.action != "timeout-split"
+

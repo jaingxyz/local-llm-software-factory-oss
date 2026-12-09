@@ -31,6 +31,9 @@
 /* factory-89 time-range control */
 .fm-time-range { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 16px; }
 .fm-time-range-label { font-weight: 600; font-size: 0.9rem; }
+.fm-board { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-bottom: 8px; }
+.fm-board select { background: transparent; color: inherit; padding: 3px 8px; font-size: 0.85rem; max-width: 100%;
+  border: 1px solid rgba(127, 127, 127, 0.4); border-radius: 6px; }
 .fm-time-range-presets { display: flex; flex-wrap: wrap; gap: 4px; }
 .fm-time-range-custom { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; font-size: 0.85rem; }
 .fm-time-range-custom input { background: transparent; color: inherit; padding: 2px 6px;

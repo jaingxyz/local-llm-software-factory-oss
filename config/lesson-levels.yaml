@@ -1,0 +1,6 @@
+# Two-level lessons (flag lesson_levels, a sub-setting of learning_loop; docs/learning-loop.md).
+# Read by factory/learn/lesson_levels.py. A missing or out-of-range value uses the default shown.
+token_budget: 600     # max tokens of lesson text added to a coding prompt (separate from the 800-token KB-recall budget); 50..4000
+stale_days: 60        # retire a proposed/approved lesson with no use and no new evidence for this many days; 1..3650
+max_lessons: 8        # max lessons injected per prompt (project + global); 1..20
+max_text_chars: 160   # max length of one stored lesson line; 40..400

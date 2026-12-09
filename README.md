@@ -50,7 +50,7 @@ All configuration lives in `config/`:
 |------|---------|
 | `config/factory-flags.yaml` | Feature flags — every flag's OFF value = plain Hermes pipeline behaviour. See [Flags & Kill Switch](docs/design/flags-and-kill-switch.md). |
 | `config/cost-caps.yaml` | Cost caps — defaults are $0 per card, per day. See [Flags & Kill Switch](docs/design/flags-and-kill-switch.md). |
-| `config/engines.yaml` | Engine command definitions (hermes, strands, antigravity). See [Architecture](docs/design/architecture.md#engines). |
+| `config/engines.yaml` | Engine command definitions (hermes, strands, antigravity). See [Architecture](docs/design/architecture.md#factoryengine--coding-engine-adapters). |
 | `config/repos.yaml` | Data classification (class-O vs class-P repos). See [Class-P / Local-Only Policy](docs/design/data-classes-and-local-only.md). |
 | `config/model-endpoints.yaml` | Local model endpoint registry (default: `rapid-mlx-local` → `http://127.0.0.1:8000/v1`, model `mlx-community/Inkling-2-Mini-4bit`). |
 

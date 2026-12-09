@@ -249,3 +249,85 @@ def test_sequential_wait_on_stalled_card_acked_once_and_shown(env, capsys):
     assert order_eligible(eligible, {"factory-18a": "merged"}, set(), inbox, report_runner=rr) == ["factory-18b"]
     assert load_waiting(inbox) == {}
     assert len(reports) == 1
+
+
+def _seed_queue(inbox, entries):
+    os.makedirs(os.path.join(inbox, "state"), exist_ok=True)
+    with open(os.path.join(inbox, "state", "queue.json"), "w") as f:
+        json.dump({"cards": entries, "updated": "2026-12-06 00:00:00"}, f)
+
+
+def _entry(card, after=None):
+    return {"card": card, "after": after, "order": "sequential", "rebase_to": "main", "source": "t", "ts": "x"}
+
+
+def test_replaces_puts_children_before_cards_waiting_on_held_parent(env):
+    from factory.inbox.processor import apply_decision
+    from factory.inbox.schema import Decision
+
+    tasks, inbox, _reports, _rr = env
+    queue = [_entry("factory-20-widgets"), _entry("factory-18b", "factory-18a")]
+    _seed_queue(inbox, queue)
+    d = Decision(release=["factory-18c", "factory-31"], hold=["factory-18a"], order="sequential", rebase_to="main")
+    apply_decision(d, "split", tasks, inbox, replaces="factory-18a")
+    got = load_queue(inbox)
+    # no queue slot for the parent and 18b waits on it: children go right before 18b
+    assert [e["card"] for e in got] == ["factory-20-widgets", "factory-18c", "factory-31", "factory-18b"]
+    assert got[-1]["after"] == "factory-31"
+    assert got[1]["after"] is None and got[2]["after"] == "factory-18c"
+
+
+def test_replaces_takes_the_parents_old_queue_slot(env):
+    from factory.inbox.processor import apply_decision
+    from factory.inbox.schema import Decision
+
+    tasks, inbox, _reports, _rr = env
+    _seed_queue(inbox, [_entry("factory-20-widgets"), _entry("factory-18a"), _entry("factory-18b", "factory-18a")])
+    d = Decision(release=["factory-31", "factory-25"], hold=["factory-18a"], order="sequential", rebase_to="main")
+    apply_decision(d, "split", tasks, inbox, replaces="factory-18a")
+    got = load_queue(inbox)
+    assert [e["card"] for e in got] == ["factory-20-widgets", "factory-31", "factory-25", "factory-18b"]
+    assert got[-1]["after"] == "factory-25"
+
+
+def test_without_replaces_released_cards_still_append(env):
+    from factory.inbox.processor import apply_decision
+    from factory.inbox.schema import Decision
+
+    tasks, inbox, _reports, _rr = env
+    _seed_queue(inbox, [_entry("factory-18b", "factory-18a")])
+    d = Decision(release=["factory-31"], hold=["factory-18a"], order="sequential", rebase_to="main")
+    apply_decision(d, "manual", tasks, inbox)
+    got = load_queue(inbox)
+    assert [e["card"] for e in got] == ["factory-18b", "factory-31"]
+    assert got[0]["after"] == "factory-18a"
+
+
+def test_replaces_is_idempotent_and_repoints_every_waiter(env):
+    from factory.inbox.processor import apply_decision
+    from factory.inbox.schema import Decision
+
+    tasks, inbox, _reports, _rr = env
+    _seed_queue(inbox, [
+        _entry("factory-20-widgets"),
+        _entry("factory-18b", "factory-18a"),
+        _entry("factory-25", "factory-18a"),
+    ])
+    d = Decision(release=["factory-31", "factory-18c"], hold=["factory-18a"], order="sequential", rebase_to="main")
+    apply_decision(d, "split", tasks, inbox, replaces="factory-18a")
+    first = load_queue(inbox)
+    assert [e["card"] for e in first] == ["factory-20-widgets", "factory-31", "factory-18c", "factory-18b", "factory-25"]
+    assert [e["after"] for e in first] == [None, None, "factory-31", "factory-18c", "factory-18c"]
+    apply_decision(d, "split", tasks, inbox, replaces="factory-18a")
+    assert [(e["card"], e["after"]) for e in load_queue(inbox)] == [(e["card"], e["after"]) for e in first]
+
+
+def test_replaces_with_no_parent_slot_and_no_waiter_appends(env):
+    from factory.inbox.processor import apply_decision
+    from factory.inbox.schema import Decision
+
+    tasks, inbox, _reports, _rr = env
+    _seed_queue(inbox, [_entry("factory-20-widgets")])
+    d = Decision(release=["factory-31"], hold=["factory-18a"], order="listed", rebase_to="main")
+    apply_decision(d, "split", tasks, inbox, replaces="factory-18a")
+    assert [e["card"] for e in load_queue(inbox)] == ["factory-20-widgets", "factory-31"]

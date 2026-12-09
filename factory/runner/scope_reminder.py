@@ -1,9 +1,11 @@
 """Always-on scope reminder for coding prompts, and one local scope retry after an empty round.
 
 Two Hermes rounds on 3 Dec 2026 ended empty (rc=0, no commits) after 120 and 205 sandbox read
-denials, mostly under ``~/Library``: the model walked the home directory instead of the worktree.
-The sandbox refused every read, but the round still burned its budget and the class P cloud
-fallback was refused, so the card sat behind a ``.failed`` marker.
+denials, mostly under ``~/Library``. That was read at the time as the model walking the home
+directory; the 6 Dec 2026 audit showed most of those denials are Hermes' own start-up scan of every
+process's cwd (see ``hermes_builder.seed_scratch_stamp``), which no longer runs inside a round, so
+the count now reflects reads that really came from the round. The round still burned its budget and
+the class P cloud fallback was refused, so the card sat behind a ``.failed`` marker.
 
 * :func:`reminder` is the text ``factory-job.sh`` puts at the top and the bottom of every coding
   prompt: stay in the worktree, never read ``~/Library``, ``~/.hermes`` outside the repo, other

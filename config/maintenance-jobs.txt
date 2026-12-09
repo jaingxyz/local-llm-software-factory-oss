@@ -1,0 +1,3 @@
+# Extra Hermes cron job names that count as maintenance (factory/maintenance/lock.py).
+# Jobs whose name or tags look like maintenance (maint, dream, curat, prun, consolidat) are found
+# automatically from the Hermes cron list; list other names here, one per line.

@@ -23,6 +23,7 @@
   const PRESETS = [["1h", "Last 1h"], ["6h", "Last 6h"], ["24h", "Last 24h"], ["7d", "Last 7d"],
     ["30d", "Last 30d"], ["all", "All"]];
   const WINDOW_KEYS = ["range", "from", "to"];
+  const BOARD_KEY = "board";
 
   const Card = C.Card || ((p) => h("div", { className: "fm-card " + (p.className || "") }, p.children));
   const CardContent = C.CardContent || ((p) => h("div", { className: "fm-card-body" }, p.children));
@@ -289,6 +290,39 @@
           h("p", { className: "fm-muted" }, "Total added: " + gapText(l.lessons_added_total)))));
   }
 
+  // Factory lessons (two-level learning loop): lessons added per day (global / project), lessons
+  // used in coding prompts, and the repeat-mistake rate. Ids, levels and counts only, never lesson text.
+  function FactoryLessonsView(props) {
+    const f = props.lessons;
+    const title = "Factory lessons (global and per repo)";
+    if (!f) return h(Section, { title }, h("div", { className: "fm-empty" }, "Factory lessons view not present (see gaps)."));
+    const added = f.added_total, used = f.used, rep = f.repeat_mistakes;
+    const gaps = f.gaps || [];
+    return h(Section, { title },
+      gaps.length ? h("ul", { className: "fm-muted", "aria-label": "Factory lessons data gaps" },
+        gaps.map((g, i) => h("li", { key: i }, g.detail))) : null,
+      h("div", { className: "fm-stats" },
+        h(Stat, { label: "Global lessons", value: added ? num(added.global) : "gap" }),
+        h(Stat, { label: "Project lessons", value: added ? num(added.project) : "gap" }),
+        h(Stat, { label: "Rounds with lessons", value: used ? num(used.rounds_with_lessons) : "gap" }),
+        h(Stat, { label: "Lesson uses", value: used ? num(used.lesson_uses) : "gap" }),
+        h(Stat, { label: "Repeat-mistake rate", value: rep && rep.rate !== null ? pct(rep.rate) : "gap" }),
+        h(Stat, { label: "Repeat rounds", value: rep ? num(rep.repeat_rounds) + " / " + num(rep.evaluated_rounds) : "gap" })),
+      h("div", { className: "fm-grid" },
+        h("div", null, h("h4", { className: "fm-h4" }, "Lessons added per day"),
+          f.added_by_day ? h(KeyValueTable, { columns: ["Date", "Global", "Project"],
+            empty: "No dated lessons yet",
+            rows: f.added_by_day.map((d) => [d.date, num(d.global), num(d.project)]) })
+            : h("div", { className: "fm-empty" }, "Unknown: no lesson store found.")),
+        h("div", null, h("h4", { className: "fm-h4" }, "Most used lessons"),
+          f.top_used ? h(KeyValueTable, { columns: ["Lesson id", "Level", "Uses"],
+            empty: "No lessons injected yet",
+            rows: f.top_used.map((u) => [u.id, u.level || "global", num(u.uses)]) })
+            : h("div", { className: "fm-empty" }, "Unknown: no lesson artifacts."))),
+      rep && rep.examples && rep.examples.length ? h(KeyValueTable, { columns: ["Card", "Round", "Time (PT)", "Repeated lesson", "Level"],
+        rows: rep.examples.map((e) => [e.card, num(e.round), fmtTime(e.time), e.lesson_id, e.level]) }) : null);
+  }
+
   // factory-91: memory headroom, admission queue/refusals, DEGRADE/OOM events (docs/oom-guard.md)
   function MemoryView(props) {
     const m = props.memory;
@@ -422,6 +456,50 @@
     const s = q.toString();
     window.history.pushState(null, "", window.location.pathname + (s ? "?" + s : "") + window.location.hash);
   }
+  // --- factory-157: board <-> URL query (?board=<slug>; none or "all" = All boards).
+  // Only the board key is touched, so profile and range/from/to stay in the URL.
+  function readBoard() {
+    const b = (new URLSearchParams(window.location.search).get(BOARD_KEY) || "").trim().toLowerCase();
+    return b === "all" ? "" : b;
+  }
+  function writeBoard(slug) {
+    const q = new URLSearchParams(window.location.search);
+    if (slug) q.set(BOARD_KEY, slug); else q.delete(BOARD_KEY);
+    const s = q.toString();
+    window.history.pushState(null, "", window.location.pathname + (s ? "?" + s : "") + window.location.hash);
+  }
+  function apiQuery(w, board) {
+    const q = new URLSearchParams(windowQuery(w));
+    if (board) q.set(BOARD_KEY, board);
+    return q.toString();
+  }
+
+  function BoardControl(props) {
+    const boards = props.boards || [];
+    const known = boards.some((b) => b.slug === props.value);
+    return h("div", { className: "fm-board" },
+      h("label", { htmlFor: "fm-board-select", className: "fm-time-range-label" }, "Board"),
+      " ",
+      h("select", { id: "fm-board-select", value: props.value || "all",
+        onChange: (e) => props.onChange(e.target.value === "all" ? "" : e.target.value) },
+        h("option", { value: "all" }, "All boards"),
+        boards.map((b) => h("option", { key: b.slug, value: b.slug }, b.name || b.slug)),
+        props.value && !known ? h("option", { value: props.value }, props.value + " (not listed)") : null));
+  }
+
+  function KanbanCounts(props) {
+    const byBoard = props.byBoard;
+    const total = props.counts;
+    if (!byBoard && !total) return h("div", { className: "fm-empty" }, "No Kanban counts (see gaps).");
+    const rows = byBoard || [{ slug: "", name: "Factory board", counts: total }];
+    const statuses = [];
+    rows.forEach((b) => Object.keys(b.counts || {}).forEach((s) => { if (statuses.indexOf(s) < 0) statuses.push(s); }));
+    statuses.sort();
+    const body = rows.map((b) => [b.name || b.slug].concat(statuses.map((s) => num((b.counts || {})[s] || 0))));
+    if (rows.length > 1) body.push(["All boards"].concat(statuses.map((s) => num((total || {})[s] || 0))));
+    return h(KeyValueTable, { columns: ["Board"].concat(statuses), rows: body, empty: "No boards" });
+  }
+
   function activePreset(w) {
     if (w.from || w.to) return w.range ? null : "custom";
     return w.range || "all";
@@ -471,19 +549,24 @@
 
   function FactoryMetricsPage() {
     const [win, setWin] = useState(readWindow);
+    const [board, setBoard] = useState(readBoard);
+    const [boards, setBoards] = useState([]);
     const [data, setData] = useState(null);
     const [error, setError] = useState(null);
-    const qs = windowQuery(win);
+    const qs = apiQuery(win, board);
 
     const load = useCallback(() => {
-      SDK.fetchJSON(`${API}/snapshot${qs ? "?" + qs : ""}`).then((d) => { setData(d); setError(null); })
-        .catch((e) => setError(String(e && e.message ? e.message : e)));
+      SDK.fetchJSON(`${API}/snapshot${qs ? "?" + qs : ""}`).then((d) => {
+        setData(d); setError(null);
+        if (d && Array.isArray(d.boards)) setBoards(d.boards);
+      }).catch((e) => setError(String(e && e.message ? e.message : e)));
     }, [qs]);
 
     const selectWindow = useCallback((w) => { writeWindow(w); setData(null); setWin(readWindow()); }, []);
+    const selectBoard = useCallback((b) => { writeBoard(b); setData(null); setBoard(readBoard()); }, []);
 
     useEffect(() => {
-      const onPop = () => { setData(null); setWin(readWindow()); };
+      const onPop = () => { setData(null); setWin(readWindow()); setBoard(readBoard()); };
       window.addEventListener("popstate", onPop);
       return () => window.removeEventListener("popstate", onPop);
     }, []);
@@ -499,13 +582,17 @@
       return () => clearInterval(t);
     }, [load]);
 
-    const controls = h(TimeRangeControl, { value: win, onChange: selectWindow });
+    const controls = h("div", null,
+      h(BoardControl, { value: board, boards: boards, onChange: selectBoard }),
+      h(TimeRangeControl, { value: win, onChange: selectWindow }));
     const top = (extra) => h("div", null,
       h("div", { className: "fm-header" }, h("h2", { className: "fm-h2" }, "Factory metrics"), extra || null),
       controls);
     if (error) return h("div", { className: "fm-root" }, top(),
       h("div", { className: "fm-error" }, "Error: " + error + " ",
-        h("button", { type: "button", className: "fm-time-btn", onClick: () => selectWindow({}) }, "Show all time")));
+        h("button", { type: "button", className: "fm-time-btn", onClick: () => selectWindow({}) }, "Show all time"),
+        board ? h("button", { type: "button", className: "fm-time-btn", onClick: () => selectBoard("") },
+          "Show all boards") : null));
     if (!data) return h("div", { className: "fm-root" }, top(), "Loading factory metrics…");
 
     const gaps = data.gaps || [];
@@ -528,6 +615,8 @@
     const wnd = data.window;
     const series = data.series;
     const gran = series ? series.granularity : null;
+    const sel = data.board || {};
+    const boardLabel = sel.slug ? "Board: " + (sel.name || sel.slug) : "All boards";
 
     return h("div", { className: "fm-root" },
       top(h("span", { className: "fm-muted" },
@@ -536,7 +625,8 @@
         " ", h(Button, { onClick: refresh, className: "fm-refresh" }, "Refresh"))),
       h("div", { className: "fm-window", role: "status" },
         h("b", null, "Showing: "),
-        wnd ? wnd.label : "All time (no filter)",
+        boardLabel + " · ",
+        wnd ? wnd.label : "All time",
         h("span", { className: "fm-muted" }, " · times in America/Los_Angeles (PT)"
           + (wnd ? " · in progress / held / queued are as of now" : ""))),
       h("p", { className: "fm-headline" }, wnd
@@ -576,10 +666,13 @@
           h(LineChart, { label: "Tests passing",
             data: (data.tests_growth || []).map((d) => ({ label: d.date, value: d.passed })) }))),
       h(Section, { title: "Cards" }, h(CardTable, { rows: (data.cards || {}).table })),
+      h(Section, { title: sel.slug ? "Kanban counts (" + (sel.name || sel.slug) + ")" : "Kanban counts (all boards)" },
+        h(KanbanCounts, { counts: (data.cards || {}).kanban_counts, byBoard: (data.cards || {}).kanban_by_board })),
       h(PublishView, { publish: data.publish }),
       h(MemoryView, { memory: data.memory }),
       h(LoraView, { lora: data.lora }),
       h(LessonsView, { lessons: data.lessons }),
+      h(FactoryLessonsView, { lessons: data.factory_lessons }),
       h("div", { className: "fm-grid" },
         h(Section, { title: "Builder engines" },
           h(KeyValueTable, { columns: ["Engine", "Class", "Rounds", "Reviewed", "Approved", "Rate", "Failed", "Median min"],
@@ -602,13 +695,14 @@
               ["paid cloud", num(cost.paid_cloud_runs)], ["dollars", cost.dollars === null ? "no record" : num(cost.dollars)]] }),
           h("p", { className: "fm-muted" }, cost.note || ""))),
       h(Section, { title: "Models" },
-        h(KeyValueTable, { columns: ["Model (serve.log)", "Completions", "Tokens", "Median tok/s", "Median TTFT s"],
+        h(KeyValueTable, { columns: ["Model", "Completions", "Tokens", "Median tok/s", "Median TTFT s"],
           empty: "No serve.log figures",
           rows: Object.keys(models).map((m) => { const x = models[m];
-            return [m, x.completions, x.tokens, num(x.median_tok_s), num(x.median_ttft_s)]; }) }),
+            return [x.current ? m + " (current)" : m, x.completions, x.tokens, num(x.median_tok_s), num(x.median_ttft_s)]; }) }),
         h("p", { className: "fm-muted" },
           `serve starts ${num((data.models || {}).serve_starts)} · serve OOM events ${num((data.models || {}).serve_ooms)} · `
-          + `breaker OOM events ${num((data.models || {}).breaker_oom_events)} · health-log OOMs ${num((data.models || {}).health_log_ooms)}`),
+          + `breaker OOM events ${num((data.models || {}).breaker_oom_events)} · health-log OOMs ${num((data.models || {}).health_log_ooms)}`
+          + ((data.models || {}).note ? ` · ${(data.models || {}).note}` : "")),
         h(KeyValueTable, { columns: ["S0 bench (24 Oct)", "Agents", "Context", "Mean TTFT s", "Decode tok/s/agent", "Peak GiB"],
           empty: "No S0 bench file",
           rows: bench.map((b) => [b.file, b.n_agents, b.context_cap, num(b.mean_ttft_s), num(b.mean_agent_decode_tok_s), num(b.peak_used_gib)]) })),
@@ -622,7 +716,7 @@
       h(Section, { title: "Notes and gaps" },
         h("ul", null, gaps.map((g, i) => h("li", { key: i }, h("b", null, g.source), ": ", g.detail))),
         h("p", { className: "fm-muted" },
-          "Every figure comes from local records (job status/tests logs, task files, the software-factory board DB "
+          "Every figure comes from local records (job status/tests logs, task files, the Kanban board DBs "
           + "read-only, git history, serve.log, the S0 bench file, factory-59 summaries). Missing sources are listed "
           + "above, never estimated. Round wall-clock = .prompt mtime → .status mtime. Snapshot: "
           + (served.snapshot_path || "?"))));

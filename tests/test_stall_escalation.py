@@ -306,6 +306,33 @@ def test_failed_marker_ignored_with_hold_or_queued_round(env):
     assert se.detect_all(ctx(env), NOW) == []
 
 
+def _waiting_request(env, card_id, msg):
+    rq = env.tasks.parent / "requests"
+    (rq / "state").mkdir(parents=True, exist_ok=True)
+    (rq / "fix-1.yaml").write_text(f"id: fix-1\naction: fix_round\ncard: {card_id}\nround: 3\n")
+    (rq / "state" / "waiting.json").write_text(json.dumps({"fix-1.yaml": msg}))
+
+
+def test_failed_marker_with_waiting_fix_round_request_is_not_escalated(env):
+    card(env, "factory-90-a")
+    queue(env, "factory-90-a")
+    touch(env.tasks / "factory-90-a.failed", NOW - 50 * MIN, "boom")
+    _waiting_request(env, "factory-90-a", "waiting for factory-89 to merge")
+    assert se.detect_all(ctx(env), NOW) == []
+    res = se.check(ctx(env), now=NOW)
+    assert res["posted"] == [] and res["detected"] == []
+    assert res["waiting"] == ["factory-90-a waiting: waiting for factory-89 to merge"]
+
+
+def test_failed_marker_with_waiting_request_for_another_card_still_escalates(env):
+    card(env, "factory-90-a")
+    queue(env, "factory-90-a")
+    touch(env.tasks / "factory-90-a.failed", NOW - 50 * MIN, "boom")
+    _waiting_request(env, "factory-91-b", "waiting")
+    [c] = se.detect_all(ctx(env), NOW)
+    assert c.key == "failed-marker"
+
+
 def _running(env, card_id="factory-90-a", n=2, log_age=20 * MIN, log_text="engine working\n"):
     touch(env.jobs / f"{card_id}.r{n}.status", NOW - 60 * MIN, "running engine=claude")
     touch(env.jobs / f"{card_id}.r{n}.log", NOW - log_age, log_text)

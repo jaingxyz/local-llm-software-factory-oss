@@ -38,7 +38,8 @@ def test_no_junk_files_in_repo():
 @pytest.mark.parametrize("name", ["-cf", "sub/-x", ".f107dbg", ".f9dbg", "notes.md~", "x.py.rej",
                                   ".x.py.swp", ".DS_Store", "docs/.DS_Store", "dump.tar", "out.tgz",
                                   "a.zip", ".repro_x.py", "tests/test_zz_repro_y.py", ".commit-msg.tmp",
-                                  "COMMIT_MSG.tmp", ".merge-msg.txt"])
+                                  "COMMIT_MSG.tmp", ".merge-msg.txt", "jobs/vm-ondemand.lease",
+                                  "jobs/vm-ondemand.lease.lock"])
 def test_gitignore_ignores_junk_names(name):
     r = _git("check-ignore", "--no-index", "-q", "--", name, check=False)
     assert r.returncode == 0, f".gitignore must ignore {name!r} (factory-108)"
@@ -46,7 +47,8 @@ def test_gitignore_ignores_junk_names(name):
 
 @needs_git
 @pytest.mark.parametrize("name", ["docs/a-b.md", "ops/hermes/factory-job.sh", "factory/x.py",
-                                  "docs/img/pic.png", "bench/results/x.txt", "deploy/cell/images/x.tar"])
+                                  "docs/img/pic.png", "bench/results/x.txt", "deploy/cell/images/x.tar",
+                                  "factory/jobs/x.py"])
 def test_gitignore_keeps_normal_names(name):
     r = _git("check-ignore", "--no-index", "-q", "--", name, check=False)
     assert r.returncode == 1, f".gitignore must not ignore {name!r}"

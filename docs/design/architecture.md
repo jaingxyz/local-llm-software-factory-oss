@@ -7,7 +7,7 @@ Local LLM Software Factory — module overview.
 ```
 local-llm-software-factory/
 ├── config/                  # All YAML configuration
-│   ├── factory-flags.yaml   # Feature flags (45 flags)
+│   ├── factory-flags.yaml   # Feature flags (46 flags)
 │   ├── cost-caps.yaml       # Cost caps ($0 defaults)
 │   ├── engines.yaml         # Engine command definitions
 │   ├── model-endpoints.yaml # Model endpoint registry
@@ -149,6 +149,7 @@ Pure function, no I/O, no network. Rules:
 - **advisor.py** — `advise()` recommends engine, expected rounds, and up to 8 approved lessons per card (highest evidence first). Respects allowlist, class-P rules, and data thresholds (requires 3+ similar cards for data-driven decisions).
 - **history.py** — `parse_history()` scans job artifacts (`*.status`, `*.review.md`, `*.tests.log`, `decisions.jsonl`) into per-card `CardOutcome` records (keywords, files_touched, engine_per_round, rounds_to_merge, blockers).
 - **card_memory.py** — Builds running per-card memory from GitHub PR review comments (or offline fallback), formats as compact memory capped at ~4k chars with open findings first.
+- **lesson_levels.py** — (factory-172, flag `lesson_levels`, a sub-setting of `learning_loop`) two-level lessons: per-target `state/learn/projects/<target>/lessons.json` beside the global `lessons.json`; capture from review findings, abort/fail causes and `lesson:` / `Fix/rule:` notes; merge and stale-retire; injects target then general lessons within a token budget (`config/lesson-levels.yaml`) and writes `<card>.rN.lessons.json`. See `docs/learning-loop.md`.
 
 ### factory/model/ — Model Endpoint Registry (Step 1)
 

@@ -26,7 +26,7 @@ involved.
 | Key | Card | Condition |
 |---|---|---|
 | `queue-idle` | `factory` | All of these hold: the inbox queue has a releasable card, no factory process is running, and no `fj-` round cron is queued. A card is releasable when it is eligible to start but not started, or its round status says it is active but no process runs. The factory process check uses the same `pgrep` pattern as the factory-74 idle watchdog. The stall start is the newest jobs-dir activity or the last merge on main. |
-| `failed-marker` | the card | A queued card has an active `tasks/<card>.failed` (not superseded by a later round or a merge), no `.hold`, and no `fj-<card>-*` cron queued. The stall start is the marker's mtime. |
+| `failed-marker` | the card | A queued card has an active `tasks/<card>.failed` (not superseded by a later round or a merge), no `.hold`, and no `fj-<card>-*` cron queued. The stall start is the marker's mtime. A card with a pending request (`requests/*.yaml`) listed in `requests/state/waiting.json`, such as a fix_round waiting for an earlier card to merge, is not stuck: it is skipped and listed in the pass result as `<card> waiting: <reason>`. |
 | `no-log-growth` | the card | The newest round's status is `running…` or `failed engine=…` (mid-round), and its `<card>.rN.log` has not grown for at least 5 min. Two kinds of intentional wait are excluded. Paused-for-review time from factory-84 (`jobs/overlap.json` intervals, via `overlap.paused_seconds_for`) is subtracted. A round whose last log line is a memory-gate wait (`memgate: …`) is skipped. |
 | `gh-auth` | `factory` | `gh auth status` exits non-zero, or `gh` is missing. A timeout reports nothing. |
 | `engine-auth:<claude\|agy>` | `factory` | A claude or agy round that ended in the last 2 h, and was not `done`, shows an auth error in its status or log tail (`not logged in`, `please run /login`, `invalid api key`, `401`, …). |
@@ -92,3 +92,34 @@ style tokens. `factory-report.sh` adds the webhook key itself, and it never prin
   checker.
 - `no-log-growth` does not subtract time spent waiting on the reviewer. A Claude review that runs longer than
   15 min without log output escalates.
+
+## Merge-aware busy checks (2026-12-07)
+
+Over the weekend of 5-7 Dec 2026 most "factory stalled" pings were false. They fired while the merge step ran:
+the orchestrator tick runs `factory-merge-pr.sh` itself, and that script runs the full test suite twice
+(10-15 min each). During that time no `factory-job.sh` exists and the tick cannot finish, so its `last_run_at`
+goes stale. `factory/merge_aware.py` is shared by the stall escalation and the factory-74 idle-queue watchdog
+(and by the host-only `~/.hermes/bin/factory-report-gate.py` idle check, which calls `merge_aware.merge_activity(jobs_dir, now, queue=..., tasks_dir=...)`). It treats these as busy, not stalled:
+
+| Busy reason | Rule |
+|---|---|
+| `merge-running` | a `factory-merge-pr.sh` process is alive and has made progress in the last 60 min: progress is measured from the process start (`ps -o etime=`) or from the newest log of its own card written since it started |
+| `merge-log-recent` | no merge process, but a merge/test log was written in the last 20 min. An attempt whose main log ends in `FAIL:` (conflicts, GitHub outage) does not count, so repeated failing retries cannot hide a real stall |
+| `approved-awaiting-merge` | a queued card is approved and awaiting merge, approved less than 15 min ago |
+| `queue-recently-changed` | a card entered the queue (entry `ts`) less than 15 min ago |
+| `orchestrator-tick-running` | the tick has held `$TMPDIR/factory-kanban-orchestrator.lock.d` for 10-60 min (a normal short tick does not count, and a lock older than 60 min is stale); a stale `cron:factory-kanban-orchestrator` is then not a stall |
+
+A real stall still alerts:
+
+* `merge-hung`: a merge helper has been alive for 60 min or more and its own card's merge/test logs have not been written since it started. If the process age cannot be read, the helper counts as progressing.
+* Nothing running, nothing merging, a non-held queue and no progress past the grace windows.
+* An approved card still awaiting merge after 15 min (`queue-idle`).
+
+Other rules:
+
+* Before a queued card's `.failed` marker is escalated, the detector checks whether the card's PR is merged:
+  the local `origin/main` ref first, then `gh pr list --state merged`. The `gh` lookup uses
+  `--head card/<card>`, and live `gh` calls are capped at 3 per pass. If it is merged, the marker is stale
+  local bookkeeping ("merged on GitHub but not fast-forwarded") and is not escalated. Results are cached for
+  10 min in `jobs/.stall-gh-merged-cache.json`.
+* The idle-queue watchdog does not ping when every queued card is held (`.hold`).

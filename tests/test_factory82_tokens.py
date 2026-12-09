@@ -394,7 +394,8 @@ def test_job_script_wires_ledger_and_cloud_usage():
     s = (REPO / "ops" / "hermes" / "factory-job.sh").read_text()
     assert 'FACTORY_METRICS_STATE_DIR="${FACTORY_METRICS_STATE_DIR:-$R/state}"' in s
     assert 'FACTORY_TOKEN_PROXY_URL="${FACTORY_TOKEN_PROXY_URL-http://127.0.0.1:18000/v1}"' in s
-    assert s.count("--output-format json > \"$rev_out.json\"") == 2
+    # token-file-first (#274): preferred path + fallback, for both auth orders (4 sites).
+    assert s.count("--output-format json > \"$rev_out.json\"") == 4
     assert s.count("factory.metrics.cloud_usage agy") == 2
     assert "cu_text(){ local rc=$?" in s
 

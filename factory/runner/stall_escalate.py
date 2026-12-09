@@ -11,7 +11,10 @@ Stall conditions (each one is a distinct *reason* with a stable key):
 ``queue-idle``          the inbox queue has a releasable card, no factory process runs, no
                         ``fj-`` round cron is queued, and nothing has happened in the jobs dir
 ``failed-marker``       a queued card has an active ``tasks/<card>.failed`` marker, no
-                        ``.hold`` and no next round queued
+                        ``.hold`` and no next round queued; a card with a pending request
+                        listed in ``requests/state/waiting.json`` (e.g. a fix_round waiting
+                        for an earlier card to merge) is not stuck and is reported in the
+                        pass result as ``<card> waiting: <reason>`` instead
 ``no-log-growth``       a running round's log has not grown, minus factory-84 paused time
                         (``overlap.json``); a round whose last log line is a memgate wait
                         (``memgate: ...``) is waiting on purpose and is skipped
@@ -93,6 +96,7 @@ NEXT_ACTIONS = {
     "engine-auth": "re-authenticate the engine CLI on the factory host (claude /login or agy login)",
     "gateway": "run `hermes gateway restart` and check ~/.hermes/logs",
     "cron": "recreate or resume the Hermes cron (ops/install.sh creates missing ones)",
+    "merge-hung": "inspect the factory-merge-pr.sh process and its jobs/<card>.merge-*.log",
 }
 
 
@@ -114,6 +118,17 @@ class Ctx:
     report_runner: Optional[Runner] = None   # factory-report.sh
     merged_cards: Optional[Set[str]] = None
     merge_time: Optional[float] = None
+    maintenance: Optional[Callable[[], Optional[Dict[str, Any]]]] = None  # Hermes maintenance lock
+    orch_lock_dirs: Optional[List[str]] = None  # orchestrator tick lock dirs (None = $TMPDIR and /tmp)
+    merged_checker: Optional[Callable[[str], Optional[bool]]] = None  # card -> PR merged on GitHub?
+
+
+def _maintenance_held() -> Optional[Dict[str, Any]]:
+    try:
+        from factory.maintenance import lock
+        return lock.held()
+    except Exception:  # noqa: BLE001 - an unreadable lock never hides a real stall
+        return None
 
 
 def default_ctx(**over: Any) -> Ctx:
@@ -249,6 +264,35 @@ class Condition:
         return self.key.split(":", 1)[0]
 
 
+def waiting_cards(ctx: Ctx) -> Dict[str, str]:
+    """{card: reason} for pending requests (``<handoffs>/requests/*.yaml``) that the request
+    processor lists in ``state/waiting.json``, e.g. a fix_round waiting for another card to merge.
+    Such a card is waiting on purpose, not stuck."""
+    from factory.health_watch import waiting_requests
+    return waiting_requests(os.path.join(os.path.dirname(ctx.tasks_dir), "requests"))
+
+
+def github_merged(ctx: Ctx, card: str, now: float) -> Optional[bool]:
+    """Is ``card``'s PR merged on GitHub (origin/main ref, then gh)?  None = unknown."""
+    if ctx.merged_checker is not None:
+        try:
+            return ctx.merged_checker(card)
+        except Exception:
+            return None
+    from factory.merge_aware import pr_merged_on_github
+    try:
+        return pr_merged_on_github(card, REPO_ROOT, ctx.jobs_dir, now=now, runner=ctx.runner)
+    except Exception:
+        return None
+
+
+def _merge_activity(ctx: Ctx, now: float, queue: Optional[List[Dict[str, Any]]] = None,
+                   merged: Optional[Set[str]] = None):
+    from factory.merge_aware import merge_activity as _ma
+    return _ma(ctx.jobs_dir, now, queue=queue, tasks_dir=ctx.tasks_dir, scripts_dir=ctx.scripts_dir,
+               merged_cards=merged, proc_runner=ctx.proc_runner, lock_dirs=ctx.orch_lock_dirs)
+
+
 def detect_queue_and_failed(ctx: Ctx, cron_list: Optional[List[Dict[str, Any]]], now: float) -> List[Condition]:
     from factory.inbox.processor import load_queue
     from factory.kanban.cards import get_merged_cards_from_git, is_failed_marker_active
@@ -263,8 +307,13 @@ def detect_queue_and_failed(ctx: Ctx, cron_list: Optional[List[Dict[str, Any]]],
         merged = get_merged_cards_from_git(REPO_ROOT, runner=ctx.runner)
     queued = queued_round_crons(cron_list)
     out: List[Condition] = []
+    try:
+        busy, hung = _merge_activity(ctx, now, queue, merged)
+    except Exception:  # a broken busy check must not drop failed-marker or queue-idle
+        busy, hung = None, None
 
     releasable: List[str] = []
+    approved: List[str] = []
     for entry in queue:
         card = entry["card"]
         try:
@@ -274,22 +323,36 @@ def detect_queue_and_failed(ctx: Ctx, cron_list: Optional[List[Dict[str, Any]]],
             continue
         if reason == "eligible to start but not started" or (reason or "").startswith("round status says"):
             releasable.append(card)
+        if (reason or "").startswith("approved") and "awaiting merge" in (reason or ""):
+            approved.append(card)
         if (reason == "blocked (.failed marker)"
+                and card not in waiting_cards(ctx)
                 and is_failed_marker_active(card, ctx.tasks_dir, ctx.jobs_dir, merged)
                 and not os.path.exists(os.path.join(ctx.tasks_dir, f"{card}.hold"))
                 and not any(n.startswith(f"fj-{card}-") for n in queued)):
+            if github_merged(ctx, card, now):
+                continue  # merged on GitHub; the .failed marker is stale local bookkeeping
             out.append(Condition(
                 key="failed-marker", card=card,
                 reason=f"card {card} has a .failed marker, no hold and no next round queued",
                 since=_mtime(os.path.join(ctx.tasks_dir, f"{card}.failed"))))
 
-    if releasable and not queued and not is_factory_process_running(runner=ctx.proc_runner):
+    if (releasable or approved) and not queued and not is_factory_process_running(runner=ctx.proc_runner):
         merge_time = ctx.merge_time if ctx.merge_time is not None else last_merge_time(runner=ctx.runner)
-        names = ", ".join(releasable[:3]) + (f" (+{len(releasable) - 3} more)" if len(releasable) > 3 else "")
+        waiting = releasable + [c for c in approved if c not in releasable]
+        names = ", ".join(waiting[:3]) + (f" (+{len(waiting) - 3} more)" if len(waiting) > 3 else "")
+        what = ("queue has releasable cards" if releasable
+                else "queue has approved cards awaiting merge")
         out.append(Condition(
             key="queue-idle", card=FACTORY_CARD,
-            reason=f"queue has releasable cards ({names}) but no factory job is running and no round is queued",
+            reason=f"{what} ({names}) but no factory job is running and no round is queued",
             since=last_activity_time(ctx.jobs_dir, merge_time)))
+    if busy is not None:
+        # A merge in progress, a fresh merge log, a running tick or an approved card inside the
+        # grace window is work, not a stall.
+        out = [c for c in out if c.key not in ("queue-idle",)]
+    if hung is not None:
+        out.append(Condition(key="merge-hung", card=FACTORY_CARD, reason=hung.detail))
     return out
 
 
@@ -383,11 +446,27 @@ def _interval_s(job: Dict[str, Any]) -> float:
     return int(m.group(1)) * 60 if m else CRON_DEFAULT_INTERVAL_S
 
 
-def detect_crons(cron_list: Optional[List[Dict[str, Any]]], now: float) -> List[Condition]:
+def detect_crons(cron_list: Optional[List[Dict[str, Any]]], now: float,
+                 ctx: Optional[Ctx] = None) -> List[Condition]:
     if cron_list is None:
         return []  # jobs.json unreadable: unknown, not a stall
     by_name = {str(j.get("name")): j for j in cron_list}
     out: List[Condition] = []
+    tick_busy = False
+    if ctx is not None:
+        from factory.merge_aware import TICK_BUSY_MIN_S, TICK_HUNG_S, merge_processes, orchestrator_tick_lock_age
+        lock_age = orchestrator_tick_lock_age(now, ctx.orch_lock_dirs)
+        # The tick runs the merge step itself, so a long merge leaves last_run_at stale while the
+        # tick is alive and holding its lock.  A lock older than TICK_HUNG_S is stale.
+        # Only a tick that has held its lock for a while (it runs the merge step) counts; a normal
+        # short tick must not hide or flap a real stall.
+        tick_busy = lock_age is not None and TICK_BUSY_MIN_S <= lock_age < TICK_HUNG_S
+        if not tick_busy and merge_processes(ctx.proc_runner):
+            try:
+                busy, _hung = _merge_activity(ctx, now)
+            except Exception:
+                busy = None
+            tick_busy = busy is not None and busy.kind == "merge-running"
     for name in REQUIRED_CRONS:
         job = by_name.get(name)
         if job is None:
@@ -400,6 +479,8 @@ def detect_crons(cron_list: Optional[List[Dict[str, Any]]], now: float) -> List[
             continue
         last = _parse_ts(job.get("last_run_at"))
         if last is not None and now - last > 2 * _interval_s(job):
+            if name == "factory-kanban-orchestrator" and tick_busy:
+                continue
             out.append(Condition(key=f"cron:{name}", card=FACTORY_CARD,
                                  reason=f"required Hermes cron {name} has not run for "
                                         f"{int((now - last) // 60)} min", since=last))
@@ -415,7 +496,7 @@ def detect_all(ctx: Ctx, now: float) -> List[Condition]:
                lambda: detect_gh_auth(ctx),
                lambda: detect_engine_auth(ctx, now),
                lambda: detect_gateway(ctx),
-               lambda: detect_crons(cron_list, now)):
+               lambda: detect_crons(cron_list, now, ctx)):
         try:
             out.extend(fn())
         except Exception as exc:  # pragma: no cover - defensive
@@ -511,10 +592,27 @@ def check(ctx: Ctx, now: Optional[float] = None, conditions: Optional[List[Condi
     if not is_enabled(ctx.flags_path):
         return {"status": "off"}
     now = time.time() if now is None else now
+    # A Hermes maintenance job holds the factory on purpose (factory/maintenance/lock.py): report
+    # "paused", never "stalled". Conditions not yet escalated start over (fresh self-fix grace)
+    # once the pause ends, so the paused time is not counted as stall time.
+    held = (ctx.maintenance or _maintenance_held)()
+    if held:
+        from factory.maintenance import lock
+        for cid, st in load_states(ctx.state_dir).items():
+            if not st.get("escalated_at"):
+                drop_state(ctx.state_dir, cid)
+        return {"status": "paused", "reason": lock.describe(held), "posted": [], "resolved": [],
+                "detected": [], "pending": []}
     threshold_s = threshold_minutes(ctx.flags_path) * 60
+    from factory.merge_aware import reset_gh_budget
+    reset_gh_budget()
     current = detect_all(ctx, now) if conditions is None else conditions
     states = load_states(ctx.state_dir)
     res: Dict[str, Any] = {"status": "ok", "posted": [], "resolved": [], "detected": [], "pending": []}
+    try:
+        res["waiting"] = [f"{c} waiting: {why}" for c, why in sorted(waiting_cards(ctx).items())]
+    except Exception:  # pragma: no cover - reporting only, never fails the pass
+        res["waiting"] = []
 
     seen: Set[str] = set()
     for c in current:
@@ -563,13 +661,27 @@ def main(argv: Optional[List[str]] = None) -> int:
     ap.add_argument("--jobs-dir")
     ap.add_argument("--tasks-dir")
     ap.add_argument("--flags-path")
+    ap.add_argument("--dry-run", action="store_true",
+                    help="print busy/hung and detected conditions; post nothing and write no state")
     a = ap.parse_args(argv)
     try:
+        if a.dry_run:
+            ctx = default_ctx(state_dir=a.state_dir, jobs_dir=a.jobs_dir, tasks_dir=a.tasks_dir,
+                              flags_path=a.flags_path)
+            now = time.time()
+            busy, hung = _merge_activity(ctx, now)
+            print("busy: " + (f"{busy.kind}: {busy.detail}" if busy else "no"))
+            print("merge-hung: " + (hung.detail if hung else "no"))
+            for c in detect_all(ctx, now):
+                print(f"condition: {c.key} card={c.card}: {c.reason}")
+            return 0
         res = check(default_ctx(state_dir=a.state_dir, jobs_dir=a.jobs_dir, tasks_dir=a.tasks_dir,
                                 flags_path=a.flags_path))
     except Exception as exc:
         print(f"stall-escalate error: {type(exc).__name__}: {exc}", file=sys.stderr)
         return 0
+    if res.get("status") == "paused":
+        print(f"factory {res['reason']}")
     for cid in res.get("posted", []):
         print(f"escalated {cid}")
     for cid in res.get("resolved", []):

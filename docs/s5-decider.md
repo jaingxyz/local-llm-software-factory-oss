@@ -47,7 +47,7 @@ per-option probabilities over those options. The default is vLLM Semantic Router
 
 Missing file → the defaults above. Unparsable file → heuristic only. `FACTORY_DECIDER_CONFIG`
 or `--decider-config` override the path; by default it is `decider.yaml` next to the flags file
-the hook reads (`$WT/config/`). Inspect the effective config with
+the hook reads (the factory checkout, `$R/config/`). Inspect the effective config with
 `python -m factory.decider.model show`.
 
 Switching examples (no code change):

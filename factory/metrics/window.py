@@ -23,9 +23,14 @@ mtime; start if it never ended), a merge at its commit time, a token row at its
 ``ts``.  Card states (in progress / held / queued) are "as of now".  Bad input
 raises :class:`WindowError` (HTTP 400 in the API).
 
+Board filter (factory-157): ``board=<slug>`` narrows every job-derived figure to the cards
+that board's Kanban DB carries, and takes Kanban counts from that board alone.  No value
+or ``board=all`` is All boards.  An unknown or archived slug raises :class:`WindowError`.
+A board with no window gives the all-time view of that board (``window`` is ``None``).
+
 CLI (what the dashboard plugin runs with the factory venv python)::
 
-    python -m factory.metrics.window --events PATH [--range R] [--from T] [--to T]
+    python -m factory.metrics.window --events PATH [--range R] [--from T] [--to T] [--board SLUG]
 
 prints the windowed snapshot JSON; exit 2 with ``{"error", "status": 400}`` on bad
 parameters, exit 3 with ``status: 404`` when the events file is missing.
@@ -222,26 +227,93 @@ def load_events(path: str) -> Optional[dict[str, Any]]:
     return d if isinstance(d, dict) and d.get("kind") == col.EVENTS_KIND else None
 
 
-def window_view(events: dict[str, Any], w: Window, now: Optional[float] = None) -> dict[str, Any]:
-    """The snapshot for window ``w``, from the collector's events file."""
+def parse_board(value: Optional[str], events: dict[str, Any]) -> Optional[dict[str, Any]]:
+    """factory-157: the selected board row from the events file, or ``None`` for All boards
+    (no value, or ``all``).  Unknown and archived slugs raise :class:`WindowError` (400)."""
+    s = (value or "").strip().lower()
+    if s in ("", "all"):
+        return None
+    if len(s) > MAX_PARAM_LEN or not col.BOARD_SLUG_RE.fullmatch(s):
+        raise WindowError("invalid board: use all or a board slug (lowercase letters, digits, - and _)")
+    for b in events.get("boards") or []:
+        if b.get("slug") == s:
+            return b
+    known = ", ".join(b["slug"] for b in events.get("boards") or []) or "none listed; run a collector refresh"
+    raise WindowError(f"unknown or archived board {s!r}: use all or one of {known}")
+
+
+def board_events(events: dict[str, Any], board: dict[str, Any]) -> dict[str, Any]:
+    """The events file narrowed to the cards on ``board``: rounds, merges, task records,
+    cap raises, token rows, recalls and pending-publish rows of member cards only; Kanban
+    counts from that board's DB.  Rerun requests carry no card id, so they are unknown."""
+    cards = set(board.get("cards") or [])
+    ev = dict(events)
+    ev["rounds"] = [r for r in events.get("rounds") or [] if r.get("card") in cards]
+    if events.get("merges") is not None:
+        ev["merges"] = [m for m in events["merges"] if m.get("card") in cards]
+    tasks = dict(events.get("tasks") or {"cards": {}, "cap_raises": None})
+    tasks["cards"] = {c: v for c, v in (tasks.get("cards") or {}).items() if c in cards}
+    if tasks.get("cap_raises") is not None:
+        if "cap_raise_cards" in tasks:
+            keep = [t for t, c in zip(tasks.get("cap_raise_times") or [], tasks["cap_raise_cards"]) if c in cards]
+            tasks["cap_raise_times"], tasks["cap_raises"] = keep, len(keep)
+        else:
+            tasks["cap_raise_times"], tasks["cap_raises"] = [], None
+    ev["tasks"] = tasks
+    ev["request_times"], ev["requests_undated"] = None, 0
+    ev["kanban"] = {"counts": dict(board.get("counts") or {})}
+    tok = events.get("tokens") or {}
+    if "rows" in tok:
+        ev["tokens"] = {**tok, "rows": [r for r in tok["rows"] if r.get("card") in cards], "serve_tokens": None}
+    lessons = events.get("lessons")
+    if isinstance(lessons, dict) and isinstance(lessons.get("recalls"), list):
+        ev["lessons"] = {**lessons, "recalls": [r for r in lessons["recalls"] if r.get("card") in cards]}
+    pub = events.get("publish")
+    if isinstance(pub, dict):
+        ev["publish"] = {**pub, "pending": [p for p in pub.get("pending") or [] if p.get("card") in cards]}
+    ev["gaps"] = [dict(g) for g in events.get("gaps") or []] + [{"source": "board", "detail": NOT_PER_BOARD}]
+    return ev
+
+
+NOT_PER_BOARD = ("board filter: human-requested reruns have no card id (shown as unknown); models, memory, LoRA, "
+                 "GitHub status, lessons added per day, the factory lessons block and the factory-59 token summary "
+                 "are factory-wide")
+
+
+def window_view(events: dict[str, Any], w: Optional[Window], now: Optional[float] = None,
+                board: Optional[dict[str, Any]] = None) -> dict[str, Any]:
+    """The snapshot for window ``w`` (``None`` = all time) and board (``None`` = All boards),
+    from the collector's events file."""
     now = time.time() if now is None else now
-    bounds = w.bounds
+    all_events = events
+    if board is not None:
+        events = board_events(events, board)
+    bounds = w.bounds if w is not None else None
     rounds = events.get("rounds") or []
     merges = events.get("merges")
     tasks = dict(events.get("tasks") or {"cards": {}, "cap_raises": None})
     if tasks.get("cap_raises") is not None:
         tasks["cap_raises"] = sum(1 for t in tasks.get("cap_raise_times") or [] if col.in_window(t, bounds))
-    requests = sum(1 for t in events.get("request_times") or [] if col.in_window(t, bounds))
+    req_times = events.get("request_times")
+    requests = None if req_times is None else sum(1 for t in req_times if col.in_window(t, bounds))
     gh_list = events.get("gh_prs")
     gh_prs = {int(p["number"]): p for p in gh_list if "number" in p} if isinstance(gh_list, list) else None
     gaps = [dict(g) for g in events.get("gaps") or []]
-    gaps.append({"source": "window", "detail": NOT_WINDOWED})
+    if w is not None:
+        gaps.append({"source": "window", "detail": NOT_WINDOWED})
     if events.get("requests_undated"):
         gaps.append({"source": "window", "detail": f"{events['requests_undated']} rerun request(s) without a file "
                                                    "time are left out of windowed counts"})
+    live = events.get("live") or {}
+    queue = live.get("queue")
+    held = live.get("held")
     snap = col.compute(rounds, tasks, events.get("kanban"), merges, events.get("serve"), events.get("bench"),
                        events.get("health") or {}, requests, gh_prs, events.get("token"), events.get("authorship"),
-                       events.get("repo_url"), gaps, float(events.get("generated_ts") or now), window=bounds)
+                       events.get("repo_url"), gaps, float(events.get("generated_ts") or now), window=bounds,
+                       running=set(live.get("running") or []),
+                       queue=queue,
+                       live_holds=set(held) if held is not None else None,
+                       superseded=set(live.get("superseded") or []))
 
     w_rounds = [r for r in rounds if col.in_window(col.round_ts(r), bounds)]
     w_merges = [m for m in (merges or []) if col.in_window(m["ts"], bounds)]
@@ -281,9 +353,16 @@ def window_view(events: dict[str, Any], w: Window, now: Optional[float] = None) 
         snap["gaps"].append({"source": "lessons", "detail": "events file has no lesson rows: run a collector refresh"})
     else:
         snap["gaps"].extend(snap["lessons"]["gaps"])
-    snap["series"] = series(w_rounds, w_merges, token_points, w.lo, w.hi if w.hi is not None else now)
-    snap["window"] = describe(w, now, snap["series"]["granularity"])
-    snap["window"]["data_as_of"] = col._fmt_ts(events.get("generated_ts"))
+    # factory-172 factory lessons (added/used/repeat-mistake rate): factory-wide as of the refresh, not windowed.
+    snap["factory_lessons"] = events.get("factory_lessons")
+    if w is not None:
+        snap["series"] = series(w_rounds, w_merges, token_points, w.lo, w.hi if w.hi is not None else now)
+        snap["window"] = describe(w, now, snap["series"]["granularity"])
+        snap["window"]["data_as_of"] = col._fmt_ts(events.get("generated_ts"))
+    else:
+        snap["window"] = None
+    boards = all_events.get("boards")
+    snap["boards"], snap["board"], snap["cards"]["kanban_by_board"] = col.board_summary(boards, board)
     return snap
 
 
@@ -296,6 +375,7 @@ def main(argv: Optional[list[str]] = None) -> int:
     p.add_argument("--range", dest="range_")
     p.add_argument("--from", dest="from_")
     p.add_argument("--to")
+    p.add_argument("--board", help="board slug (factory-157); omit or 'all' for All boards")
     args = p.parse_args(argv)
     try:
         w = parse_window(args.range_, args.from_, args.to)
@@ -308,10 +388,15 @@ def main(argv: Optional[list[str]] = None) -> int:
         json.dump({"error": f"no events file at {path}: run `python -m factory.metrics.collector refresh`",
                    "status": 404}, sys.stdout)
         return 3
-    if w is None:  # range=all / nothing: the caller should serve the all-time snapshot
+    try:
+        board = parse_board(args.board, events)
+    except WindowError as e:
+        json.dump({"error": str(e), "status": 400}, sys.stdout)
+        return 2
+    if w is None and board is None:  # range=all / nothing: the caller should serve the all-time snapshot
         json.dump({"window": None}, sys.stdout)
         return 0
-    json.dump(window_view(events, w), sys.stdout, sort_keys=True)
+    json.dump(window_view(events, w, board=board), sys.stdout, sort_keys=True)
     return 0
 
 

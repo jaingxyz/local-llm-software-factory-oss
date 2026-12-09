@@ -28,6 +28,18 @@ fi
 
 export PYTHONPATH="$REPO_DIR:${PYTHONPATH:-}"
 
+# Memory-pressure detector (docs/oom-guard.md): logs pressure, posts one de-duplicated check-in and
+# runs the guarded model-server restart when it is due. Never fails the tick (rc 0 always).
+"$PY" -m factory.memory_pressure tick
+
+# Hermes maintenance pause (docs/oom-guard.md): rc 6 = a maintenance job holds the lock, so this
+# tick starts nothing. Once it is released, rounds deferred meanwhile are re-queued here.
+"$PY" -m factory.maintenance.lock check
+if [ $? -eq 6 ]; then
+  echo "factory-kanban-orchestrator: Hermes maintenance running; tick skipped" >&2
+  exit 0
+fi
+
 # factory-91 (docs/oom-guard.md): memory pause/resume check first. rc 6 = the factory is paused for
 # low memory: this tick starts nothing (it resumes by itself and re-queues pending rounds once
 # headroom returns). Any other rc (flag off, error) => the orchestrator runs as before.

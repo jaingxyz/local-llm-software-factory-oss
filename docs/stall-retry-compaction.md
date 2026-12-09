@@ -19,6 +19,20 @@ The repo now does what the host overlays applied on 2026-11-16 do, so reinstalli
   `factory-run-round.sh` sources it with `set -a`, so the keys are exported to the job and its stall-check
   children.
 
+## Local Hermes run budget (trial)
+
+The builder's `--run-budget` default remains 2700 s (45 minutes) in
+`factory/runner/hermes_builder.py` (`RUN_BUDGET_S`). `run_budget_s()` reads
+`FACTORY_RUN_BUDGET` (seconds) from the job environment when it is a positive
+integer of at least 300; otherwise the default is kept. The same key is accepted
+in `~/.hermes/config/factory-stall.env` (exported by `factory-run-round.sh`) and
+in the legacy unscoped `hermes chat` fallback in `factory-job.sh`. This applies
+only to local Hermes coding rounds. Claude, Strands, and other engines are
+unchanged. The job watchdog (`JOB_LIMIT`) and the stall detector
+(`FACTORY_STALL_MINUTES`) are separate. Rollback: unset `FACTORY_RUN_BUDGET`
+(repo default 2700 s returns).
+
+
 ## Transient inference retry (Strands engine)
 
 `factory/engine/strands_retry.py` provides `TransientRetryHook`. `_create_agent` attaches it through `_agent_hooks`.

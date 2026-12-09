@@ -50,11 +50,20 @@ if ! mkdir "$LOCK.d" 2>/dev/null; then
 fi
 trap 'rmdir "$LOCK.d" 2>/dev/null' EXIT
 "$PY" - "$@" <<'PY'
-import json, os, re, subprocess, glob, time, sqlite3, sys, traceback
+import json, os, re, subprocess, glob, time, sqlite3, sys, traceback, shutil
 GIT=os.environ.get("FACTORY_GIT") or "git"
 H=os.path.expanduser("~"); T=f"{H}/.hermes/handoffs/tasks"; J=f"{H}/.hermes/handoffs/jobs"
-R=f"{H}/code/local-llm-software-factory"; BOARD="software-factory"; ASSIGNEE="factory-mirror"
+R=os.environ.get("FACTORY_REPO") or f"{H}/code/local-llm-software-factory"
+BOARD=os.environ.get("FACTORY_KANBAN_BOARD") or "software-factory"; ASSIGNEE="factory-mirror"
 STATE=f"{J}/kanban-sync-state.json"; REPO_URL="https://github.com/jaingxyz/local-llm-software-factory"
+for _root in (os.environ.get("FACTORY_REPO"), R, *(os.environ.get("PYTHONPATH") or "").split(os.pathsep)):
+    if _root and os.path.isdir(os.path.join(_root, "factory", "kanban")) and _root not in sys.path:
+        sys.path.insert(0, _root)
+        break
+from factory.kanban.card_text import (
+    card_body, card_id_from_task, display_title, heading_and_summary,
+    index_by_card_id, is_lineage_board, plain_status, pr_url, repo_url_from_task,
+)
 DB=os.environ.get("FACTORY_KANBAN_DB") or f"{H}/.hermes/kanban/boards/{BOARD}/kanban.db"
 BK=f"{H}/factory-backups/kanban-sync"; KEEP=48; _backed=[]
 LOGFILE=f"{J}/kanban-sync.log"
@@ -146,6 +155,53 @@ def backup():
 def hk(*a):
     if a[0] not in ("show","list"): backup()
     return subprocess.run(["hermes","kanban","--board",BOARD,*a],capture_output=True,text=True,timeout=60)
+def render(c,key,desc):
+    md=""
+    try: md=open(f"{T}/{c}.md",errors="ignore").read()
+    except Exception: pass
+    _,summary=heading_and_summary(md)
+    url=pr_url(repo_url_from_task(md, REPO_URL), merged.get(c), desc)
+    title=display_title(c, md)
+    body=card_body(c, status_line=plain_status(key, desc), summary=summary, pr=url)
+    return title, body
+def list_board_slugs():
+    r=subprocess.run(["hermes","kanban","boards","list","--json"],capture_output=True,text=True,timeout=60)
+    try:
+        data=json.loads(r.stdout or "null")
+        slugs=[]
+        if isinstance(data, list):
+            for item in data:
+                if isinstance(item, str): slugs.append(item)
+                elif isinstance(item, dict):
+                    slugs.append(item.get("slug") or item.get("id") or item.get("name"))
+        elif isinstance(data, dict):
+            for item in data.get("boards") or data.get("items") or []:
+                if isinstance(item, dict):
+                    slugs.append(item.get("slug") or item.get("id") or item.get("name"))
+        slugs=[s for s in slugs if s]
+        if slugs: return slugs
+    except Exception:
+        pass
+    r=subprocess.run(["hermes","kanban","boards","list"],capture_output=True,text=True,timeout=60)
+    slugs=[]
+    for line in (r.stdout or "").splitlines():
+        raw=line.strip().lstrip("●").strip()
+        if not raw or raw.upper().startswith("SLUG") or raw.lower().startswith(("current board","switch ")):
+            continue
+        slug=raw.split()[0]
+        if slug and slug not in ("NAME","COUNTS"): slugs.append(slug)
+    return slugs
+def backup_foreign(board):
+    db=f"{H}/.hermes/kanban/boards/{board}/kanban.db"
+    if not os.path.exists(db): return True
+    try:
+        os.makedirs(BK, exist_ok=True)
+        dst=f"{BK}/kanban-{board}.db.{time.strftime('%Y%m%d-%H%M%S')}.{os.getpid()}.bak"
+        shutil.copy2(db, dst)
+        return os.path.getsize(dst)>0
+    except Exception as e:
+        _log(f"foreign board backup failed {board}: {type(e).__name__}: {e}")
+        return False
 def sql(stmt,args):
     """Narrow write on our own mirror task; returns rows changed (0 when the DB or a column is missing)."""
     if not os.path.exists(DB): return 0
@@ -308,8 +364,9 @@ _STALL_DESC="queue stalled: nothing runnable and nothing building"
 state=json.load(open(STATE)) if os.path.exists(STATE) else {}
 lst=hk("list","--archived","--json"); existing={}
 try:
-    for t in json.loads(lst.stdout or "[]"):
-        if isinstance(t,dict) and t.get("status")!="archived": existing.setdefault(t.get("title"),t)
+    listed=[t for t in json.loads(lst.stdout or "[]") if isinstance(t,dict) and t.get("status")!="archived"]
+    for t in listed: existing.setdefault(t.get("title"),t)
+    for cid,t in index_by_card_id(listed).items(): existing.setdefault(cid,t)
 except Exception: pass
 for c in cards:
     key,desc=status(c); s=state.get(c,{}); tid=s.get("id") or (existing.get(c) or {}).get("id")
@@ -320,16 +377,18 @@ for c in cards:
             key="held"; desc=f"queued, waiting on {wait_on}"
     if c==_STALL_CARD:
         key="queued"; desc=_STALL_DESC
-    body=f"STATUS: {desc}\nCard spec: ~/.hermes/handoffs/tasks/{c}.md\nMirror only — managed by factory-kanban-sync.sh; never dispatched.\nUpdated {time.strftime('%F %T')}"
+    title,body=render(c,key,desc)
     if not tid:
-        r=hk("create",c,"--body",body,"--assignee",ASSIGNEE,"--initial-status","blocked","--idempotency-key",f"factory-card:{c}","--created-by","factory-kanban-sync","--json")
+        r=hk("create",title,"--body",body,"--assignee",ASSIGNEE,"--initial-status","blocked","--idempotency-key",f"factory-card:{c}","--created-by","factory-kanban-sync","--json")
         try: tid=json.loads(r.stdout).get("id")
         except Exception: m=re.search(r"\bt_[0-9a-f]+\b",r.stdout); tid=m.group(0) if m else None
         if not tid: print("create failed",c,r.stderr[:200]); continue
     col=COL.get(key,"blocked"); actual=(existing.get(c) or {}).get("status")
     if actual=="done" and col!="done": state[c]={**s,"id":tid}; continue  # never reopen; stay quiet
-    if s.get("key")!=key or s.get("desc")!=desc:
-        hk("edit",tid,"--body",body); hk("comment",tid,f"status -> {desc}")
+    if s.get("key")!=key or s.get("desc")!=desc or s.get("title")!=title or s.get("body")!=body:
+        hk("edit",tid,"--title",title,"--body",body)
+        if s.get("key")!=key or s.get("desc")!=desc:
+            hk("comment",tid,f"status -> {desc}")
     warned=False
     if s.get("col")!=col or actual!=col:
         got=move(tid,col,desc)
@@ -338,7 +397,7 @@ for c in cards:
             warned=True
             if not s.get("triage_warned"): print("cannot leave triage:",c)
         elif got!=col: print("move incomplete",c,got,"->",col)
-    state[c]={"id":tid,"key":key,"desc":desc,"col":col,**({"triage_warned":True} if warned else {})}
+    state[c]={"id":tid,"key":key,"desc":desc,"col":col,"title":title,"body":body,**({"triage_warned":True} if warned else {})}
     print(f"{c:45s} [{col}] {desc}")
 # factory-140: plan-backlog holder is not a factory-*.md card; handle it directly.
 for _title,_task in existing.items():
@@ -350,5 +409,33 @@ for _title,_task in existing.items():
             _st=move(_tid,"scheduled","plan backlog (stays unfinished)")
         if _st=="scheduled":
             print(f"PLAN BACKLOG {_tid} [scheduled] plan backlog (stays unfinished)")
+# Other factory boards (not lineage): refresh status/summary/PR on cards that
+# already reference a factory card id. Do not create cards or change a title
+# that is already plain language.
+for board in list_board_slugs():
+    if board==BOARD or is_lineage_board(board) or board=="default":
+        continue
+    if not backup_foreign(board):
+        print("skip board, no backup:",board); continue
+    r=subprocess.run(["hermes","kanban","--board",board,"list","--archived","--json"],capture_output=True,text=True,timeout=60)
+    try:
+        ftasks=[t for t in json.loads(r.stdout or "[]") if isinstance(t,dict) and t.get("status")!="archived"]
+    except Exception:
+        continue
+    for task in ftasks:
+        cid=card_id_from_task(task)
+        if not cid or not os.path.exists(f"{T}/{cid}.md"):
+            continue
+        key,desc=status(cid)
+        if key=="queued":
+            wait_on=waiting_on_after(cid) or earlier_slot_holder(cid)
+            if wait_on:
+                key="held"; desc=f"queued, waiting on {wait_on}"
+        _title,body=render(cid,key,desc)
+        tid=task.get("id")
+        if not tid or (task.get("body") or "")==body:
+            continue
+        subprocess.run(["hermes","kanban","--board",board,"edit",tid,"--body",body],capture_output=True,text=True,timeout=60)
+        print(f"{board:20s} {cid:45s} body updated")
 json.dump(state,open(STATE+".tmp","w"),indent=1); os.replace(STATE+".tmp",STATE)
 PY

@@ -64,6 +64,7 @@ FLAG_ALLOWED: dict[str, tuple[str, ...]] = {
     "kanban_claim_lane": ("off", "on"),
     "learning_loop": ("off", "on"),
     "lesson_auto_approve": ("off", "on"),
+    "lesson_levels": ("off", "on"),
     "skills_autopromote": ("off", "shadow", "on"),
     "bandit": ("off", "shadow", "live"),
     "prompt_variant": ("off", "shadow", "on"),
@@ -95,10 +96,10 @@ FLAG_ALLOWED: dict[str, tuple[str, ...]] = {
 # Every anchor must appear within the cited line range.
 # ---------------------------------------------------------------------------
 JOB_LINE_PINS: dict[str, tuple[str, tuple[str, ...]]] = {
-    "422": ("VERDICT extraction", ("grep -iE '^[*_ #]*VERDICT",)),
-    "497": ("verdict echoed to log/status", ('REVIEW route=$route', 'verdict=${v:-none}')),
-    "380-385": ("ALLOW/DENY + read-only review prompt", ("ALLOW=", "DENY=", "READ-ONLY code review")),
-    "511": ("review posted as PR comment", ('gh pr comment "$PRURL"',)),
+    "536": ("VERDICT extraction", ("grep -iE '^[*_ #]*VERDICT",)),
+    "611-619": ("verdict echoed to log/status", ('REVIEW route=$route', 'verdict=${v:-none}')),
+    "477-483": ("ALLOW/DENY + read-only review prompt", ("ALLOW=", "DENY=", "READ-ONLY code review")),
+    "625": ("review posted as PR comment", ('gh pr comment "$PRURL"',)),
 }
 
 

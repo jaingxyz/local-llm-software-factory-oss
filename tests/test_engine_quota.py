@@ -38,7 +38,9 @@ def quota_file(tmp_path, monkeypatch):
 def _task(tasks: Path, data_class="O", card=CARD, allowlist=None):
     tasks.mkdir(parents=True, exist_ok=True)
     al = f" Engine allowlist: {allowlist}." if allowlist is not None else ""
-    (tasks / f"{card}.md").write_text(f"# {card}\nRepo: x. Data class: {data_class}.{al} Round cap: 3.\n")
+    # Repo: must be a listed target: factory-merge-pr.sh refuses an unlisted Repo: value (factory-156).
+    (tasks / f"{card}.md").write_text(
+        f"# {card}\nRepo: local-llm-software-factory. Data class: {data_class}.{al} Round cap: 3.\n")
 
 
 def _pt(t):
@@ -275,6 +277,7 @@ def _run_review(tmp_path, data_class="O", claude="echo 'VERDICT: APPROVE'", agy=
 T="{tasks}" J="{jobs}" S="{jobs}/{CARD}.r1" card={CARD} round=1 WT="{tmp_path}" PRURL="https://example.invalid/pull/9"
 out="$S.review.md" PROMPT="READ-ONLY review" ALLOW="" DENY="" PY="{sys.executable}"
 FACTORY_REVIEWER=claude
+R="{tmp_path / "flagroot"}"
 rep() {{ echo "REP: $*"; }}
 {_helpers()}
 {_review_slice()}
@@ -283,9 +286,9 @@ echo "QUOTA_HOLD=${{QUOTA_HOLD:-}}"; echo "CLAUDE_HOLD=$CLAUDE_HOLD"
 """
     env = {**os.environ, "HOME": str(home), "PATH": f"{bin_}:{os.environ['PATH']}",
            "PYTHONPATH": str(REPO_ROOT)}
+    flagroot = tmp_path / "flagroot"  # the factory checkout ($R): job helpers read its flags
+    (flagroot / "config").mkdir(parents=True, exist_ok=True)
     if opt_in_agy:
-        flagroot = tmp_path / "flagroot"
-        (flagroot / "config").mkdir(parents=True, exist_ok=True)
         (flagroot / "config" / "factory-flags.yaml").write_text("escalation_engine: agy\n")
         env["FACTORY_DATA_ROOT"] = str(flagroot)
     r = subprocess.run(["bash", "-c", script], env=env, capture_output=True, text=True, timeout=60)

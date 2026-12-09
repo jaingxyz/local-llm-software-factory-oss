@@ -14,6 +14,12 @@ done *since* then.
   The report names the card family that keeps retrying or splitting (rounds that ended failed,
   aborted or empty, and split children created since the last merge), when there is one.
 
+A merge in progress counts as progress (2026-12-08): a live, progressing ``factory-merge-pr.sh`` (any
+card, any target repo) makes the verdict ``ok``, and a live ``jobs/<card>.merge-pending`` marker counts
+as the last merge until the ``.merged`` marker is written.  On 8 Dec 2026 the watch said "nothing merged
+for 3h" at 16:07 while a Plumerize card had merged on GitHub at 15:49; its ``.merged`` marker was only
+written at 16:08.  A hung merge helper (no progress for an hour) does not count.
+
 Limits: a factory that is paused on purpose (kill switch, low-memory pause, cron disabled) with cards
 queued for more than ``--hours`` is also reported as no-progress; the report is a prompt to look, not proof of a
 loop. Only timeout splits (task text carrying ``hermes_timeout_split``) count as split children.
@@ -32,12 +38,13 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import re
 import subprocess
 import sys
 import time
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Sequence
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 DEFAULT_HOURS = 3.0
 _SPLIT_SUFFIX = re.compile(r"^(?P<root>.+?)(?:-[a-z])+$")
@@ -51,18 +58,26 @@ def family_root(card: str) -> str:
     return m.group("root") if m else card
 
 
-def last_merge_time(jobs_dir: str, repo: Optional[str] = None,
-                    tasks_dir: Optional[str] = None) -> Optional[float]:
-    """Newest card merge: the latest of ``jobs/*.merged`` markers, ``tasks/*.done`` markers and the
-    newest merge commit on main (merges made by hand or from a ``direct/`` branch leave no marker)."""
-    stamps: List[float] = []
-    for d, pat in ((jobs_dir, "*.merged"), (tasks_dir, "*.done")):
+def last_merge(jobs_dir: str, repo: Optional[str] = None,
+               tasks_dir: Optional[str] = None) -> Tuple[Optional[float], Optional[str]]:
+    """(time, source) of the newest card merge: the latest of ``jobs/*.merged`` markers (every card, any
+    target repo), ``jobs/<card>.merge-pending`` markers and the ``.merge-pending.cleared-<ts>`` files they
+    are renamed to (the merge script exited 0 and the merge is done in the target repo, but ``.merged``
+    is only written by a later orchestrator tick), ``tasks/*.done`` markers and the newest merge commit on
+    the factory repo main (merges made by hand or from a ``direct/`` branch leave no marker).  Generic: no
+    repo names, no per-project config.  A merge-pending marker that never resolves (fail-closed target
+    lookup) still counts once, from its own mtime, so it can delay a no-progress report by at most one
+    ``--hours`` window."""
+    stamps: List[Tuple[float, str]] = []
+    for d, pat, label in ((jobs_dir, "*.merged", "jobs"), (jobs_dir, "*.merge-pending", "jobs"),
+                          (jobs_dir, "*.merge-pending.cleared-*", "jobs"),
+                          (tasks_dir, "*.done", "tasks")):
         if not d:
             continue
         for p in Path(d).glob(pat):
             try:
                 if not p.name.startswith("."):
-                    stamps.append(p.stat().st_mtime)
+                    stamps.append((p.stat().st_mtime, f"{label}/{p.name}"))
             except OSError:
                 continue
     if repo:
@@ -71,10 +86,37 @@ def last_merge_time(jobs_dir: str, repo: Optional[str] = None,
                                   "--format=%ct", "main"], capture_output=True, text=True,
                                  timeout=30, check=False).stdout.strip()
             if out:
-                stamps.append(float(out))
+                stamps.append((float(out), "factory repo git log"))
         except (OSError, ValueError, subprocess.SubprocessError):
             pass
-    return max(stamps) if stamps else None
+    return max(stamps) if stamps else (None, None)
+
+
+def last_merge_time(jobs_dir: str, repo: Optional[str] = None,
+                    tasks_dir: Optional[str] = None) -> Optional[float]:
+    return last_merge(jobs_dir, repo, tasks_dir)[0]
+
+
+NO_MERGE_PROC_ENV = "FACTORY_PROGRESS_WATCH_NO_MERGE_PROC"  # set (e.g. in tests) to skip the process check
+
+
+def merge_helper_running(jobs_dir: str, now: float, proc_runner=None) -> Optional[str]:
+    """Detail string when a ``factory-merge-pr.sh`` (any card) is alive and progressing, else None.
+    A hung merge helper (no progress for an hour) returns None so the stall is still reported.  If the
+    helper's age cannot be read (``ps`` fails), merge_aware treats it as progressing.
+    Uses the shared merge-aware check (factory/merge_aware.py, PR #292).  Set
+    ``FACTORY_PROGRESS_WATCH_NO_MERGE_PROC=1`` to skip the check (tests that must not see the host)."""
+    if proc_runner is None and os.environ.get(NO_MERGE_PROC_ENV, "").strip() not in ("", "0"):
+        return None
+    try:
+        from factory.merge_aware import merge_activity
+        busy, _hung = merge_activity(jobs_dir, now, proc_runner=proc_runner, check_tick_lock=False)
+    except Exception as e:  # never crash the watch, but leave a trace
+        print(f"progress watch: merge-helper check unavailable ({type(e).__name__}: {e})", file=sys.stderr)
+        return None
+    if busy is not None and busy.kind == "merge-running" and busy.busy:
+        return busy.detail
+    return None
 
 
 def queued_cards(queue_file: str) -> List[str]:
@@ -148,19 +190,27 @@ def worst_family(fams: Dict[str, Dict[str, Any]]) -> Optional[Dict[str, Any]]:
 
 def check(jobs_dir: str, tasks_dir: Optional[str], queue_file: str, repo: Optional[str] = None,
           hours: float = DEFAULT_HOURS, now: Optional[float] = None,
-          running: Optional[bool] = None) -> Dict[str, Any]:
-    """The verdict as a dict. ``running`` is whether a factory job is running (None = unknown)."""
+          running: Optional[bool] = None, proc_runner=None) -> Dict[str, Any]:
+    """The verdict as a dict. ``running`` is whether a factory job is running (None = unknown).
+    ``proc_runner`` is for tests of the merge-helper process check."""
     now = time.time() if now is None else now
-    merged = last_merge_time(jobs_dir, repo, tasks_dir)
+    merged, merged_src = last_merge(jobs_dir, repo, tasks_dir)
     queue = queued_cards(queue_file)
     res: Dict[str, Any] = {"status": "ok", "hours_threshold": hours, "queue": len(queue),
-                           "last_merge_ts": merged, "hours_since_merge": None, "family": None,
+                           "last_merge_ts": merged, "last_merge_source": merged_src,
+                           "hours_since_merge": None, "merge_helper": None, "family": None,
                            "summary": ""}
-    if merged is None:
+    helper = merge_helper_running(jobs_dir, now, proc_runner)
+    res["merge_helper"] = helper
+    if merged is None and helper is None:
         res["summary"] = "no merge on record yet; progress watch has nothing to compare"
         return res
-    age_h = (now - merged) / 3600.0
-    res["hours_since_merge"] = round(age_h, 2)
+    age_h = (now - merged) / 3600.0 if merged is not None else 0.0
+    res["hours_since_merge"] = round(age_h, 2) if merged is not None else None
+    if helper is not None and (merged is None or age_h >= hours):
+        res["summary"] = (f"{helper}; a merge in progress counts as progress"
+                          + (f" (last recorded merge {age_h:.1f}h ago)" if merged is not None else ""))
+        return res
     if not queue and not running:
         res["summary"] = f"nothing queued or running; last merge {age_h:.1f}h ago"
         return res

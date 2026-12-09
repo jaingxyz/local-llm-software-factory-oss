@@ -107,6 +107,18 @@ a switch; it has the boot-out, wait, bootstrap, verify, and rollback order.
 - Split work with `python -m factory.s0.cardsize`.
 - At most 4 files and 6 bullets, one concern per card.
 
+### Readable board cards
+
+When creating or splitting a card, give it a plain-language title (what it
+does and why) and a 1–3 sentence Goal, or a heading of the form
+`card-id — short summary`. Keep the card id in the heading. The kanban
+mirror (`factory-kanban-sync`) applies this on every factory board except
+lineage boards: it sets a plain title with the card id in parentheses, and
+writes a body that starts with `Status:` (queued, building on Hermes or
+Claude round N, in review, merged, held and why, or failed and why), then
+the summary, then `PR:` when a pull request exists, then `Card: <id>`. The
+dashboard card face shows the title and the first lines of that body.
+
 ### Per-card sequence
 
 - Card breakdown is done by a frontier model: Claude, with agy as an alternative, on the $0 path. Not by the local model.
@@ -152,7 +164,13 @@ and for how this meets the planning step when that step is present.
   empty-round cloud fallback per card, and never past the card's round cap.
 - Before accepting a split, check that file paths named in each child's scope and
   tests exist in the WIP worktree, unless the line clearly marks the path as new
-  (Add, Create, New…). Refuse the split if a required path is missing.
+  (Add, Create, New…). If a required path is missing, ask Claude once to mark it as
+  new or correct it, then check again. A split that is still refused keeps its proposal
+  (marked refused, with the reasons) and must not dead-end the parent: queue one more
+  parent round on Hermes from the WIP branch within the round cap, or hold the parent
+  at the cap. The orchestrator resolves the card's worktree from its Repo: line; if no
+  worktree is found, skip the path check instead of refusing. A refused split is not
+  re-run for the same round unless the card text or worktree changed.
 
 The learning loop may draft a candidate that edits
 only this section. Core rules above stay protected. A candidate is auto-promoted

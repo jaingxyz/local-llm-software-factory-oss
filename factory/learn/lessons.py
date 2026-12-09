@@ -354,14 +354,20 @@ def aggregate_lessons(
         if lid in existing_lessons:
             # Preserve the existing status (proposed/approved/rejected/retired), whether a
             # human or the factory-110 auto rules set it.
-            status = existing_lessons[lid].get("status", "proposed")
+            prior = existing_lessons[lid]
+            status = prior.get("status", "proposed")
+            # factory-172: keep any extra fields (level, created/updated, last_used, ...) that
+            # the two-level store added; a store without them is rewritten exactly as before.
             lesson = {
+                **prior,
                 "id": lid,
-                "text": existing_lessons[lid].get("text", text),
+                "text": prior.get("text", text),
                 "theme": theme,
                 "evidence": evidence,
                 "status": status,
             }
+            if "updated" in prior and prior.get("evidence") != evidence:
+                lesson["updated"] = datetime.now(timezone.utc).isoformat()
         else:
             # New ones start proposed
             lesson = {

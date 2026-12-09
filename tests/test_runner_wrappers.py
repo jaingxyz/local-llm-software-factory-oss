@@ -143,11 +143,21 @@ def test_wrapper_returns_fast_and_round_survives_cron_kill(detached_home):
 def test_detach_refuses_second_live_copy(detached_home, tmp_path):
     home, env, out = detached_home
     det = str(home / ".hermes" / "bin" / "factory-detach.sh")
-    r1 = subprocess.run([det, "fj-dup", "/bin/sleep", "3"], env=env, capture_output=True, text=True, timeout=10)
+    # A live pid counts only if its command line is a factory job, so run an fj-dup.sh wrapper.
+    # A fake ps first on PATH ($HOME/.local/bin) reports that command line, since ps may not see
+    # other processes inside a sandbox.
+    wrapper = home / "fj-dup.sh"
+    wrapper.write_text("#!/bin/bash\nsleep 3\ntrue\n")
+    wrapper.chmod(0o755)
+    fb = home / ".local" / "bin"
+    fb.mkdir(parents=True, exist_ok=True)
+    (fb / "ps").write_text(f'#!/bin/bash\necho "/bin/bash {wrapper}"\n')
+    (fb / "ps").chmod(0o755)
+    r1 = subprocess.run([det, "fj-dup", str(wrapper)], env=env, capture_output=True, text=True, timeout=10)
     assert r1.returncode == 0
     pidf = home / ".hermes" / "handoffs" / "jobs" / "fj-dup.pid"
     assert _wait_for(lambda: pidf.exists() and pidf.read_text().strip())
-    r2 = subprocess.run([det, "fj-dup", "/bin/sleep", "3"], env=env, capture_output=True, text=True, timeout=10)
+    r2 = subprocess.run([det, "fj-dup", str(wrapper)], env=env, capture_output=True, text=True, timeout=10)
     assert "already running" in r2.stdout
     os.kill(int(pidf.read_text()), signal.SIGTERM)
 

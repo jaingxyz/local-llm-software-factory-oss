@@ -597,8 +597,9 @@ def _hook_line() -> str:
 
 
 def _run_job_hook(tmp_path: Path, wt: Path, flags_text: str, headroom_ok: bool = True):
-    (wt / "config").mkdir(parents=True)
-    (wt / "config" / "factory-flags.yaml").write_text(flags_text)
+    factory = tmp_path / "factory"  # the factory checkout ($R), separate from the card worktree ($WT)
+    (factory / "config").mkdir(parents=True, exist_ok=True)
+    (factory / "config" / "factory-flags.yaml").write_text(flags_text)
     tasks = tmp_path / "tasks"
     tasks.mkdir(exist_ok=True)
     (tasks / "card-o.md").write_text("# card-o\nData class: O (code-only).\n")
@@ -610,7 +611,7 @@ def _run_job_hook(tmp_path: Path, wt: Path, flags_text: str, headroom_ok: bool =
     py.write_text(f'#!/bin/sh\nexec "{sys.executable}" -I -c "import sys; sys.path.insert(0, \'{REPO}\'); '
                   f'exec(open(\'{shim}\').read())" {"1" if headroom_ok else "0"} "$@"\n')
     py.chmod(0o755)
-    script = (f'PY="{py}"; card=card-o; engine=strands; WT="{wt}"; T="{tasks}"; P="{prompt}"\n'
+    script = (f'PY="{py}"; card=card-o; engine=strands; R="{factory}"; WT="{wt}"; T="{tasks}"; P="{prompt}"\n'
               + _hook_line() + '\necho "ENGINE START engine=$engine"\n')
     return subprocess.run(["bash", "-c", script], capture_output=True, text=True, timeout=60,
                           env={"PATH": os.environ.get("PATH", ""), "HOME": str(tmp_path)})

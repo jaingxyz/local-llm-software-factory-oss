@@ -16,10 +16,12 @@ import sys
 import time
 
 MARK = "factory-82"
-SECTION = """
+_DASH = f"http://127.0.0.1:{os.environ.get('HERMES_DASHBOARD_PORT', '9120')}"
+SECTION = f"""
 ## Token ledger and metrics tab (factory-82)
 See docs/token-ledger.md and docs/factory-metrics-dashboard.md in the repo.
-- Factory metrics tab: http://127.0.0.1:9119/factory-metrics (install/re-install with
+The dashboard port is 9120 by default (HERMES_DASHBOARD_PORT); 9119 is the Hermes web app.
+- Factory metrics tab: {_DASH}/factory-metrics (install/re-install with
   ops/hermes/install-factory-metrics-plugin.sh install, then kickstart com.example.hermes-dashboard).
   Its Tokens section shows tokens per card and round: local Qwen vs Claude vs agy, builder vs reviewer,
   plus tokens per merged card / per approved round, approval rate, median hours to merge, local share.

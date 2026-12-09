@@ -19,7 +19,8 @@ REPO = Path(__file__).resolve().parents[1]
 FIX = REPO / "tests" / "fixtures" / "factory-skills"
 LOCK = REPO / "config" / "factory-skills.lock"
 NOHOME = Path("/nonexistent-home")
-ENV = {"HOME": str(NOHOME), "FACTORY_SKILLS_DIR": str(FIX)}
+ENV = {"HOME": str(NOHOME), "FACTORY_SKILLS_DIR": str(FIX), "FACTORY_SKILL_FULL_SET": "off"}  # chooser mode
+FULL = {"HOME": str(NOHOME), "FACTORY_SKILLS_DIR": str(FIX), "FACTORY_SKILL_FULL_SET": "on"}     # the default config
 SPOKES = ["factory-ui-web", "factory-mobile", "factory-security-build", "factory-python", "factory-rust",
           "factory-ops", "factory-debugging"]
 REVIEWERS = ["factory-review-core", "factory-diff-security", "factory-ui-review"]
@@ -145,8 +146,8 @@ def test_over_ceiling_drops_spoke_not_hub(tmp_path):
     big = tmp_path / "skills"
     shutil.copytree(FIX, big)
     with open(big / "factory-ops" / "SKILL.md", "a") as f:
-        f.write("word " * 3000)  # far over the 2,100-token ceiling
-    rec = _build(OPS_TASK, env={"HOME": str(NOHOME), "FACTORY_SKILLS_DIR": str(big), "FACTORY_SKILL_PACKS_CHOOSER": "rules"})
+        f.write("word " * 10000)  # far over the 7,000-token ceiling
+    rec = _build(OPS_TASK, env={**ENV, "FACTORY_SKILLS_DIR": str(big), "FACTORY_SKILL_PACKS_CHOOSER": "rules"})
     assert _names(rec) == ["factory-hub"] and rec["dropped"] and rec["dropped"][0]["name"] == "factory-ops"
     assert rec["tokens"] <= rec["ceiling_tokens"]
 
@@ -166,13 +167,20 @@ def _padded_fixture(tmp_path):
 
 def test_claude_builder_is_not_capped_by_the_local_context_share(tmp_path):
     big = _padded_fixture(tmp_path)
-    env = {"HOME": str(NOHOME), "FACTORY_SKILLS_DIR": str(big)}
+    env = {**ENV, "FACTORY_SKILLS_DIR": str(big)}
     ans = json.dumps({"spokes": [{"name": "factory-ui-web"}, {"name": "factory-ops"}]})
     claude = _build(UI_TASK, call=lambda p: ans, engine="claude", env=env)
     assert claude["source"] == "hermes" and _names(claude) == ["factory-hub", "factory-ui-web", "factory-ops"]
-    assert claude["ceiling_tokens"] == 6000 and claude["tokens"] > 2621   # more than a local model's 4% share
-    local = _build(UI_TASK, call=lambda p: ans, engine="hermes", env=env)
-    assert local["tokens"] <= local["ceiling_tokens"] <= 2621 and local["ceiling_tokens"] >= 500
+    assert claude["ceiling_tokens"] == 16000
+    # a small served window: the local share caps the local builder, never the Claude builder
+    small = lambda: ("m", 16384)   # noqa: E731
+    claude = sp.choose_builder(card="c1", round_num=1, task=UI_TASK, files=[], engine="claude", repo=REPO, home=NOHOME,
+                               env=env, call_model=lambda p: ans, model_info=small)
+    local = sp.choose_builder(card="c1", round_num=1, task=UI_TASK, files=[], engine="hermes", repo=REPO, home=NOHOME,
+                              env=env, call_model=lambda p: ans, model_info=small)
+    share = int(16384 * 0.12)
+    assert claude["ceiling_tokens"] == 16000 and claude["tokens"] > share
+    assert local["tokens"] <= local["ceiling_tokens"] <= share and local["ceiling_tokens"] >= 500
 
 
 def test_chooser_failures_of_any_kind_fall_back_to_rules():
@@ -262,7 +270,8 @@ def test_reviewer_skills_never_offered_to_builder_or_chooser(catalog):
 def _cli(role, tmp_path, task, extra=(), env_extra=None):
     t = tmp_path / "c1.md"
     t.write_text(task)
-    env = {**os.environ, "HOME": str(tmp_path / "h"), "PYTHONPATH": str(REPO), "FACTORY_SKILLS_DIR": str(FIX), "FACTORY_SKILL_PACKS_CHOOSER": "rules", **(env_extra or {})}
+    env = {**os.environ, "HOME": str(tmp_path / "h"), "PYTHONPATH": str(REPO), "FACTORY_SKILLS_DIR": str(FIX), "FACTORY_SKILL_PACKS_CHOOSER": "rules",
+           "FACTORY_SKILL_FULL_SET": "off", **(env_extra or {})}
     return subprocess.run([sys.executable, "-m", "factory.runner.skill_packs", role, "--card", "c1", "--round", "1",
                            "--task-file", str(t), "--jobs-dir", str(tmp_path), "--repo", str(REPO), *extra],
                           capture_output=True, text=True, env=env, cwd=str(REPO))
@@ -373,10 +382,11 @@ def test_blank_install_fetches_the_pinned_skills_and_prompt_includes_them(tmp_pa
     assert (inst / "ATTRIBUTION.md").is_file() and (inst / "LICENSE").is_file()
     assert (inst / ".pinned").read_text().strip() == sha
     assert (home / ".hermes" / "config" / "skill-packs.yaml").is_file()
-    # a prompt built with ONLY the installed copy (no checkout, no override) carries the hub and a chosen spoke
+    # a prompt built with ONLY the installed copy (no checkout, no override) carries the full installed builder set
     rec = sp.choose_builder(card="c", round_num=1, task=OPS_TASK, files=[], repo=tmp_path / "no-checkout", home=home,
                             env={"HOME": str(home), "FACTORY_SKILL_PACKS_CHOOSER": "rules"}, model_info=lambda: ("m", 65536))
-    assert _names(rec) == ["factory-hub", "factory-ops"] and "Factory rules (always on)" in rec["block"]
+    assert sorted(_names(rec)) == sorted(["factory-hub"] + SPOKES) and "Factory rules (always on)" in rec["block"]
+    assert rec["source"] == "full set" and rec["check"]["ok"], rec["check"]
     # a second run keeps an edited config, backs up the previous copy and replaces the skills
     cfg = home / ".hermes" / "config" / "skill-packs.yaml"
     cfg.write_text(cfg.read_text() + "# edited\n")
@@ -461,8 +471,11 @@ def test_real_pinned_release_installs_validates_and_routes(tmp_path):
     # the same ceilings through the factory's own budget code
     cfg = sp.DEFAULTS
     hub = next(s for s in cat if s.kind == "hub")
-    two = sorted((sp.tokens(sp.skill_text(inst, s)) for s in cat if s.kind == "spoke"), reverse=True)[:2]
-    assert sp.tokens(sp.skill_text(inst, hub)) + sum(two) <= cfg["builder_max_tokens"]
+    spokes = [s for s in cat if s.kind == "spoke"]
+    # the full set fits: hub + every spoke (local variant), and with the Claude references
+    assert sp.tokens(sp.skill_text(inst, hub)) + sum(sp.tokens(sp.skill_text(inst, s)) for s in spokes) <= cfg["builder_max_tokens"]
+    assert sum(sp.tokens(sp.skill_text(inst, s, claude=True)) for s in [hub] + spokes) <= cfg["claude_builder_max_tokens"]
+    assert sum(sp.tokens(sp.skill_text(inst, s, claude=True)) for s in cat if s.kind == "reviewer") <= cfg["reviewer_max_tokens"]
     # every spoke's trigger queries route as written
     for s in (x for x in cat if x.kind == "spoke"):
         ev = json.loads((clone / "skills" / s.name / "evals" / "evals.json").read_text())
@@ -472,7 +485,116 @@ def test_real_pinned_release_installs_validates_and_routes(tmp_path):
             assert sp.spoke_score(s, q, sp.files_from_text(q)) == 0, (s.name, q)
     rec = sp.choose_builder(card="c", round_num=1, task=OPS_TASK, files=[], repo=tmp_path / "none", home=home,
                             env={"HOME": str(home), "FACTORY_SKILL_PACKS_CHOOSER": "rules"}, model_info=lambda: ("m", 65536))
-    assert _names(rec)[:2] == ["factory-hub", "factory-ops"] and rec["tokens"] <= rec["ceiling_tokens"]
+    assert rec["source"] == "full set" and rec["check"]["ok"] and rec["tokens"] <= rec["ceiling_tokens"], rec["check"]
+
+
+# --- full installed set + loaded-set check (factory-171) ---------------------------------------------------------------------------
+
+FULL_BUILDER = ["factory-hub", "factory-security-build", "factory-ops", "factory-ui-web", "factory-mobile",
+                "factory-rust", "factory-python", "factory-debugging"]
+
+
+def test_default_config_turns_the_full_set_on():
+    cfg = sp.load_config(REPO, NOHOME, {"HOME": str(NOHOME)})
+    assert cfg["full_set"] == "on"
+    assert sp.load_config(REPO, NOHOME, {"HOME": str(NOHOME), "FACTORY_SKILL_FULL_SET": "off"})["full_set"] == "off"
+
+
+@pytest.mark.parametrize("task", [UI_TASK, OPS_TASK, DOCS_TASK, "## Goal\nAdd a vitest for the plumerize upload form.\n"])
+@pytest.mark.parametrize("engine", ["hermes", "claude"])
+def test_full_set_loads_every_installed_builder_skill_for_any_card(task, engine):
+    rec = _build(task, engine=engine, env=dict(FULL), call=lambda p: pytest.fail("no chooser call in full-set mode"))
+    assert rec["source"] == "full set" and _names(rec) == FULL_BUILDER and not rec["dropped"]
+    assert rec["check"]["ok"] and rec["check"]["missing"] == [] and rec["check"]["expected"] == FULL_BUILDER
+    assert "chosen by full set" in rec["block"] and not set(_names(rec)) & set(REVIEWERS)
+
+
+def test_full_set_fix_round_still_loads_everything():
+    first = _build(UI_TASK, env=dict(FULL))
+    rec = _build(UI_TASK, round_num=2, prior=first, env=dict(FULL))
+    assert _names(rec) == FULL_BUILDER and rec["check"]["ok"]
+
+
+def test_full_set_reviewer_gets_every_reviewer_skill_even_without_ui():
+    r = sp.reviewer_selection(card="c", round_num=1, task=DOCS_TASK, files=[], builder_rec=None,
+                              repo=REPO, home=NOHOME, env=dict(FULL))
+    assert [u["name"] for u in r["skills"]] == ["factory-review-core", "factory-diff-security", "factory-ui-review"]
+    assert r["source"] == "full set" and r["check"]["ok"]
+
+
+def test_check_counts_local_factory_and_fails_when_it_is_missing():
+    ok = sp.choose_builder(card="c1", round_num=1, task=OPS_TASK, files=[], repo=REPO, home=NOHOME, env=dict(FULL),
+                           model_info=lambda: ("m", 65536), local_factory_loaded=True)
+    assert ok["check"]["ok"] and ok["check"]["expected"] == FULL_BUILDER + ["local-factory"]
+    bad = sp.choose_builder(card="c1", round_num=1, task=OPS_TASK, files=[], repo=REPO, home=NOHOME, env=dict(FULL),
+                            model_info=lambda: ("m", 65536), local_factory_loaded=False)
+    assert not bad["check"]["ok"] and bad["check"]["missing"] == ["local-factory"]
+
+
+def test_check_fails_when_a_required_skill_is_dropped_over_the_ceiling(tmp_path):
+    import shutil
+    big = tmp_path / "skills"
+    shutil.copytree(FIX, big)
+    with open(big / "factory-ops" / "SKILL.md", "a") as f:
+        f.write("word " * 30000)
+    rec = _build(OPS_TASK, env={**FULL, "FACTORY_SKILLS_DIR": str(big)})
+    chk = rec["check"]
+    assert not chk["ok"] and chk["missing"] == ["factory-ops"] and "factory-ops (over budget)" in chk["reason"]
+    assert "factory-ops" not in _names(rec)   # the record never claims a skill that is not in the prompt
+    line = sp.check_line("builder", chk)
+    assert line.startswith("skills check FAILED (builder): missing 1 of 8")
+
+
+@pytest.mark.parametrize("env", [{**FULL, "FACTORY_SKILL_PACKS": "off"}, {"HOME": str(NOHOME), "FACTORY_SKILLS_DIR": "/nonexistent"}])
+def test_check_fails_when_skills_are_off_or_not_installed(env):
+    rec = _build(OPS_TASK, env=env)
+    assert rec["block"] == "" and not rec["check"]["ok"] and rec["check"]["reason"]
+
+
+def _cli_full(role, tmp_path, task, skills_dir=FIX, extra=()):
+    t = tmp_path / "c1.md"
+    t.write_text(task)
+    env = {**os.environ, "HOME": str(tmp_path / "h"), "PYTHONPATH": str(REPO), "FACTORY_SKILLS_DIR": str(skills_dir),
+           "FACTORY_SKILL_FULL_SET": "on"}
+    args = [role, "--card", "c1", "--round", "1", "--jobs-dir", str(tmp_path), "--repo", str(REPO), *extra]
+    if role != "check":
+        args += ["--task-file", str(t)]
+    return subprocess.run([sys.executable, "-m", "factory.runner.skill_packs", *args],
+                          capture_output=True, text=True, env=env, cwd=str(REPO))
+
+
+def test_cli_check_logs_the_full_loaded_set(tmp_path):
+    assert _cli_full("builder", tmp_path, OPS_TASK, extra=["--local-factory", "yes"]).returncode == 0
+    assert _cli_full("reviewer", tmp_path, OPS_TASK).returncode == 0
+    out = _cli_full("check", tmp_path, OPS_TASK)
+    assert out.returncode == 0, out.stdout
+    assert out.stdout.startswith("skills check ok (builder): all 9 expected skills loaded: ")
+    assert all(n in out.stdout for n in FULL_BUILDER + ["local-factory"])
+    rev = _cli_full("check", tmp_path, OPS_TASK, extra=["--of", "reviewer"])
+    assert rev.returncode == 0 and all(n in rev.stdout for n in REVIEWERS)
+    data = json.loads((tmp_path / "c1.r1.skills.json").read_text())
+    assert [u["name"] for u in data["builder"]["skills"]] == FULL_BUILDER and data["builder"]["check"]["ok"]
+
+
+def test_cli_check_fails_and_says_so(tmp_path):
+    _cli_full("builder", tmp_path, OPS_TASK, extra=["--local-factory", "no"])
+    out = _cli_full("check", tmp_path, OPS_TASK)
+    assert out.returncode == 1 and out.stdout.startswith("skills check FAILED (builder): missing 1 of 9: local-factory")
+    empty = tmp_path / "empty"
+    empty.mkdir()
+    missing = _cli_full("check", empty, OPS_TASK)
+    assert missing.returncode == 1 and "no builder skills record" in missing.stdout
+
+
+def test_factory_job_sh_checks_the_loaded_set_for_builder_and_reviewer():
+    job = (REPO / "ops" / "hermes" / "factory-job.sh").read_text()
+    b = next(ln for ln in job.splitlines() if "factory.runner.skill_packs builder" in ln)
+    assert '--local-factory "$([ -n "$LSKILL" ] && echo yes || echo no)"' in b
+    assert job.index("factory.runner.factory_skill_prompt") < job.index("factory.runner.skill_packs builder")
+    for role in ("builder", "reviewer"):
+        line = next(ln for ln in job.splitlines() if f"skill_packs check --of {role}" in ln)
+        assert '>>"$log"' in line
+        assert job.index(f"factory.runner.skill_packs {role} ") < job.index(f"skill_packs check --of {role}")
 
 
 # --- OSS export -----------------------------------------------------------------------------------------------------------------

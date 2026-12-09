@@ -78,7 +78,9 @@ IDENTIFIERS = load_identifiers()
 EXCLUDED_PREFIXES = [
     "bench/results/",           # bench host telemetry
     ".tmp_cut.py",              # scratch file
-    ".commit-msg.tmp",          # accidental job commit-message scratch file
+    ".commit-msg.tmp",          # accidental job commit-message scratch files
+    "COMMIT_MSG.tmp",
+    ".merge-msg.txt",
     IDENTIFIERS_FILE,           # private identifier list; never published
 ]
 

@@ -117,6 +117,11 @@ def world(tmp_path: Path):
     src = col.Sources(jobs_dir=str(jobs), tasks_dir=str(tasks), kanban_db=str(tmp_path / "kanban.db"),
                       repo_dir=str(tmp_path), serve_log=str(serve), bench_glob=str(tmp_path / "s0-slots-*.jsonl"),
                       health_log=None, state_dir=str(state))
+    # Live tiles: one running job, one queued card, one hold (no boards_dir filter in this fixture).
+    qpath = tmp_path / "queue.json"
+    qpath.write_text(json.dumps({"cards": [{"card": "factory-05-e"}], "updated": "test"}))
+    src.queue_path = str(qpath)
+    src.running_cards = {"factory-03-c"}
     return SimpleNamespace(tmp=tmp_path, jobs=jobs, tasks=tasks, state=state, serve=serve, git=git, src=src)
 
 
@@ -530,3 +535,139 @@ def test_operator_doc_exists_and_is_linked():
 
 def test_state_metrics_is_gitignored():
     assert "state/metrics/" in (REPO / ".gitignore").read_text().splitlines()
+
+# --------------------------------------------------------------------------- live "now" tiles and multi-log serving
+
+def test_live_counts_ignore_stale_rounds_and_leftover_holds(tmp_path: Path):
+    """In progress / queued / held follow the live queue and running set, not leftover files."""
+    jobs, tasks, state, boards = tmp_path / "jobs", tmp_path / "tasks", tmp_path / "state", tmp_path / "boards"
+    for d in (jobs, tasks, state, boards):
+        d.mkdir()
+    # Stale approved work that was wrongly counted as in_progress.
+    _round(jobs, "branch-auto-cleanup", 1, DONE.format(e="claude", v="APPROVE"), T0, T0 + 100)
+    (tasks / "branch-auto-cleanup.md").write_text("one-off")
+    # Live running card.
+    _round(jobs, "factory-live-run", 1, "running engine=hermes", T0, T0 + 50, reviewer=None)
+    (tasks / "factory-live-run.md").write_text("spec")
+    # Queued, no rounds yet.
+    (tasks / "factory-live-queue.md").write_text("spec")
+    # Live hold still on the factory board.
+    (tasks / "factory-156-parent.md").write_text("spec")
+    (tasks / "factory-156-parent.hold").write_text("")
+    # Leftover child of a merged parent.
+    (tasks / "factory-153-dashboard-port-9120-a.md").write_text("spec")
+    (tasks / "factory-153-dashboard-port-9120-a.hold").write_text("")
+    # Hold not on any live board.
+    (tasks / "factory-130-old.md").write_text("spec")
+    (tasks / "factory-130-old.hold").write_text("")
+    # Lineage board card must stay out of status.
+    (tasks / "factory-lineage-only.md").write_text("spec")
+    (tasks / "factory-lineage-only.hold").write_text("")
+    # Done+held should not count as held.
+    (tasks / "factory-114b-done.md").write_text("spec")
+    (tasks / "factory-114b-done.hold").write_text("")
+    (tasks / "factory-114b-done.done").write_text("")
+
+    def _board(slug, name, archived, rows, lineage=False):
+        b = boards / slug
+        b.mkdir()
+        (b / "board.json").write_text(json.dumps({"slug": slug, "name": name, "archived": archived}))
+        con = sqlite3.connect(b / "kanban.db")
+        con.execute("CREATE TABLE tasks (id TEXT, title TEXT, status TEXT, idempotency_key TEXT, body TEXT)")
+        con.executemany("INSERT INTO tasks VALUES (?,?,?,?,?)", rows)
+        con.commit()
+        con.close()
+
+    _board("software-factory", "Software factory", False, [
+        ("1", "factory-live-run", "review", "factory-card:factory-live-run", ""),
+        ("2", "factory-live-queue", "todo", "factory-card:factory-live-queue", ""),
+        ("3", "factory-156-parent", "scheduled", "factory-card:factory-156-parent", ""),
+        ("4", "factory-114b-done", "done", "factory-card:factory-114b-done", ""),
+    ])
+    _board("lineage-pnangn", "LineageOS", False, [
+        ("1", "factory-lineage-only", "todo", "factory-card:factory-lineage-only", ""),
+    ])
+    qpath = tmp_path / "queue.json"
+    qpath.write_text(json.dumps({"cards": [{"card": "factory-live-run"}, {"card": "factory-live-queue"}]}))
+    serve = tmp_path / "serve.log"
+    serve.write_text("")
+    src = col.Sources(jobs_dir=str(jobs), tasks_dir=str(tasks), kanban_db=str(boards / "software-factory" / "kanban.db"),
+                      repo_dir=str(tmp_path), serve_log=str(serve), bench_glob=str(tmp_path / "none-*.jsonl"),
+                      health_log=None, state_dir=str(state), queue_path=str(qpath), boards_dir=str(boards),
+                      running_cards={"factory-live-run"})
+    git = FakeGit(merges=[("aaa", T0 + 10, "Merge pull request #1 from acme/card/factory-153-dashboard-port-9120")],
+                  shortstats={"aaa": " 1 file changed, 2 insertions(+)"})
+    snap = col.refresh(src, runner=git, now=T0 + 1000)
+    hl = snap["headline"]
+    assert hl["cards_in_progress"] == 1
+    assert hl["cards_queued"] == 1
+    assert hl["cards_held"] == 1
+    rows = {r["card"]: r["state"] for r in snap["cards"]["table"]}
+    assert rows["factory-live-run"] == "in_progress"
+    assert rows["factory-live-queue"] == "queued"
+    assert rows["factory-156-parent"] == "held"
+    assert rows["branch-auto-cleanup"] == "done"
+    assert rows["factory-153-dashboard-port-9120-a"] != "held"
+    assert rows.get("factory-130-old") != "held"
+    assert rows.get("factory-lineage-only") != "held"
+    assert rows["factory-114b-done"] == "done"
+
+
+def test_serve_logs_read_qwen4_sibling_and_mark_current(tmp_path: Path):
+    """Sibling serve-qwen4.log is parsed and the newest log's model is marked current."""
+    old = tmp_path / "serve.log"
+    old.write_text(
+        "INFO:rapid_mlx.model_auto_config:Resolved alias profile for 'inkling-2-mini-4bit' → x\n"
+        "INFO:rapid_mlx.routes.chat:Chat completion: 10 tokens in 1.00s (10.0 tok/s)\n"
+    )
+    qwen = tmp_path / "serve-qwen4.log"
+    qwen.write_text(
+        "INFO:rapid_mlx.model_auto_config:Resolved alias profile for 'qwen4-35b' → tool_call_parser=qwen3\n"
+        "INFO:rapid_mlx.server:Model loaded: rapid-mlx/Qwen4-35B-A3B-4bit-MTP\n"
+        "INFO:rapid_mlx.routes.chat:Chat completion: 40 tokens in 2.00s (20.0 tok/s)\n"
+        "INFO:rapid_mlx.engine_core:[stream_outputs] x first token after 1.5s\n"
+    )
+    # Make the Qwen4 log newer so it is the current model.
+    os.utime(old, (T0, T0))
+    os.utime(qwen, (T0 + 100, T0 + 100))
+    st, _ = col.parse_serve_log(str(qwen), None)
+    assert "rapid-mlx/Qwen4-35B-A3B-4bit-MTP" in st["models"]
+    assert st["models"]["rapid-mlx/Qwen4-35B-A3B-4bit-MTP"]["completions"] == 1
+    assert st["model"] == "rapid-mlx/Qwen4-35B-A3B-4bit-MTP"
+
+    jobs, tasks, state = tmp_path / "jobs", tmp_path / "tasks", tmp_path / "state"
+    for d in (jobs, tasks, state):
+        d.mkdir()
+    src = col.Sources(jobs_dir=str(jobs), tasks_dir=str(tasks), kanban_db=str(tmp_path / "nope.db"),
+                      repo_dir=str(tmp_path), serve_log=str(old), bench_glob=str(tmp_path / "none-*.jsonl"),
+                      health_log=None, state_dir=str(state), running_cards=set())
+    git = FakeGit(merges=[], shortstats={})
+    snap = col.refresh(src, runner=git, now=T0 + 200)
+    models = snap["models"]["serve_log"]
+    assert "inkling-2-mini-4bit" in models
+    assert "rapid-mlx/Qwen4-35B-A3B-4bit-MTP" in models
+    assert models["rapid-mlx/Qwen4-35B-A3B-4bit-MTP"]["current"] is True
+    assert models["rapid-mlx/Qwen4-35B-A3B-4bit-MTP"]["completions"] == 1
+    assert "current served model" in (snap["models"].get("note") or "")
+    assert snap["models"]["current"] == "rapid-mlx/Qwen4-35B-A3B-4bit-MTP"
+
+
+def test_current_model_without_completions_is_listed_with_a_note(tmp_path: Path):
+    log = tmp_path / "serve-qwen4.log"
+    log.write_text(
+        "INFO:rapid_mlx.model_auto_config:Resolved alias profile for 'qwen4-35b' → x\n"
+        "INFO:rapid_mlx.server:Model loaded: rapid-mlx/Qwen4-35B-A3B-4bit-MTP\n"
+    )
+    jobs, tasks, state = tmp_path / "jobs", tmp_path / "tasks", tmp_path / "state"
+    for d in (jobs, tasks, state):
+        d.mkdir()
+    # configured path is the sibling so discovery still finds it
+    cfg = tmp_path / "serve.log"
+    src = col.Sources(jobs_dir=str(jobs), tasks_dir=str(tasks), kanban_db=str(tmp_path / "nope.db"),
+                      repo_dir=str(tmp_path), serve_log=str(cfg), bench_glob=str(tmp_path / "none-*.jsonl"),
+                      health_log=None, state_dir=str(state), running_cards=set())
+    git = FakeGit(merges=[], shortstats={})
+    snap = col.refresh(src, runner=git, now=T0)
+    row = snap["models"]["serve_log"]["rapid-mlx/Qwen4-35B-A3B-4bit-MTP"]
+    assert row["current"] is True and row["completions"] == 0
+    assert "no completion counts were parsed" in (snap["models"].get("note") or "")

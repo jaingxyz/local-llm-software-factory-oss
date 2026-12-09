@@ -242,7 +242,9 @@ def test_private_identifiers_file_is_excluded_from_export(tmp_path, monkeypatch)
 
 def test_export_excludes_commit_msg_and_renames_launchd_files(tmp_path, monkeypatch):
     src = _small_repo(tmp_path)
-    (src / ".commit-msg.tmp").write_text("scratch commit message\n")
+    scratch = (".commit-msg.tmp", "COMMIT_MSG.tmp", ".merge-msg.txt")
+    for name in scratch:
+        (src / name).write_text("scratch commit message\n")
     launch = src / "ops" / "setup" / "launchagents"
     launch.mkdir(parents=True)
     prefix = (ep.IDENTIFIERS.get("launchd_prefix") or "com.example")
@@ -256,8 +258,9 @@ def test_export_excludes_commit_msg_and_renames_launchd_files(tmp_path, monkeypa
     rc = ep.main(["export", "--repo", str(src), "--out", str(out)])
     assert rc == 0
     repo = out / "repo"
-    assert not (repo / ".commit-msg.tmp").exists()
-    assert not (out / "tree" / ".commit-msg.tmp").exists()
+    for name in scratch:
+        assert not (repo / name).exists()
+        assert not (out / "tree" / name).exists()
     renamed = repo / "ops/setup/launchagents/com.example.factory-page.plist.template"
     assert renamed.exists()
     if prefix != "com.example":  # the public tree has no private prefix, so nothing is renamed

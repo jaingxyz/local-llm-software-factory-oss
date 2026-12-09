@@ -13,6 +13,31 @@ J="$HOME/.hermes/handoffs/jobs"; T="$HOME/.hermes/handoffs/tasks"; R="$HOME/code
 # Tolerated live flakes (local-model smoke tests; they skip when :8000 is down but can fail when the model is busy).
 FLAKES="tests/test_strands_session_live.py::test_strands_session_live_edit_one_line tests/test_strands_session_live.py::test_strands_session_live_create_hello"
 TS=$(date +%Y%m%d-%H%M%S)
+# factory-156c (docs/design/multi-repo-factory.md): resolve the card's target repo the same way
+# factory-merge-pr.sh does. The first "Repo:" line of the card's task file resolves against
+# config/targets.yaml (FACTORY_TARGETS_CONFIG overrides the file, for tests) with factory.targets.
+# A non-default target's slug goes on every gh pr call as `gh pr <sub> --repo <slug>` and is passed
+# to factory-merge-pr.sh as the FACTORY_TARGET_REPO env. No Repo: line, or the factory repo itself,
+# leaves TGT empty and every gh argv exactly as before.
+TGT=""; TWT=""
+_cfr=$(grep -E '^Repo:[[:space:]]+[A-Za-z0-9_./-]+' "$T/$CARD.md" 2>/dev/null | head -1 | sed -E 's#^Repo:[[:space:]]+([A-Za-z0-9_./-]+).*#\1#')
+_cfr="${_cfr%.}"  # a trailing dot is sentence punctuation ("Repo: plumerize. Data class: O.")
+if [ -n "$_cfr" ] && [ "$_cfr" != local-llm-software-factory ] && [ "$_cfr" != jaingxyz/local-llm-software-factory ]; then
+  _fr=$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." 2>/dev/null && pwd) || _fr="$R"
+  # Installed copy (~/.hermes/bin): ../.. is $HOME, not a checkout; use the factory repo instead.
+  [ -f "$_fr/factory/targets.py" ] || _fr="$R"
+  PY="${FACTORY_PYTHON:-}"; [ -n "$PY" ] || { PY=python3; [ -x "$HOME/.venvs/factory/bin/python" ] && PY="$HOME/.venvs/factory/bin/python"; }
+  _tgt=$(PYTHONPATH="$_fr${PYTHONPATH:+:$PYTHONPATH}" "$PY" -m factory.targets resolve "$_cfr" --card "$CARD" \
+    --config "${FACTORY_TARGETS_CONFIG:-$_fr/config/targets.yaml}" 2>&1) \
+    || { echo "target repo '$_cfr' not resolved from config/targets.yaml: $(printf '%s' "$_tgt" | tail -1)"; exit 1; }
+  TGT=$(printf '%s\n' "$_tgt" | sed -n 's/^gh: //p' | head -1)
+  [ -n "$TGT" ] || { echo "target repo '$_cfr' has no gh slug in config/targets.yaml"; exit 1; }
+  TWT=$(printf '%s\n' "$_tgt" | sed -n 's/^worktree_dir: //p' | head -1)
+  [ "$TGT" = jaingxyz/local-llm-software-factory ] && TGT=""
+  echo "target repo: ${TGT:-jaingxyz/local-llm-software-factory} (Repo: $_cfr)"
+fi
+# gh pr <sub> [args] -> gh pr <sub> --repo <slug> [args] for a non-default target (-R/--repo is a subcommand flag).
+_gh(){ if [ -n "$TGT" ] && [ "$1" = pr ]; then command gh pr "$2" --repo "$TGT" "${@:3}"; else command gh "$@"; fi; }
 st=$(head -1 "$J/$CARD.r$RN.status" 2>/dev/null || true)
 echo "$(date '+%F %T %Z') gate $CARD r$RN status='$st'"
 echo "$st" | grep -q '^done' || { echo "not done; holding"; exit 10; }
@@ -47,6 +72,8 @@ PY
 fi
 [ $tests_ok = 1 ] || { echo "tests not acceptable; holding"; exit 10; }
 WT="$HOME/code/factory-wt/$CARD"
+# factory-156c: a non-default target's card worktree is the resolver's worktree_dir (<worktree_root>/<name>/<card>).
+[ -n "$TGT" ] && [ -n "$TWT" ] && WT="$TWT"
 if [ -d "$WT" ]; then git -C "$WT" push -q origin "card/$CARD:refs/heads/card/$CARD" && echo "pushed card/$CARD (fast-forward only, no force)" || echo "push of card/$CARD failed or not fast-forward; merging the PR as it is on GitHub"; fi
 # factory-136: non-blocking leak-check warning (forbid-list over the merge head; never fails the merge).
 _LEAK_TMP=$(mktemp -d)
@@ -69,24 +96,30 @@ if command -v python3 >/dev/null 2>&1; then
 fi
 rm -rf "$_LEAK_TMP"
 echo "$(date '+%F %T %Z') APPROVE + acceptable tests -> factory-merge-pr.sh $CARD"
-"$HOME/.hermes/bin/factory-merge-pr.sh" "$CARD"; mrc=$?
+# factory-156c: pass the resolved target through (a non-default target's slug; empty for the factory repo).
+if [ -n "$TGT" ]; then
+  FACTORY_TARGET_REPO="$TGT" "$HOME/.hermes/bin/factory-merge-pr.sh" "$CARD"; mrc=$?
+else
+  "$HOME/.hermes/bin/factory-merge-pr.sh" "$CARD"; mrc=$?
+fi
 echo "factory-merge-pr.sh rc=$mrc"
-murl=$(gh pr list --head "card/$CARD" --state merged --json url --jq '.[0].url' 2>/dev/null)
-mc=$(gh pr list --head "card/$CARD" --state merged --json mergeCommit --jq '.[0].mergeCommit.oid' 2>/dev/null)
+murl=$(_gh pr list --head "card/$CARD" --state merged --json url --jq '.[0].url' 2>/dev/null)
+mc=$(_gh pr list --head "card/$CARD" --state merged --json mergeCommit --jq '.[0].mergeCommit.oid' 2>/dev/null)
 # Fallback (2026-11-16, emergency fix approved): `gh pr list --state merged` can come back empty right
 # after a merge (46b PR #87 merged at 6d2f2b2 but the gate said "not merged"). Before declaring a miss,
 # check the PR with `gh pr view` and the merge commit on origin/main.
 if [ -z "$murl" ] || [ -z "$mc" ]; then
   sleep 15
   git -C "$R" fetch -q origin main 2>/dev/null || echo "fallback: git fetch failed; using local origin/main"
-  prn=$(gh pr list --head "card/$CARD" --state all --json number --jq '.[0].number' 2>/dev/null)
+  prn=$(_gh pr list --head "card/$CARD" --state all --json number --jq '.[0].number' 2>/dev/null)
   if [ -n "$prn" ]; then
-    pv=$(gh pr view "$prn" --json state,mergedAt,url,mergeCommit --jq 'select(.state=="MERGED") | .url+" "+.mergeCommit.oid+" "+.mergedAt' 2>/dev/null)
+    pv=$(_gh pr view "$prn" --json state,mergedAt,url,mergeCommit --jq 'select(.state=="MERGED") | .url+" "+.mergeCommit.oid+" "+.mergedAt' 2>/dev/null)
     if [ -n "$pv" ]; then
       set -- $pv; murl=$1; mc=$2; echo "fallback: gh pr view #$prn says MERGED at $3 ($mc)"
     fi
   fi
-  if [ -z "$murl" ] || [ -z "$mc" ]; then
+  # The origin/main merge-commit fallback only applies to the factory repo ($R); a target PR's merge is not there.
+  if [ -z "$TGT" ] && { [ -z "$murl" ] || [ -z "$mc" ]; }; then
     gl=$(git -C "$R" log origin/main --merges -n1 --grep="^Merge pull request #[0-9]* from [^ ]*/card/$CARD\$" --format='%H %s' 2>/dev/null)
     if [ -n "$gl" ]; then
       mc=${gl%% *}; prn=$(printf '%s\n' "$gl" | sed -n 's/.*Merge pull request #\([0-9][0-9]*\) from .*/\1/p')

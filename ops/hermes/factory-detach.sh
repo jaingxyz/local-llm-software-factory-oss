@@ -5,7 +5,8 @@
 # stdout/stderr appended to ~/.hermes/handoffs/jobs/<name>.detached.log, PID in <name>.pid, and
 # returns within ~1s. The child is no longer a descendant of the Hermes cron runner, so the
 # 3600s script timeout cannot kill it, while it keeps the gateway's GUI/keychain session
-# (gh/claude creds). Refuses to start a second copy while <name>.pid is alive.
+# (gh/claude creds). Refuses to start a second copy while <name>.pid is alive AND its command line
+# is a factory job; a live pid running anything else is stale (pid file moved to ~/factory-backups/).
 # Repo source of truth since factory-63 (ops/hermes; installed to ~/.hermes/bin by ops/install.sh).
 # Every fj-*.sh wrapper written by factory-job.sh / new-round.sh / the orchestrator calls it (docs/runner-wrappers.md).
 set -u
@@ -15,8 +16,31 @@ name=$1; shift
 case "$name" in *[!A-Za-z0-9_.-]*) echo "bad name" >&2; exit 2;; esac
 J="$HOME/.hermes/handoffs/jobs"; mkdir -p "$J"
 log="$J/$name.detached.log"; pidf="$J/$name.pid"
-if [ -f "$pidf" ] && kill -0 "$(cat "$pidf" 2>/dev/null)" 2>/dev/null; then
-  echo "factory-detach: $name already running pid=$(cat "$pidf") log=$log"; exit 0
+# A live pid counts as running only if its command line is a factory job: a reused pid that now
+# belongs to an unrelated process must not block a new detach.
+is_factory_cmd() {
+  local cmd
+  cmd=$(ps -p "$1" -o command= 2>/dev/null) || return 1
+  case "$cmd" in
+    *factory-job.sh*|*factory-run-round.sh*|*factory-merge-pr.sh*|*factory-detach*|*factory-runners/*|*"$name"*) return 0;;
+  esac
+  return 1
+}
+if [ -f "$pidf" ]; then
+  oldpid=$(cat "$pidf" 2>/dev/null || true)
+  if [ -n "$oldpid" ] && kill -0 "$oldpid" 2>/dev/null; then
+    if is_factory_cmd "$oldpid"; then
+      echo "factory-detach: $name already running pid=$oldpid log=$log"; exit 0
+    fi
+    # Stale (reused pid): move the pid file to a timestamped backup, never delete it.
+    bk="$HOME/factory-backups/stale-pidfiles-$(date '+%Y%m%d-%H%M%S')"
+    if mkdir -p "$bk" && mv "$pidf" "$bk/"; then
+      echo "$(date '+%F %T %Z') factory-detach: pid $oldpid in $name.pid is not a factory job; pid file moved to $bk" >> "$log"
+    else
+      # Never delete a stale pid file: if the backup failed, refuse rather than start a job.
+      echo "factory-detach: could not back up stale $pidf to $bk; not starting $name" >&2; exit 1
+    fi
+  fi
 fi
 rm -f "$pidf"
 echo "$(date '+%F %T %Z') factory-detach: starting $name: $*" >> "$log"

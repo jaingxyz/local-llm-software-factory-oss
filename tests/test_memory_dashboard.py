@@ -412,7 +412,7 @@ def test_config_schema_is_read_only_status(plugin, tmp_path):  # noqa: F811
     assert fields["kb_root"]["default"] == str(root)
     assert fields["flag_mode"]["default"] == "memory_provider=kb kb_mcp=on"
     assert fields["activity_log"]["default"] == str(tmp_path / "garvis-memory" / "activity.jsonl")
-    assert fields["dashboard"]["url"] == "http://127.0.0.1:9119/garvis-memory"
+    assert fields["dashboard"]["url"] == plugin.dashboard_url("/garvis-memory") == "http://127.0.0.1:9120/garvis-memory"
     before = sorted(str(x) for x in tmp_path.rglob("*"))
     assert p.save_config({"kb_root": "/elsewhere"}, str(tmp_path)) is None
     assert sorted(str(x) for x in tmp_path.rglob("*")) == before  # writes nothing
@@ -516,3 +516,19 @@ def test_plugin_source_is_tracked_not_gitignored():
     """.gitignore refuses any garvis-memory/ dir (the KB); the repo source must still be committed."""
     r = subprocess.run(["git", "check-ignore", "-q", str(PLUGIN / "dashboard" / "plugin_api.py")], cwd=REPO)
     assert r.returncode == 1  # 1 = not ignored
+
+
+def test_dashboard_url_helper_defaults_and_env(plugin, monkeypatch):  # noqa: F811
+    monkeypatch.delenv("HERMES_DASHBOARD_PORT", raising=False)
+    assert plugin.dashboard_port() == "9120"
+    assert plugin.dashboard_url("/factory-metrics") == "http://127.0.0.1:9120/factory-metrics"
+    monkeypatch.setenv("HERMES_DASHBOARD_PORT", "9121")
+    assert plugin.dashboard_url("garvis-memory") == "http://127.0.0.1:9121/garvis-memory"
+
+
+def test_installers_use_dashboard_port_env():
+    for path in (REPO / "ops/hermes/install-factory-metrics-plugin.sh",
+                 REPO / "ops/hermes/install-garvis-memory-plugin.sh"):
+        text = path.read_text()
+        assert 'DASHBOARD_PORT="${HERMES_DASHBOARD_PORT:-9120}"' in text
+        assert "127.0.0.1:9119" not in text

@@ -25,7 +25,8 @@ def _extract():
     return fns, code[bstart:bend]
 
 
-def _run(tmp_path, first_output, first_rc=1, token=TOKEN, engine="claude"):
+def _run(tmp_path, first_output, first_rc=1, token=TOKEN, engine="claude",
+         auth=None, first_token=False):
     fns, block = _extract()
     home = tmp_path / "home"
     (home / ".hermes" / "secrets").mkdir(parents=True)
@@ -34,21 +35,26 @@ def _run(tmp_path, first_output, first_rc=1, token=TOKEN, engine="claude"):
     log = tmp_path / "job.log"
     calls = tmp_path / "calls"
     runner = tmp_path / "runner.sh"
+    auth_line = f'FACTORY_CLAUDE_AUTH="{auth}"' if auth else "unset FACTORY_CLAUDE_AUTH || true"
+    first_launch = "claude_tokenfile_run scope_launch; erc=$?" if first_token else "scope_launch; erc=$?"
     runner.write_text(f"""#!/bin/bash
 set -u
 HOME="{home}"
+{auth_line}
 log="{log}"; P=/dev/null; J="{tmp_path}"; SCOPE_ROOT=x; engine={engine}
 exec >>"$log" 2>&1
 {fns}
 n=0
-scope_launch(){{ n=$((n+1)); c=$(bash -c 'echo ${{#CLAUDE_CODE_OAUTH_TOKEN}}'); if [ "$c" -gt 0 ]; then echo "call$n token-set len=$c" >> "{calls}"; echo "build ok"; return 0; fi
-  echo "call$n token-unset" >> "{calls}"; printf '%s\\n' "{first_output}"; return {first_rc}; }}
+scope_launch(){{ n=$((n+1)); c=$(bash -c 'echo ${{#CLAUDE_CODE_OAUTH_TOKEN}}'); if [ "$c" -gt 0 ]; then echo "call$n token-set len=$c" >> "{calls}"; else echo "call$n token-unset" >> "{calls}"; fi
+  if [ "$n" -eq 1 ]; then printf '%s\\n' "{first_output}"; return {first_rc}; fi
+  echo "build ok"; return 0; }}
 echo "ENGINE START engine=$engine $(date)"
-scope_launch; erc=$?
+{first_launch}
 {block}
 echo "ENGINE EXIT $erc"
 """)
-    env = {k: v for k, v in os.environ.items() if k not in ("CLAUDE_CODE_OAUTH_TOKEN", "FACTORY_CLAUDE_TOKEN_FILE")}
+    env = {k: v for k, v in os.environ.items()
+           if k not in ("CLAUDE_CODE_OAUTH_TOKEN", "FACTORY_CLAUDE_TOKEN_FILE", "FACTORY_CLAUDE_AUTH")}
     subprocess.run(["bash", str(runner)], env=env, check=True)
     text = log.read_text()
     assert TOKEN not in text
@@ -92,3 +98,26 @@ def test_auth_text_before_last_engine_start_is_ignored(tmp_path, earlier):
     text, calls = _run(tmp_path, "plain failure")
     assert "BUILDER FALLBACK" not in text
     assert calls.splitlines() == ["call1 token-unset"]
+
+
+def test_tokenfile_first_skips_native_when_token_ok(tmp_path):
+    text, calls = _run(tmp_path, "build ok", first_rc=0, auth="tokenfile", first_token=True)
+    assert "BUILDER FALLBACK" not in text
+    assert "BUILDER AUTH" not in text  # that message is in the launch path, not the extracted retry block
+    assert calls.splitlines() == [f"call1 token-set len={len(TOKEN)}"]
+    assert "ENGINE EXIT 0" in text
+
+
+def test_tokenfile_first_retries_native_on_auth_failure(tmp_path):
+    text, calls = _run(
+        tmp_path, "OAuth token has expired", first_rc=1, auth="tokenfile", first_token=True)
+    assert "BUILDER FALLBACK: token file auth failed; retrying once with native login" in text
+    assert calls.splitlines() == [f"call1 token-set len={len(TOKEN)}", "call2 token-unset"]
+    assert "ENGINE EXIT 0" in text
+
+
+def test_tokenfile_first_no_retry_on_non_auth_failure(tmp_path):
+    text, calls = _run(tmp_path, "some test failure", first_rc=1, auth="tokenfile", first_token=True)
+    assert "BUILDER FALLBACK" not in text
+    assert calls.splitlines() == [f"call1 token-set len={len(TOKEN)}"]
+    assert "ENGINE EXIT 1" in text

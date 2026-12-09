@@ -9,13 +9,10 @@ import json
 import os
 import re
 from dataclasses import asdict, dataclass, field
-from typing import Any, Dict, List, Optional, Set
+from typing import Any, Dict, List, Optional, Set, Tuple
 
 from factory.flags import REPO_ROOT
 
-_FINDING_RE = re.compile(
-    r'(?:^|\n)\s*(?:\d+[\.\)]|[-*+])?\s*(?:\*{1,2})?(BLOCKING|MAJOR|MINOR)(?:\*{1,2})?\s*[:\u2013\u2014-]+\s*([^\n]+)',
-)
 _STATUS_FILE_RE = re.compile(r"^(.+?)\.r(\d+)\.status$")
 _REVIEW_FILE_RE = re.compile(r"^(.+?)\.r(\d+)\.review\.md$")
 _TESTS_FILE_RE = re.compile(r"^(.+?)\.r(\d+)\.tests\.log$")
@@ -91,24 +88,202 @@ def _classify_card_kind(card: str, files_touched: List[str], keywords: List[str]
     return "general"
 
 
+def theme_of_finding(finding: str) -> Optional[str]:
+    """Return the first BLOCKER_THEMES category whose patterns match *finding*, else None."""
+    finding_lower = finding.lower()
+    for category, patterns in BLOCKER_THEMES:
+        if any(re.search(pat, finding_lower) for pat in patterns):
+            return category
+    return None
+
+
+_LIST_MARKER = r"(?:\d+[\.)]|[-*+])"
+_SEV = r"(BLOCKING|MAJOR|MINOR)"
+_EMPH = r"(?:\*{1,2}|_{1,2})"
+# A finding line: optional list marker, optional bold/italic, the severity word, then anything
+# (a location such as `path:line`, a comma label, closing emphasis, a colon/dash, the text).
+_FINDING_HEAD_RE = re.compile(
+    r"^[ \t]*(?:" + _LIST_MARKER + r"[ \t]+)?(?P<open>" + _EMPH + r")?[ \t]*" + r"(?P<sev>" + _SEV + r")\b(?P<rest>.*)$"
+)
+_LISTED_RE = re.compile(r"^[ \t]*" + _LIST_MARKER + r"[ \t]+")
+_BOLD_BEFORE_RE = re.compile(r"^[ \t]*(?:" + _LIST_MARKER + r"[ \t]+)?" + _EMPH + r"[ \t]*" + _SEV)
+_SEP_AFTER_RE = re.compile(r"^[ \t]*" + _EMPH + r"?[ \t]*[:\u2013\u2014-]")
+_SEPS = " \t*_:,;\u2013\u2014-"
+# Sections that list earlier rounds' findings with their status (fixed / superseded). Their lines are
+# not new findings. A "findings" heading or bold label is a recap when it mentions an earlier round or a
+# status ("## Previous review findings", "### Prior findings (round 1)", "**Round-1 findings:**");
+# "Findings", "New findings", "Findings this round" and "Findings (round 2)" are the current round's list.
+_RECAP_WORDS_RE = re.compile(
+    r"\b(?:prior(?!it)|previous|earlier|round[- ]\d+|r\d+|status|rechecked|what happened)\b"
+    r"|(?<!un)(?<!not )(?<!yet )(?<!to be )(?<!must be )(?<!should be )\b(?:fixed|addressed|handled)\b",
+    re.I,
+)
+_SECTION_HEADING_RE = re.compile(r"^(#{1,6})[ \t]+(.*)$")
+_SECTION_LABEL_RE = re.compile(r"^[ \t]*(?:\*{2}|_{2})\s*([^*_\n]+?)\s*(?:\*{2}|_{2})\s*:?\s*$")
+# A finding whose own bold label ends in a status word ("2. **MAJOR, empty leak test: fixed.** ...")
+# recaps an earlier finding that was resolved; it is not a new finding. Same when the status word
+# follows a separator after the label ("1. MAJOR, empty leak test – **fixed.** ...").
+_RESOLVED_LABEL_RE = re.compile(
+    r"[\u2013\u2014:;,(-]\s*(?:now\s+)?(?:fixed|resolved|addressed|superseded)\b[.!]?\s*(?:\*{2}|_{2})",
+    re.I,
+)
+# "- BLOCKING issues: none", "**MAJOR findings:** None." are summaries, not findings.
+_NONE_SUMMARY_RE = re.compile(
+    r"^(?:(?:issues?|findings?|items?)\s*[:\u2013\u2014-]?\s*)?(?:none|0|no\s+(?:new\s+)?(?:issues?|findings?))\b[.!]?$",
+    re.I,
+)
+# A tail that is only locations and short parentheticals ("`a.py:3`, `b.py:1` (added in c1)"),
+# with no sentence of its own: the problem is in the following `- **Problem:**` bullet.
+_LOCATION_ONLY_RE = re.compile(
+    r"^(?:`[^`\n]+`|\([^)\n]{0,60}\)|\b[\w.-]+(?:/[\w.-]+)*\.[A-Za-z0-9]{1,6}(?::[\d,-]+)?"
+    r"|[,;/ ]|\band\b)+$"
+)
+_PROBLEM_BULLET_RE = re.compile(r"^[ \t]+[-*+][ \t]+(?:\*{1,2})?Problem:?(?:\*{1,2})?:?\s*(.*)$", re.I)
+
+
+def _recap_kind(title: str) -> Optional[bool]:
+    """True if *title* names a prior-round recap section, False if it names a current findings
+    section, None if it is not a findings section."""
+    t = title.strip().strip(":").strip()
+    if not re.search(r"\bfindings?\b", t, re.I):
+        return None
+    if re.fullmatch(r"(?:new |open |this round's |current )?findings(?: this round)?", t, re.I):
+        return False
+    if re.fullmatch(r"findings\s*\(round[- ]\d+\)", t, re.I):
+        return False
+    return bool(_RECAP_WORDS_RE.search(t))
+
+
+def _problem_bullet(lines: List[str], i: int) -> Optional[str]:
+    """Text of an indented ``- **Problem:** ...`` bullet right under a heading-only finding line."""
+    for nxt in lines[i + 1:i + 8]:
+        if not nxt.strip():
+            continue
+        m = _PROBLEM_BULLET_RE.match(nxt)
+        return m.group(1).strip() if m else None
+    return None
+
+
+_EDGE_EMPH_LEAD_RE = re.compile(r"^(?:\*\*|__)(?=\S)")
+_EDGE_EMPH_TRAIL_RE = re.compile(r"(?<=\S)(?:\*\*|__)$")
+
+
+def _strip_emphasis(t: str) -> str:
+    """Drop bold markers that wrap *t*. Markers inside the text (``__init__``, ``a ** b``) stay."""
+    t = t.strip()
+    while True:
+        u = _EDGE_EMPH_TRAIL_RE.sub("", _EDGE_EMPH_LEAD_RE.sub("", t)).strip()
+        if u == t:
+            return t
+        t = u
+
+
+def extract_blocker_findings(text: str) -> List[Tuple[str, str, Optional[str]]]:
+    """Return (severity, finding text, theme or None) for each BLOCKING/MAJOR finding.
+
+    MINOR findings are not blockers and are left out. Shared by the theme counter below and
+    the factory-172 lesson capture, so there is one review-finding parser.
+
+    Recognized finding lines (with or without a list marker, bold or italic):
+    ``1. **BLOCKING:** text``, ``1. **BLOCKING `path:line`** - text``, ``1. **MAJOR** `path` - text``,
+    ``- MAJOR - text``. A severity word must be a list item, bold, or followed by a colon/dash, so
+    prose that starts with the word is not a finding. A heading-only finding (location only, the
+    problem in the next ``- **Problem:**`` bullet) takes that bullet's text. Lines inside a
+    prior-round recap section (``### Prior-round findings``, ``## Round 1 findings``,
+    ``**Round-1 findings:**``) and findings whose bold label ends in a status word (``- **MAJOR -
+    fixed.**``) are skipped.
+    """
+    out: List[Tuple[str, str, Optional[str]]] = []
+    lines = (text or "").split("\n")
+    in_recap = False
+    recap_level = 0  # heading level that opened the recap; 99 = a bold label opened it
+    in_fence = False
+    for i, line in enumerate(lines):
+        if re.match(r"^[ \t]*(?:```|~~~)", line):
+            in_fence = not in_fence
+            continue
+        if in_fence:
+            continue
+        h = _SECTION_HEADING_RE.match(line)
+        if h:
+            level = len(h.group(1))
+            kind = _recap_kind(h.group(2))
+            if kind:
+                in_recap, recap_level = True, level
+            elif kind is False or recap_level == 99 or (in_recap and level <= recap_level):
+                in_recap = False
+            continue
+        lab = _SECTION_LABEL_RE.match(line)
+        if lab:
+            kind = _recap_kind(lab.group(1))
+            if kind:
+                in_recap, recap_level = True, 99
+                continue
+            if kind is False:
+                in_recap = False
+        # A bold-label recap ends at the next unindented, non-list line (a new paragraph).
+        if in_recap and recap_level == 99 and line.strip() and not _LISTED_RE.match(line) \
+                and not re.match(r"^[ \t]+", line):
+            in_recap = False
+        if in_recap:
+            continue
+        m = _FINDING_HEAD_RE.match(line)
+        if not m:
+            continue
+        rest = m.group("rest")
+        if not (_LISTED_RE.match(line) or _BOLD_BEFORE_RE.match(line) or _SEP_AFTER_RE.match(rest)):
+            continue
+        # ``**BLOCKING: title** (loc)``: the bold span holds severity + title, so title and tail are
+        # one sentence and are joined with a space instead of ": ".
+        bold_had_sep = bool(re.match(r"^[ \t]*[:\u2013\u2014-]", rest))
+        # Only the emphasis that opened before the severity word can close the bold label. A `**`/`__`
+        # later in the text (inline bold, `__init__`, `__main__`) is part of the finding.
+        opener = m.group("open") or ""
+        body = rest
+        if not opener:
+            lead = re.match(r"^" + _EMPH, rest)
+            if lead:
+                opener, body = lead.group(0), rest[lead.end():]
+        close = re.search(re.escape(opener), body) if opener else None
+        if close and _RESOLVED_LABEL_RE.search(body[:close.end()]):
+            continue
+        # "1. MAJOR, empty leak test – **fixed.** ...": a status word in bold right after the label,
+        # when nothing before the severity opened bold.
+        if not opener:
+            st = re.search(_EMPH + r"\s*(?:now\s+)?(?:fixed|resolved|addressed|superseded)\b", body, re.I)
+            if st and re.search(r"[\u2013\u2014:;,(-]\s*$", body[:st.start()]):
+                continue
+        if close and close.start() > 0:
+            label = body[:close.start()].strip(_SEPS)
+            tail = body[close.end():].lstrip(_SEPS)
+        elif close:
+            label, tail = "", body[close.end():].lstrip(_SEPS)
+        else:
+            # no closing emphasis: old form "**MAJOR: text**" or "MAJOR: text"
+            if _SEP_AFTER_RE.match(rest) or not body.strip(_SEPS):
+                label, tail = "", body.lstrip(_SEPS)
+            else:
+                label, tail = body.strip(_SEPS), ""
+        label = _strip_emphasis(label).strip(_SEPS)
+        tail = tail.strip()
+        if not tail or _LOCATION_ONLY_RE.match(tail):
+            pb = _problem_bullet(lines, i)
+            if pb:
+                pb = _strip_emphasis(pb)
+                tail = f"{tail}: {pb}" if tail else pb
+        joiner = " " if bold_had_sep else ": "
+        finding = f"{label}{joiner}{tail}" if label and tail else (label or tail)
+        sev = m.group("sev")
+        if _NONE_SUMMARY_RE.match(finding.strip()):
+            continue
+        if sev in ("BLOCKING", "MAJOR") and finding:
+            out.append((sev, finding.strip(), theme_of_finding(finding)))
+    return out
+
+
 def _extract_blocker_categories(text: str) -> List[str]:
     """Extract recognized blocker categories from review text."""
-    matches = _FINDING_RE.findall(text)
-    if not matches:
-        return []
-
-    # Only BLOCKING and MAJOR findings count as blockers (MINOR findings are not blockers)
-    blocker_findings = [m[1] for m in matches if m[0] in ("BLOCKING", "MAJOR")]
-    if not blocker_findings:
-        return []
-
-    categories: Set[str] = set()
-    for finding in blocker_findings:
-        finding_lower = finding.lower()
-        for category, patterns in BLOCKER_THEMES:
-            if any(re.search(pat, finding_lower) for pat in patterns):
-                categories.add(category)
-                break
+    categories: Set[str] = {theme for _, _, theme in extract_blocker_findings(text) if theme}
     return sorted(categories)
 
 

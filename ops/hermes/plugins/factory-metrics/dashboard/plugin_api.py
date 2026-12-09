@@ -29,6 +29,11 @@ Time windows (factory-89): ``GET /snapshot?range=1h|6h|24h|7d|30d|all`` and/or
 per-event rows the collector wrote to ``factory-metrics-events.json`` (no log
 re-parsing).  Results are cached per window until the events file changes
 (windows that end "now" for at most ``WINDOW_TTL_S``).  Bad parameters get 400.
+
+Board filter (factory-157): ``?board=<slug>`` (with or without a window) narrows the
+view to one Kanban board through the same CLI (``--board``); no ``board`` or
+``board=all`` is All boards.  An unknown or archived slug gets 400.  Every response
+carries ``boards`` (slug, name) and ``board`` (the current selection) for the selector.
 """
 
 from __future__ import annotations
@@ -55,9 +60,10 @@ WINDOW_TTL_S = 60
 WINDOW_TIMEOUT_S = 60
 WINDOW_CACHE_MAX = 32
 _TIME_RE = re.compile(r"^[0-9][0-9T:+\-. Zz]{0,63}$")
+_BOARD_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}$")
 
 _window_lock = threading.Lock()
-_window_cache: dict[tuple[str, str, str], tuple[float, float, dict[str, Any]]] = {}
+_window_cache: dict[tuple[str, str, str, str], tuple[float, float, dict[str, Any]]] = {}
 
 _lock = threading.Lock()
 _proc: Optional[subprocess.Popen] = None
@@ -129,11 +135,14 @@ def events_path(cfg: dict[str, Any]) -> Optional[str]:
     return os.path.join(os.path.dirname(snap), EVENTS_FILENAME) if snap else None
 
 
-def window_params(range_: Optional[str], from_: Optional[str], to: Optional[str]) -> Optional[tuple[str, str, str]]:
-    """Normalised (range, from, to), or None for the all-time snapshot.  Cheap syntax checks
-    here (HTTPException 400); the collector's window module does the full validation."""
+def window_params(range_: Optional[str], from_: Optional[str], to: Optional[str],
+                  board: Optional[str] = None) -> Optional[tuple[str, str, str, str]]:
+    """Normalised (range, from, to, board), or None for the all-time All-boards snapshot.
+    Cheap syntax checks here (HTTPException 400); the collector's window module does the
+    full validation (including unknown or archived boards)."""
     r = (range_ or "").strip().lower()
     f, t = (from_ or "").strip(), (to or "").strip()
+    b = (board or "").strip().lower()
     if r and r not in RANGES:
         raise HTTPException(status_code=400, detail=f"invalid range: use one of {', '.join(RANGES)}")
     for name, v in (("from", f), ("to", t)):
@@ -141,12 +150,26 @@ def window_params(range_: Optional[str], from_: Optional[str], to: Optional[str]
             raise HTTPException(status_code=400, detail=f"invalid {name}: expected an ISO-8601 date-time")
     if r == "all" and (f or t):
         raise HTTPException(status_code=400, detail="range=all cannot be combined with from/to")
+    if b == "all":
+        b = ""
+    if b and not _BOARD_RE.match(b):
+        raise HTTPException(status_code=400, detail="invalid board: use all or a board slug")
     if not f and not t and r in ("", "all"):
-        return None
-    return r, f, t
+        if not b:
+            return None
+        r = ""
+    return r, f, t, b
 
 
-def run_window(cfg: dict[str, Any], key: tuple[str, str, str]) -> tuple[Optional[dict[str, Any]], str]:
+def check_board(snap: Optional[dict[str, Any]], board: str) -> None:
+    """400 for a slug the snapshot's board list does not carry (unknown or archived).
+    Skipped when the snapshot has no board list yet; the window CLI checks again."""
+    boards = (snap or {}).get("boards")
+    if board and isinstance(boards, list) and board not in {x.get("slug") for x in boards if isinstance(x, dict)}:
+        raise HTTPException(status_code=400, detail=f"unknown or archived board {board!r}")
+
+
+def run_window(cfg: dict[str, Any], key: tuple[str, str, str, str]) -> tuple[Optional[dict[str, Any]], str]:
     """Windowed snapshot via the factory venv; (view or None, cache/miss reason)."""
     py, repo, ev = cfg.get("python"), cfg.get("repo_dir"), events_path(cfg)
     if not py or not repo or not os.path.exists(py) or not os.path.isdir(repo):
@@ -157,14 +180,14 @@ def run_window(cfg: dict[str, Any], key: tuple[str, str, str]) -> tuple[Optional
         ev_mtime = None
     if ev_mtime is None:
         return None, f"no events file yet at {ev}: wait for the background refresh"
-    r, f, t = key
-    ends_now = not t and not (r and f)  # the window's end moves with the clock
+    r, f, t, b = key
+    ends_now = bool(r or f) and not t and not (r and f)  # the window's end moves with the clock
     with _window_lock:  # held only for cache reads/writes, never across the subprocess
         hit = _window_cache.get(key)
     if hit and hit[0] == ev_mtime and (not ends_now or time.time() - hit[1] < WINDOW_TTL_S):
         return hit[2], "hit"
     cmd = [py, "-m", "factory.metrics.window", "--events", ev]
-    for flag, v in (("--range", r), ("--from", f), ("--to", t)):
+    for flag, v in (("--range", r), ("--from", f), ("--to", t), ("--board", b)):
         if v:
             cmd += [flag, v]
     env = dict(os.environ)
@@ -189,10 +212,12 @@ def run_window(cfg: dict[str, Any], key: tuple[str, str, str]) -> tuple[Optional
 
 @router.get("/snapshot")
 def snapshot(range: Optional[str] = Query(None), from_: Optional[str] = Query(None, alias="from"),
-             to: Optional[str] = Query(None)) -> dict[str, Any]:
-    key = window_params(range, from_, to)
+             to: Optional[str] = Query(None), board: Optional[str] = Query(None)) -> dict[str, Any]:
+    key = window_params(range, from_, to, board)
     cfg = load_config()
     snap, age = read_snapshot(cfg)
+    if key is not None:
+        check_board(snap, key[3])
     refresh_after = float(cfg.get("refresh_after_s") or DEFAULT_REFRESH_AFTER_S)
     refresh = (False, "fresh")
     if snap is None or age is None or age > refresh_after:
@@ -203,7 +228,10 @@ def snapshot(range: Optional[str] = Query(None), from_: Optional[str] = Query(No
         view, why = run_window(cfg, key)
         meta["window_cache"] = why
         if view is None:
-            return {"status": "missing", "_served": meta, "window": {"range": key[0] or "custom"},
+            windowed = bool(key[0] or key[1] or key[2])
+            return {"status": "missing", "_served": meta,
+                    "window": {"range": key[0] or "custom"} if windowed else None,
+                    "boards": (snap or {}).get("boards"), "board": {"selected": key[3] or "all", "slug": key[3] or None},
                     "gaps": [{"source": "window", "detail": why}]}
         return {**view, "status": "ok", "_served": meta}
     if snap is None:

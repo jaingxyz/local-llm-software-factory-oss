@@ -76,6 +76,30 @@ RUN_BUDGET_S = 2700
 # MIN_RESUME_S of the round's run budget is left.
 MAX_RESUMES = 2
 MIN_RESUME_S = 300
+
+
+def run_budget_s(env: Optional[Dict[str, str]] = None) -> int:
+    """Seconds for ``--run-budget`` on a local Hermes coding round.
+
+    ``FACTORY_RUN_BUDGET`` (seconds), when set to an integer >= MIN_RESUME_S, overrides
+    the repo default (RUN_BUDGET_S, 2700). The host file
+    ``~/.hermes/config/factory-stall.env`` is sourced by factory-run-round.sh, so a
+    trial budget does not require a code edit to undo. Invalid or too-small values
+    are ignored. Claude and other engines do not use this.
+    """
+    src = env if env is not None else os.environ
+    raw = src.get("FACTORY_RUN_BUDGET")
+    if raw is None or raw == "":
+        return int(RUN_BUDGET_S)
+    try:
+        val = int(raw)
+    except (TypeError, ValueError):
+        return int(RUN_BUDGET_S)
+    if val < MIN_RESUME_S:
+        return int(RUN_BUDGET_S)
+    return val
+
+
 GATEWAY_RESTART_RC = 75
 # The profile config carries this first line; a config without it is not ours (never overwritten
 # silently, never treated as installed).
@@ -297,7 +321,31 @@ def prepare_scoped_home(card: str, round_num: int, home: Optional[str] = None,
     with os.fdopen(fd, "wb") as fh:
         fh.write(text)
     os.replace(tmp, dst)
+    seed_scratch_stamp(hh)
     return hh
+
+
+# Hermes prunes <home>/cache/scratch at start-up (hermes_constants._prune_scratch_dir_once): a detached
+# child walks EVERY same-user process (psutil cwd) to find ones living in a doomed scratch entry. Inside
+# the round sandbox that walk stats the cwd of other apps (~/Library/Containers/<id>/Data widgets, other
+# repos under ~/code) and Seatbelt logs ~115 read denials in the first second of every round. The scan
+# is not the model walking the host: the round's tool calls never leave the worktree (factory-156 a-b r1:
+# 176 tool calls, 0 outside it). A scoped home is private to one round and holds nothing to prune, so
+# its prune stamp is set in the future; Hermes skips the pass while the stamp is newer than an hour.
+SCRATCH_STAMP_REL = os.path.join("cache", "scratch", ".last_prune")
+
+
+def seed_scratch_stamp(hh: str, now: Optional[float] = None) -> None:
+    """Best-effort: mark the scoped home's scratch dir as just pruned (and for the life of the home)."""
+    stamp = os.path.join(hh, SCRATCH_STAMP_REL)
+    when = (time.time() if now is None else now) + SCOPED_HOME_MAX_AGE_S
+    try:
+        os.makedirs(os.path.dirname(stamp), mode=0o700, exist_ok=True)
+        with open(stamp, "a"):
+            pass
+        os.utime(stamp, (when, when))
+    except OSError:
+        pass
 
 
 def parse_runtime_command(text: str) -> Tuple[Optional[List[str]], Dict[str, str]]:
@@ -1041,6 +1089,61 @@ def session_progress(state_db: str, session_id: Optional[str]) -> Optional[Dict[
         return None
     finally:
         con.close()
+
+
+_HOME_REF_RE = re.compile(r"""(?<![\w/.\-])(~|\$HOME|\$\{HOME\}|/Users/[^/\s"'\\;|&)<>]+)((?:/[^\s"'\\;|&)<>]*)?)""")
+_LIBRARY_RE = re.compile(r"(?:^|[/~}\s\"'])Library/(?:Containers|Group Containers|Caches|Application Support|Mail|Messages)")
+
+
+def tool_call_audit(state_db: str, worktree: str, home: Optional[str] = None) -> Optional[Dict[str, int]]:
+    """Read-only: what the model's own tool calls named. -> {total, outside_worktree, library} or None.
+
+    ``outside_worktree`` counts calls whose arguments name a path under $HOME (``~``, ``$HOME``,
+    ``/Users/<me>``) that is not inside *worktree* (``~/.venvs`` is allowed); ``library`` counts calls
+    naming ``~/Library`` app data. Sandbox read denials alone cannot say who made them: Hermes' own
+    start-up scans trigger a burst of them (see :func:`seed_scratch_stamp`), so a reviewer needs this
+    count to tell a model that walked the host from a runtime that probed it."""
+    if not state_db or not os.path.exists(state_db):
+        return None
+    home = os.path.realpath(home or os.path.expanduser("~"))
+    wt = os.path.realpath(worktree)
+    try:
+        con = sqlite3.connect(Path(state_db).resolve().as_uri() + "?mode=ro", uri=True, timeout=5)
+    except sqlite3.Error:
+        return None
+    total = outside = library = 0
+    try:
+        for (raw,) in con.execute("SELECT tool_calls FROM messages WHERE tool_calls IS NOT NULL AND tool_calls != ''"):
+            try:
+                calls = json.loads(raw)
+            except ValueError:
+                continue
+            for call in calls if isinstance(calls, list) else []:
+                args = str(((call or {}).get("function") or {}).get("arguments") or "")
+                total += 1
+                if _LIBRARY_RE.search(args):
+                    library += 1
+                for m in _HOME_REF_RE.finditer(args):
+                    base = home if m.group(1) in ("~", "$HOME", "${HOME}") else m.group(1)
+                    path = os.path.normpath(base + m.group(2))
+                    if path == wt or path.startswith(wt + os.sep) or path.startswith(os.path.join(home, ".venvs")):
+                        continue
+                    outside += 1
+                    break
+    except sqlite3.Error:
+        return None
+    finally:
+        con.close()
+    return {"total": total, "outside_worktree": outside, "library": library}
+
+
+def audit_line(audit: Optional[Dict[str, int]]) -> str:
+    """The job-log line for :func:`tool_call_audit` (empty when the store could not be read)."""
+    if not audit:
+        return ""
+    return (f"HERMES TOOLCALLS total={audit['total']} outside_worktree={audit['outside_worktree']} "
+            f"library={audit['library']} (the model's own tool calls; sandbox read denials at launch come from "
+            "Hermes' runtime, not from these)")
 
 
 def classify(rc: int, text: str, progress: Optional[Dict[str, object]],

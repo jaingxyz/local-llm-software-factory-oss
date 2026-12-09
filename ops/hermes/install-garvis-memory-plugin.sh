@@ -11,17 +11,19 @@
 #   `hermes plugins enable garvis-memory`.  Run it when the factory is idle:
 #     ops/hermes/factory-wait-for-idle-then.sh -- ops/hermes/install-garvis-memory-plugin.sh install
 #   then reload ONLY the dashboard: launchctl kickstart -k gui/$UID/com.example.hermes-dashboard
-#   The tab appears at http://127.0.0.1:9119/garvis-memory.
+#   The tab appears at http://127.0.0.1:9120/garvis-memory.
 #   Recalls / writes / refusals appear once the garvis provider with the activity journal
 #   (ops/hermes/memory-provider, factory-93) is installed via install-memory-provider.sh.
 # uninstall: `hermes plugins disable garvis-memory`, then removes only that plugin directory.
 #
 # Never touches ~/.hermes/config.yaml, Hermes core, auth, the bind address, the KB or factory flags.
 # Env: HERMES_HOME, GARVIS_MEMORY_PLUGIN_DEST, GARVIS_KB_ROOT, GARVIS_FLAGS_PATH, GARVIS_ACTIVITY_LOG,
-#      GARVIS_FACTORY_ROOT (checkout whose config/factory-flags.yaml is read), HERMES_BIN.
+#      GARVIS_FACTORY_ROOT (checkout whose config/factory-flags.yaml is read), HERMES_BIN,
+#      HERMES_DASHBOARD_PORT (dashboard URL, default 9120; 9119 is the Hermes web app).
 set -euo pipefail
 
 NAME="garvis-memory"
+DASHBOARD_PORT="${HERMES_DASHBOARD_PORT:-9120}"
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO="$(cd "$HERE/../.." && pwd)"
 SRC="$HERE/plugins/garvis-memory-dashboard"  # repo dir: .gitignore refuses any garvis-memory/ dir
@@ -82,7 +84,7 @@ PY
     if [ "$enable" = 1 ]; then
       "$HERMES_BIN" plugins enable "$NAME"
     fi
-    echo "next: launchctl kickstart -k gui/\$UID/com.example.hermes-dashboard, then open http://127.0.0.1:9119/$NAME"
+    echo "next: launchctl kickstart -k gui/\$UID/com.example.hermes-dashboard, then open http://127.0.0.1:${DASHBOARD_PORT}/$NAME"
     ;;
   uninstall)
     if [ "$disable" = 1 ]; then

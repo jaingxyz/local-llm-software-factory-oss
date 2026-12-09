@@ -1,6 +1,7 @@
 """factory_kb_recall flag: accessor + drift registration (factory-147)."""
 from __future__ import annotations
 
+import re
 from pathlib import Path
 
 import yaml
@@ -44,8 +45,9 @@ def test_drift_accepts_three_values_and_rejects_others(monkeypatch):
 
     def _read(rel, errors):
         if rel == drift.FLAGS_YAML:
-            return FLAGS_PATH.read_text().replace(
-                "factory_kb_recall: shadow", "factory_kb_recall: maybe", 1
+            return re.sub(
+                r"^(factory_kb_recall:[ \t]*)(off|shadow|on)\b", r"\g<1>maybe",
+                FLAGS_PATH.read_text(), count=1, flags=re.M,
             )
         return real_read(rel, errors)
 
@@ -56,6 +58,6 @@ def test_drift_accepts_three_values_and_rejects_others(monkeypatch):
 
 def test_memory_provider_and_personal_memory_unchanged():
     data = yaml.safe_load(FLAGS_PATH.read_text())
-    assert {False: "off", True: "on"}.get(data["factory_kb_recall"], data["factory_kb_recall"]) == "shadow"  # approved post-merge shadow
+    assert {False: "off", True: "on"}.get(data["factory_kb_recall"], data["factory_kb_recall"]) == "on"  # shadow soak passed; the maintainer 7 Dec 2026 11:48 AM PT: keep on
     assert data["memory_provider"] == "builtin"
     assert {False: "off", True: "on"}.get(data["personal_memory"], data["personal_memory"]) == "off"

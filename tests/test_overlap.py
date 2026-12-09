@@ -5,6 +5,7 @@ SIGSTOP. Covers selection rules, pause on each review outcome, resume, the watch
 excluding paused time, the kill switch / memory gate guard and "never two overlaps"."""
 from __future__ import annotations
 
+import re
 import json
 import os
 import signal
@@ -649,7 +650,7 @@ def test_job_script_wiring():
     assert 'ovl review-done --card "$card" --round "$round" --verdict EMPTY' in s
     assert 'ovl round-end --card "$card" --round "$round"' in s
     assert 'ovl wait-resume' in s and '"$S.reviewing"' in s
-    assert '--jobs-dir "$J" --round "$round"); src=$?' in s  # stall check sees paused time
+    assert re.search(r'stall-check .*--jobs-dir "\$J" --round "\$round".*\); src=\$\?', s)  # stall check sees paused time
     # review-done runs after the fix round is queued (never delays it)
     assert s.index("hermes cron create 1m --name \"fj-$card-r$nr\"") < s.index('--verdict "${v:-none}" --tests-rc')
     m = MERGE_SH.read_text()

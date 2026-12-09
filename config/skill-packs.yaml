@@ -5,13 +5,16 @@ skill_packs: on            # on | off   off => no skill text in any prompt
 chooser: hermes            # hermes | rules   hermes = the local model picks spokes once per card and the
                            # choice + reasons are recorded; rules = deterministic only. Rules are always the fallback.
 chooser_timeout_sec: 30    # one small request to the local model server (loopback only); on timeout, rules decide
-max_spokes: 2              # spokes per card, on top of the always-on hub
+full_set: on               # on = every installed builder skill in every builder prompt and every reviewer skill in
+                           # every review prompt, for any target repo (no chooser); each round's record checks it.
+                           # off = hub + chosen spokes (chooser/max_spokes below). FACTORY_SKILL_FULL_SET overrides.
+max_spokes: 2              # spokes per card, on top of the always-on hub (full_set: off only)
 hub_max_tokens: 450        # ceilings below are checked by tests/test_factory_skills.py (chars/3.6, conservative)
 spoke_max_tokens: 900
-builder_max_tokens: 2100   # local builder: hub + spokes
-claude_builder_max_tokens: 6000
-reviewer_max_tokens: 6000
-context_share: 0.04        # never more than this share of the served model's context window
+builder_max_tokens: 7000   # local builder: hub + every spoke (full set fits; a drop fails the skills check)
+claude_builder_max_tokens: 16000
+reviewer_max_tokens: 8000
+context_share: 0.12        # never more than this share of the served model's context window
 # Per-skill switches; a missing skill is on. The hub is always loaded when skill_packs is on and it is on.
 skills:
   factory-hub: on

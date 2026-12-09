@@ -201,7 +201,7 @@ Missing or unknown values are `off`.
 decider shadow line and before the 43e headroom preflight:
 
 ```bash
-$PY -m factory.selftune --card "$card" --engine "$engine" --flags-path "$WT/config/factory-flags.yaml" || echo "SELFTUNE SHADOW rc=$? (routing unchanged) $(date)"
+$PY -m factory.selftune --card "$card" --engine "$engine" --flags-path "$R/config/factory-flags.yaml" || echo "SELFTUNE SHADOW rc=$? (routing unchanged) $(date)"
 ```
 
 `main()` catches every exception (one `SELFTUNE SHADOW error ...` line on
@@ -332,7 +332,7 @@ static), and the digest names the tuned caps instead of "Shadow only".
 `factory-job.sh` runs, right after the shadow line:
 
 ```bash
-stc=$($PY -m factory.selftune caps --engine "$engine" --flags-path "$WT/config/factory-flags.yaml" 2>/dev/null) || stc=""; case "$stc" in STRANDS_TOKEN_CAP=*[!0-9]*|STRANDS_TOKEN_CAP=) ;; STRANDS_TOKEN_CAP=[0-9]*) export "$stc"; echo "SELFTUNE APPLY engine=$engine $stc $(date)";; esac
+stc=$($PY -m factory.selftune caps --engine "$engine" --flags-path "$R/config/factory-flags.yaml" 2>/dev/null) || stc=""; case "$stc" in STRANDS_TOKEN_CAP=*[!0-9]*|STRANDS_TOKEN_CAP=) ;; STRANDS_TOKEN_CAP=[0-9]*) export "$stc"; echo "SELFTUNE APPLY engine=$engine $stc $(date)";; esac
 ```
 
 `caps` (`effective_caps()`) prints `STRANDS_TOKEN_CAP=N` only when the flag is

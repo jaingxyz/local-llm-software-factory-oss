@@ -538,7 +538,9 @@ def production_review(candidate_text: str) -> str:
     """Claude review on the same $0 path factory-job.sh uses.
 
     Tries ``hermes-cron-claude-native``, then
-    ``hermes-cron-claude-tokenfile-fallback``. Returns the VERDICT line
+    ``hermes-cron-claude-tokenfile-fallback``. When
+    ``FACTORY_CLAUDE_AUTH=tokenfile`` and the token file is present, that
+    order is reversed. Returns the VERDICT line
     (APPROVE / CHANGES REQUESTED). Never auto-approves on failure.
     Skipped under pytest (tests inject ``review_fn``).
     """
@@ -572,15 +574,21 @@ def production_review(candidate_text: str) -> str:
         except (OSError, subprocess.SubprocessError) as exc:
             return 1, type(exc).__name__
 
-    rc, text = _run()
-    if rc != 0 or "VERDICT:" not in text.upper():
-        token_path = os.path.expanduser("~/.hermes/secrets/claude-token")
-        try:
-            token = Path(token_path).read_text(encoding="utf-8").strip()
-        except OSError:
-            token = ""
-        if token:
-            rc, text = _run({"CLAUDE_CODE_OAUTH_TOKEN": token})
+    token_path = os.path.expanduser("~/.hermes/secrets/claude-token")
+    try:
+        token = "".join(Path(token_path).read_text(encoding="utf-8").split())
+    except OSError:
+        token = ""
+    prefer_token = os.environ.get("FACTORY_CLAUDE_AUTH", "").strip() == "tokenfile" and bool(token)
+    if prefer_token:
+        rc, text = _run({"CLAUDE_CODE_OAUTH_TOKEN": token})
+        if rc != 0 or "VERDICT:" not in text.upper():
+            rc, text = _run()
+    else:
+        rc, text = _run()
+        if rc != 0 or "VERDICT:" not in text.upper():
+            if token:
+                rc, text = _run({"CLAUDE_CODE_OAUTH_TOKEN": token})
     m = re.search(r"VERDICT[*_ ]*:?[*_ ]*(APPROVE|CHANGES REQUESTED)", text or "", re.I)
     return (m.group(1).upper() if m else "CHANGES REQUESTED")
 

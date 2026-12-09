@@ -11,7 +11,13 @@ Usage:
     python -m factory.oss_sync [--repo PATH] [--base REF]
         [--local-oss PATH] [--export-root PATH] [--archive-root PATH]
         [--state PATH] [--report PATH] [--sign-off PATH]
-        [--seed PATH] [--skip-e2e] [--no-push] [--keep N]
+        [--seed PATH] [--skip-e2e] [--no-push] [--keep N] [--idle-window]
+
+When the e2e has been deferred several nights in a row (OSS_SYNC_HOLD_AFTER_DEFERRALS,
+default 2), the sync starts a detached idle window (see factory.oss_idle_window): it
+holds queued factory cards through the inbox, waits for the running work to end, runs
+the normal sync, then releases exactly the cards it held. OSS_SYNC_NO_WINDOW=1 turns
+that off.
 """
 from __future__ import annotations
 
@@ -29,7 +35,7 @@ from pathlib import Path
 from typing import Any, Optional
 from zoneinfo import ZoneInfo
 
-from factory import export_pipeline, fresh_install
+from factory import export_pipeline, fresh_install, oss_idle_window
 
 PT = ZoneInfo("America/Los_Angeles")
 EXPORT_NAME = export_pipeline.EXPORT_NAME
@@ -661,6 +667,7 @@ def write_report(path: Path, data: dict) -> None:
         "## Fresh-install e2e",
         f"- result: {data.get('fresh_install')}",
         f"- detail: {data.get('fresh_install_detail')}",
+        f"- consecutive deferrals: {data.get('deferred_streak', 0)}",
         "",
         "## Local public clone",
         f"- path: {data.get('local_oss')}",
@@ -673,6 +680,16 @@ def write_report(path: Path, data: dict) -> None:
         data.get("changelog") or "(none)",
         "",
     ]
+    win = data.get("idle_window")
+    if win:
+        lines += [
+            "## Idle window",
+            f"- outcome: {win.get('outcome')}",
+            f"- held cards: {', '.join(win.get('held') or []) or '(none)'}",
+            f"- hold file: {win.get('hold_file')} ({win.get('hold_result')})",
+            f"- release files: {', '.join(win.get('release_files') or []) or '(none)'} ({', '.join(win.get('release_results') or [])})",
+            "",
+        ]
     if data.get("archived"):
         lines += ["## Archived old exports (moved, not deleted)"]
         for row in data["archived"]:
@@ -695,6 +712,11 @@ def cmd_sync(args: argparse.Namespace) -> int:
     seed = Path(args.seed)
     jobs_dir = Path(args.jobs_dir)
     now = now_pt()
+    if not getattr(args, "idle_window", False):
+        try:
+            oss_idle_window.recover_stale_window()
+        except Exception as exc:  # never let recovery break the sync itself
+            print(f"OSS sync: idle-window recovery failed: {exc}", file=sys.stderr)
     previous = load_state(state_path)
 
     state: dict[str, Any] = {
@@ -717,6 +739,7 @@ def cmd_sync(args: argparse.Namespace) -> int:
         "changelog": "",
         "archived": [],
         "skipped": None,
+        "deferred_streak": int(previous.get("deferred_streak") or 0),
     }
 
     def persist() -> None:
@@ -809,6 +832,7 @@ def cmd_sync(args: argparse.Namespace) -> int:
     if gate == "pass":
         state["fresh_install"] = "pass"
         state["fresh_install_detail"] = "passing live e2e already recorded for this exact tree in the last 7 days"
+        state["deferred_streak"] = 0
     elif args.skip_e2e:
         defer, defer_reason = True, "--skip-e2e"
         state["fresh_install"] = "deferred"
@@ -844,6 +868,10 @@ def cmd_sync(args: argparse.Namespace) -> int:
             state["fresh_install_detail"] = defer_reason
             state["push"] = "awaiting sign-off" if not sign_off_present(sign_off) else "held"
             state["push_detail"] = "e2e was deferred; no new local commit and no push"
+            if not getattr(args, "idle_window", False):
+                # Only factory-busy deferrals count: holding cards cannot clear the others.
+                if defer_reason.startswith("factory busy:"):
+                    state["deferred_streak"] += 1
             # Still seed the local clone from the last good export if missing,
             # so the clone exists before the first passing run.
             try:
@@ -858,6 +886,10 @@ def cmd_sync(args: argparse.Namespace) -> int:
                 state["fresh_install_detail"] += f"; could not seed local clone: {exc}"
             persist()
             print(f"OSS sync deferred e2e: {defer_reason}")
+            if (not getattr(args, "idle_window", False)
+                    and defer_reason.startswith("factory busy:")
+                    and oss_idle_window.should_open_window(state["deferred_streak"], env)):
+                spawn_idle_window(args)
             return 0
         e2e_work = export_dir / "fresh-install-work" if export_dir is not None else None
         # Recheck busy immediately before starting the live job.
@@ -886,6 +918,7 @@ def cmd_sync(args: argparse.Namespace) -> int:
             return 1
         state["fresh_install"] = "pass"
         state["fresh_install_detail"] = "live fresh-install e2e passed for this exact tree"
+        state["deferred_streak"] = 0
 
     # Local clone + one new commit only after scans and e2e have passed.
     try:
@@ -947,6 +980,60 @@ def cmd_sync(args: argparse.Namespace) -> int:
     return 0
 
 
+def spawn_idle_window(args: argparse.Namespace) -> None:
+    """Start the detached idle-window helper with this run's own arguments."""
+    argv = list(getattr(args, "_argv", None) or [])
+    cmd = [sys.executable, "-m", "factory.oss_sync", *argv, "--idle-window"]
+    log = oss_idle_window.log_path()
+    try:
+        log.parent.mkdir(parents=True, exist_ok=True)
+        out = open(log, "a", encoding="utf-8")  # noqa: SIM115 - handed to the child
+        subprocess.Popen(  # noqa: S603 - fixed argv, no shell
+            cmd, stdin=subprocess.DEVNULL, stdout=out, stderr=subprocess.STDOUT,
+            start_new_session=True, cwd=os.getcwd(), env=dict(os.environ),
+        )
+        print(f"OSS sync: e2e deferred repeatedly; started the idle window (log {log})")
+    except OSError as exc:
+        print(f"OSS sync: could not start the idle window: {exc}", file=sys.stderr)
+
+
+def cmd_idle_window(args: argparse.Namespace) -> int:
+    """Hold queued cards, wait for an idle factory, run the sync, release."""
+    import signal
+
+    # A plain SIGTERM would skip the release in run_window's finally block.
+    def _term(signum, frame):  # noqa: ARG001
+        raise SystemExit(128 + signum)
+
+    signal.signal(signal.SIGTERM, _term)
+    with oss_idle_window.window_lock() as free:
+        if not free:
+            print("OSS sync idle window already running; nothing to do")
+            return 0
+        jobs_dir = Path(args.jobs_dir)
+        oss_idle_window.recover_stale_window_locked()  # may leave state held; run_window then refuses
+
+        def busy() -> Optional[str]:
+            # Only factory work is worth waiting for. Other deferral reasons (LoRA, :8000)
+            # do not clear when cards stop starting; cmd_sync re-checks them itself.
+            return factory_busy_detail(jobs_dir=jobs_dir)
+
+        def run() -> int:
+            args.idle_window = True
+            return cmd_sync(args)
+
+        info = oss_idle_window.run_window(run, busy, jobs_dir=jobs_dir)
+        state_path = Path(args.state)
+        state = load_state(state_path)
+        if state:
+            if info.get("outcome") == "ran" and state.get("fresh_install") != "pass":
+                info["outcome"] = f"ran, e2e {state.get('fresh_install')}"
+            state["idle_window"] = info
+            save_state(state_path, state)
+            write_report(Path(args.report), state)
+        return 0 if info.get("rc") in (None, 0) else int(info["rc"])
+
+
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(prog="python -m factory.oss_sync")
     p.add_argument("--repo", default=str(export_pipeline.REPO_ROOT))
@@ -964,12 +1051,16 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--keep", type=int, default=KEEP_DAILY)
     p.add_argument("--skip-e2e", action="store_true", help="export and scan only; do not run the live e2e or commit a new untested tree")
     p.add_argument("--no-push", action="store_true", help="never push, even if the sign-off file exists")
+    p.add_argument("--idle-window", action="store_true", help="internal: hold queued cards, wait for idle, run the sync, release")
     p.set_defaults(func=cmd_sync)
     return p
 
 
 def main(argv: Optional[list[str]] = None) -> int:
     args = build_parser().parse_args(argv)
+    args._argv = [a for a in (argv if argv is not None else sys.argv[1:]) if a != "--idle-window"]
+    if args.idle_window:
+        return cmd_idle_window(args)
     return args.func(args)
 
 

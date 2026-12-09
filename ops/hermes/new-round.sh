@@ -176,6 +176,48 @@ sys.exit(0 if found else 1)
   fi
 fi
 
+# 2b. factory-156d (docs/design/multi-repo-factory.md): resolve the card's target repo the same way
+# factory-review-merge-gate.sh does. The first "Repo:" line of the task file resolves against
+# config/targets.yaml (FACTORY_TARGETS_CONFIG overrides the file, for tests) with factory.targets.
+# A non-default target: look up the existing card PR on the target slug and the target's base branch,
+# and pass slug, base and the resolver's worktree_dir to the round. No Repo: line, or the factory repo
+# itself, makes no gh call and writes the same wrapper as before.
+tgt_slug=""; tgt_base=""; tgt_wt=""
+task_file="$HOME/.hermes/handoffs/tasks/$card.md"
+repo_val=$(grep -E '^Repo:[[:space:]]+[A-Za-z0-9_./-]+' "$task_file" 2>/dev/null | head -1 \
+  | sed -E 's#^Repo:[[:space:]]+([A-Za-z0-9_./-]+).*#\1#' || true)
+repo_val="${repo_val%.}"  # trailing dot is sentence punctuation ("Repo: plumerize. Data class: O.")
+if [ -n "$repo_val" ] && [ "$repo_val" != local-llm-software-factory ] && [ "$repo_val" != jaingxyz/local-llm-software-factory ]; then
+  fr=$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." 2>/dev/null && pwd) || fr=""
+  # Installed copy (~/.hermes/bin): ../.. is $HOME, not a checkout; use the factory repo instead.
+  [ -n "$fr" ] && [ -f "$fr/factory/targets.py" ] || fr="$HOME/code/local-llm-software-factory"
+  if ! tgt_out=$(PYTHONPATH="$fr${PYTHONPATH:+:$PYTHONPATH}" "$PY" -m factory.targets resolve "$repo_val" --card "$card" \
+      --config "${FACTORY_TARGETS_CONFIG:-$fr/config/targets.yaml}" 2>&1); then
+    echo "Refusing: target repo '$repo_val' not resolved from config/targets.yaml: $(printf '%s' "$tgt_out" | tail -1)" >&2
+    exit 1
+  fi
+  tgt_slug=$(printf '%s\n' "$tgt_out" | sed -n 's/^gh: //p' | head -1)
+  tgt_base=$(printf '%s\n' "$tgt_out" | sed -n 's/^base: //p' | head -1)
+  tgt_wt=$(printf '%s\n' "$tgt_out" | sed -n 's/^worktree_dir: //p' | head -1)
+  if [ -z "$tgt_slug" ] || [ -z "$tgt_base" ] || [ -z "$tgt_wt" ]; then
+    echo "Refusing: target repo '$repo_val' lacks gh/base/worktree_dir in config/targets.yaml" >&2
+    exit 1
+  fi
+  if [ "$tgt_slug" = jaingxyz/local-llm-software-factory ]; then
+    tgt_slug=""; tgt_base=""; tgt_wt=""
+  else
+    echo "target repo: $tgt_slug base $tgt_base (Repo: $repo_val)"
+    # Read-only lookup of the card branch's open PR on the target (never pushes or edits anything).
+    pr_num=$(gh pr list --repo "$tgt_slug" --head "card/$card" --base "$tgt_base" --state open \
+      --json number --jq '.[0].number // empty' 2>/dev/null | head -1 || true)
+    if [ -n "$pr_num" ]; then
+      echo "existing PR #$pr_num on $tgt_slug (card/$card -> $tgt_base)"
+    else
+      echo "no open PR on $tgt_slug for card/$card -> $tgt_base yet"
+    fi
+  fi
+fi
+
 # 3. Write wrapper script
 scripts_dir="$HOME/.hermes/scripts"
 mkdir -p "$scripts_dir"
@@ -187,7 +229,14 @@ wrapper="$scripts_dir/fj-${card}-${engine}-r${round}.sh"
   echo '#!/bin/bash'
   echo '# factory-63 detached round (docs/runner-wrappers.md): factory-detach.sh starts the round in its own session; this cron script exits in ~1s.'
   echo "export FACTORY_REVIEWER=$reviewer"
-  echo 'export FACTORY_WORKTREE="$HOME/code/factory-wt/'"$card"'"'
+  if [ -n "$tgt_slug" ]; then
+    # factory-156d: non-default target (slug, base and worktree from config/targets.yaml).
+    echo "export FACTORY_TARGET_REPO=$tgt_slug"
+    echo "export FACTORY_TARGET_BASE=$tgt_base"
+    printf 'export FACTORY_WORKTREE="%s"\n' "$tgt_wt"
+  else
+    echo 'export FACTORY_WORKTREE="$HOME/code/factory-wt/'"$card"'"'
+  fi
   printf 'exec "$HOME/.hermes/bin/factory-detach.sh" fj-%s-%s-r%s /bin/bash "$HOME/.hermes/bin/factory-run-round.sh" %s %s %s %s\n' \
     "$card" "$engine" "$round" "$card" "$engine" "$round" "$mode"
 } > "$wrapper"

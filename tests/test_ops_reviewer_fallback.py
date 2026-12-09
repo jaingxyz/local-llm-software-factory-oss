@@ -24,7 +24,10 @@ def _extract_job_review_logic() -> str:
     end_marker = 'echo "REVIEW route=$route'
     assert start_marker in code, f"Could not find {start_marker} in {JOB_SH}"
     assert end_marker in code, f"Could not find {end_marker} in {JOB_SH}"
-    return code[code.index(start_marker) : code.index(end_marker)]
+    review = code[code.index(start_marker) : code.index(end_marker)]
+    fn_start = code.index("CLAUDE_TOKEN_FILE=")
+    fn_end = code.index("\n", code.index("claude_tokenfile_run(){")) + 1
+    return code[fn_start:fn_end] + "\n" + review
 
 
 def _run_review_fallback_bash(
@@ -36,6 +39,7 @@ def _run_review_fallback_bash(
     worktree_dirty=False,
     secrets_files=None,
     opt_in_agy=False,
+    claude_auth=None,
 ):
     """Run real review logic extracted from factory-job.sh with mocks for agy/claude/git."""
     tag = f"{initial_reviewer}_{card_data_class}_{tmp_path.name}"
@@ -89,10 +93,15 @@ exit 0
     decisions_log = state_dir / "decisions.jsonl"
 
     env = dict(os.environ)
+    env.pop("CLAUDE_CODE_OAUTH_TOKEN", None)
+    env.pop("FACTORY_CLAUDE_TOKEN_FILE", None)
+    env.pop("FACTORY_CLAUDE_AUTH", None)
     env["HOME"] = str(fake_home)
     env["PATH"] = f"{fake_bin}:{env.get('PATH', '')}"
     env["FACTORY_LEARN_STATE_DIR"] = str(state_dir)
     env["PYTHONPATH"] = f"{REPO_ROOT}:{env.get('PYTHONPATH', '')}"
+    if claude_auth:
+        env["FACTORY_CLAUDE_AUTH"] = claude_auth
     if opt_in_agy:
         flagroot = tmp_path / "flagroot"
         (flagroot / "config").mkdir(parents=True, exist_ok=True)
@@ -342,3 +351,58 @@ exit 0
     assert (r["engine"], r["role"], r["card"], r["round"]) == ("claude", "reviewer", "test-card", 1)
     assert (r["prompt_tokens"], r["completion_tokens"], r["cache_read_tokens"]) == (11, 22, 33)
     assert "Looks fine" not in ledger.read_text()
+
+
+def test_tokenfile_first_review_skips_native_when_token_ok(tmp_path):
+    """FACTORY_CLAUDE_AUTH=tokenfile uses the token file on the first Claude review call."""
+    claude_script = """
+echo "call token=${CLAUDE_CODE_OAUTH_TOKEN:+set}" >> "$HOME/claude-calls"
+if [ -n "$CLAUDE_CODE_OAUTH_TOKEN" ]; then
+  echo "VERDICT: APPROVE"
+  exit 0
+else
+  echo "Error: not logged in"
+  exit 1
+fi
+"""
+    res, _, rev_out = _run_review_fallback_bash(
+        tmp_path, initial_reviewer="claude",
+        agy_script="exit 1", claude_script=claude_script,
+        secrets_files={"claude-token": "secret-oauth-tok-123"},
+        claude_auth="tokenfile",
+    )
+    assert res.returncode == 0, res.stderr
+    assert "FINAL_ROUTE=hermes-cron-claude-tokenfile-fallback" in res.stdout
+    assert "FINAL_VERDICT=APPROVE" in res.stdout
+    assert "REVIEW AUTH: token file first" in res.stdout
+    calls = (tmp_path / f"home_claude_O_{tmp_path.name}" / "claude-calls").read_text().splitlines()
+    assert calls == ["call token=set"]
+    assert "secret-oauth-tok-123" not in res.stdout
+    assert "secret-oauth-tok-123" not in rev_out.read_text()
+
+
+def test_tokenfile_first_review_retries_native_on_auth_failure(tmp_path):
+    """If the preferred token-file review fails with an auth error, retry native login once."""
+    claude_script = """
+echo "call token=${CLAUDE_CODE_OAUTH_TOKEN:+set}" >> "$HOME/claude-calls"
+if [ -n "$CLAUDE_CODE_OAUTH_TOKEN" ]; then
+  echo "Error: invalid api key"
+  exit 1
+fi
+echo "VERDICT: APPROVE"
+exit 0
+"""
+    res, _, rev_out = _run_review_fallback_bash(
+        tmp_path, initial_reviewer="claude",
+        agy_script="exit 1", claude_script=claude_script,
+        secrets_files={"claude-token": "secret-oauth-tok-123"},
+        claude_auth="tokenfile",
+    )
+    assert res.returncode == 0, res.stderr
+    assert "FINAL_ROUTE=hermes-cron-claude-native" in res.stdout
+    assert "FINAL_VERDICT=APPROVE" in res.stdout
+    assert "REVIEW FALLBACK: token file auth failed" in res.stdout
+    calls = (tmp_path / f"home_claude_O_{tmp_path.name}" / "claude-calls").read_text().splitlines()
+    assert calls == ["call token=set", "call token="]
+    assert "secret-oauth-tok-123" not in res.stdout
+    assert "secret-oauth-tok-123" not in rev_out.read_text()

@@ -16,9 +16,11 @@ import sys
 import time
 
 MARK = "factory-93"
-SECTION = """
+_DASH = f"http://127.0.0.1:{os.environ.get('HERMES_DASHBOARD_PORT', '9120')}"
+SECTION = f"""
 ## Garvis memory dashboard page (factory-93)
-Read-only page at http://127.0.0.1:9119/garvis-memory (sibling dashboard plugin garvis-memory; dashboard auth).
+Read-only page at {_DASH}/garvis-memory (sibling dashboard plugin garvis-memory; dashboard auth).
+Override the port with HERMES_DASHBOARD_PORT (default 9120). Port 9119 is the Hermes web app, not the dashboard.
 See docs/memory-dashboard.md in the repo (run from the MAIN checkout).
 - Install only when idle: ops/hermes/factory-wait-for-idle-then.sh -- bash ops/hermes/install-garvis-memory-plugin.sh install
   (backs up a previous install to ~/.hermes/backups/garvis-memory-plugin-<ts>/), then reload ONLY the dashboard:

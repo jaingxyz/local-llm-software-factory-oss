@@ -204,6 +204,14 @@ def test_foreign_config_is_not_treated_as_installed(tmp_path):
     assert not hb.installed(str(tmp_path))
 
 
+def test_run_budget_s_reads_env():
+    assert hb.run_budget_s({}) == hb.RUN_BUDGET_S
+    assert hb.run_budget_s({"FACTORY_RUN_BUDGET": "4800"}) == 4800
+    assert hb.run_budget_s({"FACTORY_RUN_BUDGET": "abc"}) == hb.RUN_BUDGET_S
+    assert hb.run_budget_s({"FACTORY_RUN_BUDGET": "299"}) == hb.RUN_BUDGET_S
+    assert hb.run_budget_s({"FACTORY_RUN_BUDGET": "300"}) == 300
+
+
 def test_builder_argv_slim_profile_reasoning_and_optional_proxy():
     a = hb.builder_argv("/j/p.prompt", "/wt")
     assert a[:4] == ["hermes", "-p", "factory-builder", "chat"]
@@ -408,6 +416,23 @@ def test_resumes_are_capped(env):
     cp, calls, _, log = _run(env, [(1, R1_LOG)])
     assert cp.returncode == 1 and len(calls) == 1 + hb.MAX_RESUMES
     assert f"RESUME GIVE-UP attempts={hb.MAX_RESUMES}" in log
+
+
+def test_run_hermes_honors_factory_run_budget_env(env):
+    def _run_env(extra):
+        hb.install(str(env["home"]), out=io.StringIO())
+        hh = hb.prepare_scoped_home(CARD, 1, str(env["home"]))
+        _state_db(Path(hh) / "state.db", [(SID, 30, 23, 23)])
+        calls, out = [], io.StringIO()
+        scope.run_hermes(_spec(env), str(env["prompt"]), ["SB", "-p", "PROFILE"], str(env["wt"]),
+                         dict(extra), popen=_scripted([(0, OK_LOG)], calls), out=out,
+                         clock=lambda: 0.0, ensure=lambda **k: (True, "state=ready"),
+                         resolve=_fake_resolve, activate=_fake_activate, route=None, degrade=False)
+        return calls
+    calls = _run_env({"FACTORY_RUN_BUDGET": "4800"})
+    assert calls[0]["argv"][calls[0]["argv"].index("--run-budget") + 1] == "4800"
+    calls = _run_env({})
+    assert calls[0]["argv"][calls[0]["argv"].index("--run-budget") + 1] == str(hb.RUN_BUDGET_S)
 
 
 def test_resume_respects_run_budget(env):

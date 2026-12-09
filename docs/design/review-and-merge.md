@@ -50,9 +50,9 @@ After each round, Claude reviews the PR and returns a verdict:
 - **CHANGES REQUESTED** — Issues found; fix round queued
 - **NONE** — No verdict yet (provisional)
 
-The verdict line in the review file is `VERDICT: CHANGES REQUESTED` (with a space, not an underscore or hyphen). See `factory-job.sh:422` (VERDICT extraction) and `:497` (echo verdict reported to user).
+The verdict line in the review file is `VERDICT: CHANGES REQUESTED` (with a space, not an underscore or hyphen). See `factory-job.sh:536` (VERDICT extraction) and `:611-619` (echo verdict reported to user).
 
-Read-only review prompt is constructed in `factory-job.sh:380-385` with `ALLOW`/`DENY` tool lists. The review output (with `VERDICT:` line) is written to `<card>.r<N>.review.md` in `~/.hermes/handoffs/jobs/`. If the PR exists, the review is posted as a GitHub comment (`factory-job.sh:511`).
+Read-only review prompt is constructed in `factory-job.sh:477-483` with `ALLOW`/`DENY` tool lists. The review output (with `VERDICT:` line) is written to `<card>.r<N>.review.md` in `~/.hermes/handoffs/jobs/`. If the PR exists, the review is posted as a GitHub comment (`factory-job.sh:625`).
 
 Review findings are written to `<card>.r<N>.review.md` in `~/.hermes/handoffs/jobs/`. Findings are categorized as:
 
@@ -66,15 +66,17 @@ Claude's verdict is extracted from the review file (`VERDICT:` line) and the sta
 
 ## Code review (read-only Claude)
 
-The review prompt is constructed in `factory-job.sh:380-385` and includes:
+The review prompt is constructed in `factory-job.sh:477-483` and includes:
 
 - A list of allowed tools (read-only) — the prompt specifies `ALLOW` and `DENY` tool lists to constrain Claude to read-only review operations
 - The PR diff and the job's test results: the test step's mode (`affected` or `full`), rc and seconds, its log `<card>.r<N>.tests.log` and the affected-file list `<card>.r<N>.tests.affected`. The reviewer does not rerun the full suite; it may run targeted test files through the sandboxed `review-tests` step (factory-81, see `docs/batched-testing.md`). The merge gate still runs the full suite.
   - factory-108: a docs-only diff runs just the docs checks (`affected … docs only`). Stray junk files (`-cf`, `.f107dbg`, `*~`, root archives) are flagged instead of forcing a full run. The selector adds `tests/test_no_junk_files.py`, so the test step fails fast and the mapper line in the test log starts with `junk: <file> (<why>)`. The reviewer treats that as BLOCKING (remove the files). The same guard runs in the merge gate's full suite. Unmappable code still runs the full suite.
 - Instructions to categorize findings as BLOCKING, MAJOR, or MINOR
+- A two-part structure: (1) spec and correctness (does the change meet the card's spec and is it correct?); (2) code quality and tests (tests fit the change, test at clearly named seams, and must not depend on the job's environment, for example env vars like `FACTORY_CLAUDE_AUTH` leaking into tests)
+- Findings must be real and evidenced (each points at a `file:line` or a concrete failing behavior). Style nitpicks and speculative suggestions do not block approval; list them as optional notes at most, never as BLOCKING or MAJOR. Only BLOCKING or MAJOR findings yield `VERDICT: CHANGES REQUESTED`
 - The factory-97 design-impact rule: no `docs/design/` change and no `Design impact: none — <reason>` line is BLOCKING (see [Design-impact gate](#design-impact-gate-factory-97))
 
-The review output is written to `<card>.r<N>.review.md` in `~/.hermes/handoffs/jobs/`. If the PR exists on GitHub, the review is posted as a GitHub comment (`factory-job.sh:511`).
+The review output is written to `<card>.r<N>.review.md` in `~/.hermes/handoffs/jobs/`. If the PR exists on GitHub, the review is posted as a GitHub comment (`factory-job.sh:625`).
 
 ## Frontier CLIs are optional; Claude stays the merge reviewer (factory-106)
 
@@ -146,11 +148,22 @@ Steps:
 11. Runs pre-merge pytest on a detached worktree checked out from `origin/$B` with the PR head merged in (line 193 — factory-71: tests run BEFORE `gh pr merge` at line 202, fails closed). The suite runs with `FACTORY_SKIP_LIVE=1` (factory-122), so `tests/test_strands_session_live.py` is skipped and never talks to the model on :8000 (those tests are also opt-in for the host suite and any other pytest run: they run only when `FACTORY_RUN_LIVE=1`); the flake retry below sets it too. Note: this skip only applies once the merge helper actually running is the post-factory-122 script — a later merge of #167 (using the then-installed helper, which had not yet picked up factory-122) still showed the tolerated `1 failed` retry of the live test; that is expected, not a regression. As a backstop, if the only failures are the two known live Strands flakes, they are retried once in the same worktree (`_tolerate_live_flakes`, line 154; pytest rc 1 only, the retry marker is flushed before the child runs — PRs #138/#140) and tolerated if still the only failures; any other rc or failure refuses the merge
 12. Performs `gh pr merge --merge --match-head-commit` (line 202) — no force-push, no squash, no branch delete
 13. Fast-forwards the local `main` checkout (or its tracking branch) with `git merge --ff-only` (line 206)
-14. Runs post-merge pytest on the updated `$B` (line 209, also with `FACTORY_SKIP_LIVE=1`, same flake retry) and reports `done` via `factory-report.sh` (line 220). A failure there is also recorded as a merged-path failure (`python -m factory.health_watch --record-failure`, line 216, signature = the failing test ids) for the [post-merge health watch](#post-merge-health-watch-factory-143)
+14. Runs the post-merge suite once more only when the merged tree is not the one already tested (see [Test once](#test-once-factory-171) below). When it runs: pytest on the updated `$B` (also with `FACTORY_SKIP_LIVE=1`, same flake retry), then `done` via `factory-report.sh`. A failure there is also recorded as a merged-path failure (`python -m factory.health_watch --record-failure`, signature = the failing test ids) for the [post-merge health watch](#post-merge-health-watch-factory-143). When it is skipped, the log says `post-merge suite skipped: identical to pre-merge tested tree`, the `done` report quotes the pre-merge result, and no failure record is written
 15. Runs the factory-143 stale-artifact check (line 224, `python -m factory.stale_artifacts`; see [Stale installed artifacts](#stale-installed-artifacts-factory-143)); a non-zero rc sends `needs-action`
 16. Runs the install-drift check (lines 228-233, `python -m factory.install_drift`; see below in this file and `factory/install_drift.py`). It compares the host copies of the factory scripts to the repo and only reports differences (stale, missing, or host-diverged); it never overwrites a host file. A non-zero rc sends `needs-action` with the summary line
 
 Any failed check reports `needs-action` via `factory-report.sh` and exits 1 (line 20). A GitHub step that fails as github-unavailable exits 75 instead (factory-94, `docs/github-outage.md`). The script does not write `.failed` or `.merged` markers (those are handled by the orchestrator).
+
+### Test once (factory-171)
+
+The installed skills say to run the full suite once before done, and the reviewer prompt already tells Claude the merge gate runs it once on the merged result. The merge helper used to run it twice: on `origin/$B` merged with the PR head (step 11), then again on `$B` after `gh pr merge` (step 14), about 10 minutes for a tree that was usually identical.
+
+- **Record.** When the pre-merge suite passes, `python -m factory.merge_tested_tree record` saves what was tested to `jobs/<card>.merge-<ts>.tested-tree.json`: `base` (the test merge's first parent, i.e. `origin/$B` at test time), `head` (its second parent, the PR head) and `tree` (`HEAD^{tree}` of the test merge).
+- **Check.** After the merge and the fast-forward, `python -m factory.merge_tested_tree check` reads the merged base tip. Only when its first parent equals the recorded base, its second parent equals the recorded head and its tree equals the recorded tree does it print `post-merge suite skipped: identical to pre-merge tested tree` and exit 0. Anything else (the base moved because another PR landed in between, a different tree, the tip is not a merge commit, a missing or unreadable record, a git error) exits 1 with the reason (`post-merge suite runs: base moved: ...`), and the suite runs exactly as before. The skip never claims a pass without that SHA-and-tree match to a green pre-merge run.
+- **Every target.** The same record and check apply to a card whose `Repo:` line names another target in `config/targets.yaml` (factory-154/156). Its pre-merge gate runs the target's own `test_command` on the target's base merged with the PR head; after the merge the target's base is fast-forwarded and, unless the check skips it, the same `test_command` runs again on that base (log `<card>.merge-<ts>.target-posttests.log`). A failure there fails the merge report (`needs-action`) but is not recorded with `health_watch --record-failure`, because the health watch's automatic revert acts on the factory repo only. The factory's own pytest no longer runs after a target card's merge.
+- **Health watch.** A skipped run is not a failure and writes nothing. When the post-merge suite runs and fails, the merged-path failure is recorded as before, so the repeated-signature revert still works.
+
+Tests: `tests/test_merge_pr_skip_duplicate_suite.py` (record/check on real temp repos; the whole helper with the fake `gh` for the default target and a second target: skip on an identical tree, a second run when the base moved, a post-merge failure recorded for the factory repo and not for the target).
 
 ### Design-impact gate (factory-97)
 
@@ -166,7 +179,7 @@ Checker: `ops/hermes/design-impact-check.sh` (wraps `python -m factory.docs.cli 
 Where it is enforced:
 
 - **Builder prompt** (`factory-job.sh`, build mode): states the rule, so the engine updates `docs/design/` or writes the exemption line in a commit message. Factory-opened PR bodies are generated, so for factory cards the exemption normally lives in a commit message.
-- **Claude review prompt** (`factory-job.sh:380-385`): the reviewer checks `git diff --name-only` and `git log` for the branch and must report a missing design touch plus missing exemption line as BLOCKING (so the verdict cannot be APPROVE), and a design-doc change that leaves the Current plan section untouched without a `Plan update: none — <reason>` line as BLOCKING, and a design doc left stale by the change as MAJOR.
+- **Claude review prompt** (`factory-job.sh:477-483`): the reviewer checks `git diff --name-only` and `git log` for the branch and must report a missing design touch plus missing exemption line as BLOCKING (so the verdict cannot be APPROVE), and a design-doc change that leaves the Current plan section untouched without a `Plan update: none — <reason>` line as BLOCKING, and a design doc left stale by the change as MAJOR.
 - **`factory-merge-pr.sh`** (step 10 above): reads the PR body with `gh pr view --json body` and runs the checker on the fetched PR head. Any non-zero rc, or a PR body that cannot be read, refuses the merge before pytest and before `gh pr merge`.
 
 This gate is separate from the factory-55b docs↔code drift gate (`ops/hermes/docs-drift-check.sh`, [docs-code-drift.md](../docs-code-drift.md)), which checks that specific doc claims still match the code. The drift gate runs on every round; the design-impact gate runs per PR.
@@ -180,7 +193,8 @@ Mocked tests can miss a live model or intake failure, so a PR that touches `fact
 `factory/health_watch.py` runs on every 5-minute `factory-status-reaper.sh` tick once any `jobs/<card>.merged` marker exists (output to `jobs/health-watch.log`; a revert or a failed revert sends one `needs-action`). It fires on either trigger:
 
 - **Idle with queue:** at least one queued card that is not held and not merged, 30 minutes have passed since the later of the newest `.merged` marker and the oldest live queue entry's `ts` (so a card queued after a quiet period is not a stall), and no `jobs/*.rN.status` was written since the merge. The offending card is that newest merge.
-- **Repeated merged-path failure:** the same failure signature was recorded twice (`--record-failure`; the merge helper records post-merge pytest failures with the failing test ids). The offending card is the card of the first failure with that signature, i.e. the merge after which it first appeared.
+  The idle trigger stays quiet (healthy, with the cause in the reason line of `jobs/health-watch.log`) when the queue is not moving for a legitimate reason (`stall_cause`): a round is in flight (an `fj-*.pid` / `req-*.pid` whose pid is alive and whose command line is a factory job, the same rule as the pid-file check in `factory-detach.sh`, or a `jobs/*.rN.log` / `*.hermes.out` written within the idle window; a round that started before the merge only rewrites its status when it ends); a card's newest round status since the merge is `deferred: low memory`, `deferred: memory paused` or `aborted oom-resumable`; memory_degrade reports a pause or pending rounds (unreadable state counts as not paused); a pending request in `requests/state/waiting.json` targets the head of the live queue; or `~/.hermes/bin/factory-memgate.sh hermes` says low (20 s timeout; missing counts as not low). When it does fire, the reason names the evidence it checked. The repeated-failure trigger is unchanged.
+- **Repeated merged-path failure:** the same failure signature was recorded twice (`--record-failure`; the merge helper records post-merge pytest failures with the failing test ids; a post-merge run skipped under [Test once](#test-once-factory-171) records nothing). The offending card is the card of the first failure with that signature, i.e. the merge after which it first appeared.
 
 On a trigger it reads `merge_commit=` from `jobs/<card>.merged` (written by `factory-review-merge-gate.sh`), creates `revert/<card>-<ts>` from `origin/main` in a temporary worktree (the main checkout is not switched), runs `git revert -m 1 --no-edit <merge_commit>`, pushes the branch normally, runs `gh pr create` and `gh pr merge <branch> --merge --match-head-commit <revert commit>` inside that worktree, then removes the worktree. No force-push, no squash, no branch delete. Then it holds the offending card through the inbox hold path (`apply_decision`, which also drops it from `queue.json` so the rest of the queue resumes) and appends `reason: ...` to `tasks/<card>.hold`. A `jobs/<card>.reverted` marker (or `.revert-failed` when the revert could not complete, including a marker with no `merge_commit`) stops later ticks from acting on that card again. Other cards are never held or released. Tests: `tests/test_health_watch.py`.
 
@@ -214,7 +228,16 @@ The result (`pass` or `fail`) is written to `~/.hermes/state/oss-fresh-install.j
 
 ### Merge-pending handling
 
-When the merge script exits 0 but `git log --merges main` does not yet show the merge, the orchestrator (not the merge script) writes a `<card>.merge-pending` marker in `~/.hermes/handoffs/jobs/` (`factory/kanban/orchestrator.py:454-458`). On later ticks, an approved card with that marker is skipped (`orchestrator.py:447-449`); there is no timeout that turns it into `.failed`. Once the merge is visible in git log, the orchestrator writes `<card>.merged` and moves the card to `done` (`orchestrator.py:472-477`).
+When the merge script exits 0 but `git log --merges main` does not yet show the merge, the orchestrator (not the merge script) writes a `<card>.merge-pending` marker in `~/.hermes/handoffs/jobs/`. On later ticks, an approved card with that marker is never sent to the merge script again; there is no timeout that turns it into `.failed`. Once the merge is visible in the factory repo's git log, the card is in the tick's merged set and moves to `done`.
+
+A card whose `Repo:` line names another target (`config/targets.yaml`, for example Plumerize) merges in that target repo, so the factory repo's git log never shows it. Early in each tick, `factory/kanban/target_merge.py` checks every merge-pending card of a non-default target:
+
+- **Merged**: the target checkout's `origin/<base>` (after a best-effort `git fetch origin <base>`) has a merge commit naming the card (same parser as the factory log, `merge_commit_cards`), or `gh pr list --repo <slug> --head card/<card> --base <base> --state merged` reports a merge commit that is on `origin/<base>` (when the fetch failed, the local base may be stale, so GitHub's MERGED-into-base state is accepted without the ancestry check; after a good fetch a commit that is missing or not an ancestor is not merged). A `targets.yaml` that cannot be read skips the whole check for that tick. The orchestrator writes `jobs/<card>.merged` and `tasks/<card>.done` in the merge gate's format, renames the marker to `<card>.merge-pending.cleared-<YYYYmmdd-HHMMSS>` (never deleted), logs a `merge-pending-cleared` decision and adds the card to this tick's merged set, so the board moves it to `done`, the inbox queue prunes it and a sequential follower stops waiting in the same tick.
+- **Stale marker**: `jobs/<card>.merged` or `tasks/<card>.done` already exists. The marker is renamed aside the same way; the existing markers are not rewritten.
+- **Not merged yet**: nothing changes; the marker stays.
+- **Fail closed**: a `Repo:` value that does not resolve, a missing target checkout, or a git/gh error means "not merged": the marker stays, nothing is marked merged or failed, and one `merge-pending-error` decision is logged per card per tick while the marker stays.
+
+Factory-repo cards (no `Repo:` line or the default target) are untouched by this check. The Rust controller still reads the merged set from the factory git log; target-repo cards reach it through the `.merged` / `.done` markers.
 
 ### Safety guarantees
 
@@ -262,4 +285,4 @@ Activity is not progress. The idle and stall watches look at running jobs and at
 
 `ops/hermes/factory-status-reaper.sh` runs it on every 5-minute tick and sends one `escalation` report per hour while the condition holds. Escalations always pass the report gate. A no-progress report means: fix the loop (task scope, engine, test hang, model memory) instead of letting more splits pile up.
 
-Limits: merge time is the latest of `jobs/*.merged`, `tasks/*.done` and the newest merge commit on main, so hand-made merges count. Only timeout splits (task text carrying `hermes_timeout_split`) count as split children. A factory paused on purpose (kill switch, low-memory pause, disabled cron) with cards queued for more than the threshold is also reported, so read the report as a prompt to look.
+Limits: merge time is the latest of `jobs/*.merged`, `tasks/*.done`, `jobs/<card>.merge-pending` (and the `.merge-pending.cleared-<ts>` file it is renamed to) and the newest merge commit on the factory repo main, so hand-made merges and merges in any target repo count. Since 2026-12-08 a live, progressing `factory-merge-pr.sh` (any card) also makes the verdict `ok`: a merge in progress is progress. A hung merge helper (no progress for an hour) does not count. Only timeout splits (task text carrying `hermes_timeout_split`) count as split children. A factory paused on purpose (kill switch, low-memory pause, disabled cron) with cards queued for more than the threshold is also reported, so read the report as a prompt to look.

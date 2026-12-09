@@ -65,7 +65,7 @@ def test_hook_argument_contract_and_prompt_sections(tmp_path):
     assert [ln.split()[2] for ln in lines] == ["card-memory", "advise"]
     for ln in lines:
         assert "--card c1 --round 2" in ln
-        assert f"--flags-path {tmp_path}/wt/config/factory-flags.yaml" in ln
+        assert f"--flags-path {tmp_path}/R/config/factory-flags.yaml" in ln  # factory settings from $R, never the card worktree
         assert f"--jobs-dir {tmp_path}/jobs --tasks-dir {tmp_path}/tasks" in ln
         assert f"--state-dir {tmp_path}/R/state/learn" in ln  # shared learn dir, never the worktree
 
@@ -83,8 +83,9 @@ def test_flag_off_output_is_empty_and_record_runs_once_only_when_terminal(tmp_pa
 
 
 def _real_env(tmp_path, flag):
-    (tmp_path / "wt" / "config").mkdir(parents=True, exist_ok=True)
-    (tmp_path / "wt" / "config" / "factory-flags.yaml").write_text(f"learning_loop: {flag}\n")
+    (tmp_path / "wt").mkdir(parents=True, exist_ok=True)  # card worktree: no config/ (like a target repo)
+    (tmp_path / "R" / "config").mkdir(parents=True, exist_ok=True)
+    (tmp_path / "R" / "config" / "factory-flags.yaml").write_text(f"learning_loop: {flag}\n")
     return {"PYTHONPATH": str(REPO_ROOT), "PYTHONSAFEPATH": "1", "FACTORY_DATA_ROOT": str(tmp_path / "wt"),
             "FACTORY_LEARN_STATE_DIR": str(tmp_path / "learn"), "PATH": "/usr/bin:/bin"}  # no gh => offline memory
 

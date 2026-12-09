@@ -348,6 +348,14 @@ def check_idle_queue(
         _clear_dedupe(state_dir)
         return {"status": "empty"}
 
+    try:  # a Hermes maintenance pause is intentional idle, not a stall (factory/maintenance/lock.py)
+        from factory.maintenance import lock
+        held = lock.held()
+    except Exception:  # noqa: BLE001
+        held = None
+    if held:
+        return {"status": "paused", "reason": lock.describe(held)}
+
     if is_factory_process_running(runner=proc_runner):
         _clear_dedupe(state_dir)  # a job is running: this idle episode is over
         return {"status": "running"}
@@ -370,18 +378,46 @@ def check_idle_queue(
     if idle_s is not None and idle_s <= threshold_s:
         return {"status": "recent", "idle_s": idle_s}
 
+    from factory.merge_aware import merge_activity, pr_merged_on_github, reset_gh_budget
+
+    reset_gh_budget()
+
+    try:
+        busy, hung = merge_activity(jobs_dir, now, queue=queue, tasks_dir=tasks_dir, scripts_dir=scripts_dir,
+                                    merged_cards=merged_cards, proc_runner=proc_runner)
+    except Exception:  # never let the busy check hide a stall or crash the cron
+        busy, hung = None, None
+    if busy is not None and hung is None:
+        return {"status": "busy", "reason": f"{busy.kind}: {busy.detail}"}
+
     reasons: List[Tuple[str, str]] = []
+    stale_bookkeeping: List[str] = []
     for entry in queue:
         card = entry["card"]
         try:
             reason = card_idle_reason(card, tasks_dir, jobs_dir, scripts_dir, merged_cards, entry.get("after"))
         except Exception as exc:  # one bad card must not hide the rest
             reason = f"state unreadable ({type(exc).__name__})"
+        merged_on_gh = None
+        if reason == "blocked (.failed marker)":
+            try:
+                merged_on_gh = pr_merged_on_github(card, REPO_ROOT, jobs_dir, now=now, runner=runner)
+            except Exception:  # unknown: treat the .failed marker normally
+                merged_on_gh = None
+        if merged_on_gh:
+            stale_bookkeeping.append(card)  # merged on GitHub; local .failed marker is stale
+            continue
         if reason:
             reasons.append((card, reason))
+    if hung is not None:
+        reasons.insert(0, ("factory", hung.detail))
+    elif reasons and all(r == "held (.hold marker)" for _, r in reasons):
+        # Every queued card is held on purpose: deliberate idle, not a stall.
+        _clear_dedupe(state_dir)
+        return {"status": "held", "reasons": reasons}
     if not reasons:
         _clear_dedupe(state_dir)
-        return {"status": "no-reason"}
+        return {"status": "no-reason", "stale_bookkeeping": stale_bookkeeping}
 
     if marker is not None:
         return {"status": "deduped", "idle_s": idle_s, "reasons": reasons}

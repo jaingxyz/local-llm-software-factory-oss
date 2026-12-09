@@ -16,7 +16,7 @@ factory-25 r3 on strands died with `ran out of memory` /
 | factory-43g | pre-start card sizing review gate |
 | factory-43h1 | per-round telemetry row ([self-tuning.md](self-tuning.md)) |
 | factory-43h2 | `prompt_tokens_peak` / `wired_peak_gib` sources ([self-tuning.md](self-tuning.md#peaks-factory-43h2)) |
-| factory-43h4 | `self_tuning` flag, shadow decider logging, digest recommendations ([self-tuning.md](self-tuning.md#self-tuning-shadow-digest-factory-43h4)) |
+| factory-43h4 | `self_tuning` flag, shadow decider logging, digest recommendations ([self-tuning.md](self-tuning.md#self-tuning-shadow--digest-factory-43h4)) |
 | factory-91 | memory admission + single-flight in the token proxy, OOM as a resumable failure, factory pause/resume ([below](#memory-admission-and-graceful-degrade-factory-91)) |
 | factory-99 | weekly LoRA training beside the live :8000. It adds a GPU pre-flight that fails closed and an OOM retry down a config ladder. While training runs, `memory_degrade tick`/`gate` return 6 for the LoRA training pause, which is checked before the `memory_degrade` flag; deferred rounds are re-queued on release. :8000 is never stopped ([qwen-lora-tuning.md](qwen-lora-tuning.md#fitting-beside-8000-factory-99)) |
 
@@ -470,7 +470,7 @@ kill-switch reroute) and before the 43e `case "$engine" in hermes|strands)` head
 
 ```bash
 $PY -m factory.runner.decider_shadow --card "$card" --engine "$engine" \
-    --flags-path "$WT/config/factory-flags.yaml" --tasks-dir "$T" --prompt-file "$P" \
+    --flags-path "$R/config/factory-flags.yaml" --state-dir "$WT/state" --tasks-dir "$T" --prompt-file "$P" \
     || echo "DECIDER SHADOW rc=$? (routing unchanged) $(date)"
 ```
 
@@ -480,8 +480,8 @@ suppressed.
 
 ### Log
 
-`$WT/state/shadow-decisions.jsonl`. The state dir is derived from the flags path
-(`<dir>/config/factory-flags.yaml` → `<dir>/state`). One JSON row per round:
+`$WT/state/shadow-decisions.jsonl`, set explicitly with `--state-dir "$WT/state"` (the flags file
+itself is read from the factory checkout, `$R/config/factory-flags.yaml`). One JSON row per round:
 
 `ts`, `card`, `applied_engine`, `shadow_engine`, `shadow_reason`, `shadow_confidence`,
 `shadow_alternatives`, `headroom_ok`, `headroom_wired_mb`, `headroom_wired_limit_mb`,
@@ -658,6 +658,12 @@ With `memory_degrade: on`:
    round ("resumable ... no cloud fallback"); `escalation_route` does not count an `oom-resumable`
    round as a failed local round. A low-headroom preflight abort (factory-43e) is recorded as
    pending behind a pause (`memory_degrade defer`) instead of a cloud fallback.
+   **Exception:** after two `oom-resumable` rounds in a row on the same card, `round-oom`
+   checkpoints the work but does not queue or pend another local round and does not pause the
+   factory. The job then marks the round `oom-resumable` and the exit trap's `coder_fallback`
+   sends the next round down the fallback chain (typically claude). If no usable cloud
+   target exists (allowlist, class P, kill switch, or a Claude cooldown), the local
+   continuation or pending path is kept instead, so the card does not stall. Caps are unchanged.
 
 ### Pause and resume
 
@@ -736,3 +742,105 @@ only) at a normal and a busy moment, or run a day with `memory_admission: shadow
 - Chat route: `bash ops/hermes/install-memory-admission.sh rollback-chat` (restores the newest
   `config.yaml.factory91-*` backup). Job script: copy the printed backup back.
 - A stuck pause: `python -m factory.runner.memory_degrade resume --reason manual`.
+
+## Memory pressure, guarded model-server restart and the Hermes maintenance pause
+
+### Memory-pressure detector
+
+`factory/memory_pressure.py` runs first in `scripts/factory-kanban-orchestrator.sh`
+(`python -m factory.memory_pressure tick`, never fails the tick). It reads:
+
+- recent round statuses in the jobs dir (written in the last 6 h): a card whose latest rounds
+  stopped for memory (`aborted oom-resumable` or `deferred: low memory`) two or more times in a row;
+- host memory, read only: wired pages from `vm_stat` as a fraction of RAM (`sysctl hw.memsize`).
+  A missing tool gives `unknown`, never pressure.
+
+It reports one level with a short reason:
+
+| Level | When |
+| --- | --- |
+| `critical` | wired memory at or above 85 % of RAM for 3 ticks in a row (about 10 minutes) |
+| `elevated` | wired memory above the limit for fewer ticks, or a card on a memory-stop streak |
+| `ok` | host readable and none of the above |
+| `unknown` | host unreadable and no status evidence |
+
+Thresholds are in `DEFAULTS` and can be overridden with environment variables
+`FACTORY_MEMORY_PRESSURE_OOM_STREAK`, `_WIRED_FRAC`, `_WIRED_TICKS`, `_RECENT_S`, `_FRESH_S`,
+`_RESTART_AFTER_S`, `_RESTART_GAP_S` and `_VERIFY_S`. State is in `<jobs>/memory-pressure.json`.
+
+When the level is `elevated` or `critical`:
+
+1. One line with the evidence (level, wired fraction, ticks, affected cards) is appended to
+   `<jobs>/memory-pressure.log`, only when the evidence changes.
+2. Routing reuses the memory-stop path above (no second mechanism): two `oom-resumable` rounds in a
+   row send the next round to Claude. While the level is `critical` (and the reading is under
+   15 minutes old), a single memory stop is already enough. If the card has no usable cloud target,
+   `round-oom` pends the continuation behind the memory pause instead of queueing it locally, and
+   neither `tick` nor a local round's `gate` ends that pause while the level stays critical. Back at
+   `ok`, the pause ends by itself, pending rounds are re-queued, and a one-off memory stop stays local
+   again.
+3. One plain check-in sentence is posted (the Grok Bot check-in webhook, status `memory pressure`),
+   with no card ids, for example: "Memory pressure is critical: the model server's wired memory has
+   stayed above 85% of RAM, so Claude is handling the next round instead of the local model, and
+   restarting the model server with a smaller memory budget needs the owner's approval." An
+   unchanged note is not posted again; the clear is posted once. A smaller memory budget (a plist
+   change) is only proposed. An approval file placed by a person
+   (`~/.hermes/handoffs/approvals/restart-model-server.ok`) is reported in the note and never acted on.
+
+`scripts/factory-status.sh` (`python -m factory.memory_pressure status`) prints the same plain
+lines: the current memory note, the last automatic restart, and a maintenance pause.
+
+### Guarded automatic restart of the :8000 model server
+
+`factory/model/server_restart.py` `guarded_restart` is the only code path in the factory that
+restarts the model server (a test checks that `launchctl` appears only in its helper and that the
+helper is reached only from `guarded_restart`). The detector asks for it when wired memory stayed
+high for 10 minutes or a card had two memory stops in a row, and only for a trigger newer than the
+last restart. It refuses unless every guard passes:
+
+- not disabled (`FACTORY_MODEL_RESTART=off`) and no Hermes maintenance lock held;
+- rate limit: at most one automatic restart per 3 hours, recorded in
+  `<jobs>/model-server-restart.json` before anything is touched;
+- idle: no established TCP connection on :8000 or :18000 (no in-flight request, including a Hermes
+  gateway session), `lsof` readable, and no factory round running on a local engine. Otherwise the
+  next tick re-checks; a request is never interrupted.
+
+Method: `launchctl bootout gui/<uid>/<label>` then `launchctl bootstrap gui/<uid> <plist>` of the
+existing plist (label `FACTORY_MODEL_SERVER_LABEL`, plist `FACTORY_MODEL_SERVER_PLIST`). The plist is
+not edited. Verify within 3 minutes: `GET /v1/models` on :8000 lists a model and a one-token chat
+returns 200 on :8000 and :18000 (:18000 is only called, never restarted). On failure the current
+plist is backed up under `~/.hermes/backups/` (`.bak-before-rollback-<ts>`), the last-known-good plist
+(`FACTORY_MODEL_SERVER_ROLLBACK_PLIST`) is copied in, the job is reloaded and re-verified, and a
+"model server restart failed" escalation is posted. Each restart (reason, wired memory before and
+after) appears once in the check-in and in `factory-status`. Nothing here co-hosts a second model or
+deletes config or models.
+
+### Hermes maintenance pause
+
+`factory/maintenance/lock.py`. Hermes maintenance jobs (memory consolidation or dreaming, skill
+curation, memory pruning, weekly maintenance, any cron tagged `maintenance`) are found from the
+Hermes cron list (`python -m factory.maintenance.lock jobs`) plus extra names in
+`config/maintenance-jobs.txt`. A maintenance job runs through the wrapper
+`python -m factory.maintenance.lock run --job NAME -- CMD...`, which holds
+`~/.hermes/handoffs/state/maintenance.lock` (job, pid, start time; `FACTORY_MAINTENANCE_LOCK`
+overrides the path) and releases it in `finally`. Installing the wrapper around live crons is a
+separate host step.
+
+While the lock is held:
+
+- the orchestrator tick exits after the memory-pressure check (`lock check` rc 6), so no new round,
+  fix round or split child starts, and the guarded restart refuses;
+- `factory-job.sh` does not start a round (`lock gate` rc 6, status `deferred: Hermes maintenance`);
+  it is recorded in `maintenance-pending.json` and re-queued by the first tick after release;
+- `factory-requests.py` treats the factory as busy, and `factory-merge-pr.sh` waits before
+  `gh pr merge` (rechecking every minute, at most 150 checks);
+- stall escalation returns `paused: Hermes maintenance (<job>)` instead of posting a stall, and
+  forgets conditions not yet escalated so the pause is not counted as stall time; the idle watchdog
+  reports `paused` too. The check-in and `factory-status` show `paused: Hermes maintenance (<job>)`.
+
+A round already running is not stopped. A lock whose pid is dead or that is older than
+`FACTORY_MAINTENANCE_LOCK_MAX_S` (default 2 h) is ignored and logged to `maintenance-lock.log`
+next to the lock.
+
+Rollback: remove the two new lines from `scripts/factory-kanban-orchestrator.sh` and the gate block in
+`factory-job.sh`; `FACTORY_MODEL_RESTART=off` disables automatic restarts on its own.

@@ -10,14 +10,16 @@
 #   (repo dir, factory python, snapshot path), runs one collector refresh, then
 #   `hermes plugins enable factory-metrics`.  Reload the dashboard afterwards
 #   (launchctl kickstart -k gui/$UID/com.example.hermes-dashboard, or restart `hermes dashboard`);
-#   the tab appears at http://127.0.0.1:9119/factory-metrics.
+#   the tab appears at http://127.0.0.1:9120/factory-metrics.
 # uninstall: `hermes plugins disable factory-metrics`, then removes only that plugin directory.
 #
 # Does not touch Hermes core (~/.hermes/hermes-agent), auth, the bind address, or factory flags.
-# Env: HERMES_HOME, FACTORY_METRICS_PLUGIN_DEST (override dest dir), FACTORY_PYTHON, HERMES_BIN.
+# Env: HERMES_HOME, FACTORY_METRICS_PLUGIN_DEST (override dest dir), FACTORY_PYTHON, HERMES_BIN,
+#      HERMES_DASHBOARD_PORT (dashboard URL, default 9120; 9119 is the Hermes web app).
 set -euo pipefail
 
 NAME="factory-metrics"
+DASHBOARD_PORT="${HERMES_DASHBOARD_PORT:-9120}"
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO="$(cd "$HERE/../.." && pwd)"
 SRC="$HERE/plugins/$NAME"
@@ -75,7 +77,7 @@ PY
     if [ "$enable" = 1 ]; then
       "$HERMES_BIN" plugins enable "$NAME"
     fi
-    echo "next: reload the dashboard, then open http://127.0.0.1:9119/$NAME"
+    echo "next: reload the dashboard, then open http://127.0.0.1:${DASHBOARD_PORT}/$NAME"
     ;;
   uninstall)
     if [ "$disable" = 1 ]; then

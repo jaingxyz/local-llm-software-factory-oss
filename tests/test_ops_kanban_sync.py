@@ -25,12 +25,29 @@ ALLOWED = {{"complete": ("running", "ready", "blocked", "review"), "promote": ("
            "schedule": ("todo", "ready", "running", "blocked"), "request-review": ("running", "ready")}}
 DEST = {{"complete": "done", "promote": "ready", "unblock": "ready", "block": "blocked",
         "reopen-review": "ready", "schedule": "scheduled", "request-review": "review"}}
+def _opt(flag):
+    if flag in a:
+        i = a.index(flag)
+        if i + 1 < len(a):
+            return a[i + 1]
+    return None
 if cmd == "list": print(json.dumps([dict(t) for t in tasks.values()]))
 elif cmd == "show": print(json.dumps({{"task": tasks[a[1]]}}))
 elif cmd == "create":
     tid = "t_%04x" % (len(tasks) + 1)
-    tasks[tid] = {{"id": tid, "title": a[1], "status": a[a.index("--initial-status") + 1]}}
+    rec = {{"id": tid, "title": a[1], "status": a[a.index("--initial-status") + 1] if "--initial-status" in a else "blocked"}}
+    body = _opt("--body")
+    if body is not None:
+        rec["body"] = body
+    tasks[tid] = rec
     print(json.dumps({{"id": tid}}))
+elif cmd == "edit":
+    t = tasks[a[1]]
+    body, title = _opt("--body"), _opt("--title")
+    if body is not None:
+        t["body"] = body
+    if title is not None:
+        t["title"] = title
 elif cmd in ALLOWED:
     t = tasks[a[1]]
     if t["status"] in ALLOWED[cmd]: t["status"] = DEST[cmd]
@@ -59,7 +76,8 @@ def _setup(tmp_path, tasks=None, state=None):
         db.write_text(json.dumps(tasks))
     if state:
         (jdir / "kanban-sync-state.json").write_text(json.dumps(state))
-    env = dict(os.environ, HOME=str(home), FAKE_DB=str(db), FAKE_LOG=str(log))
+    py_path = REPO_ROOT + (os.pathsep + os.environ["PYTHONPATH"] if os.environ.get("PYTHONPATH") else "")
+    env = dict(os.environ, HOME=str(home), FAKE_DB=str(db), FAKE_LOG=str(log), PYTHONPATH=py_path)
     return tdir, jdir, db, log, env
 
 
@@ -342,3 +360,23 @@ def test_plan_backlog_left_in_ready_moves_to_scheduled(tmp_path):
     assert "complete" not in [c[3] for c in _moves(log)]
     _run(env)  # idempotent: already scheduled, no further moves
     assert [c[3] for c in _moves(log)] == ["schedule"]
+
+
+def test_readable_title_and_body_from_task_file(tmp_path):
+    tdir, jdir, db, log, env = _setup(tmp_path)
+    card = "factory-156-merge-gate-target-repo-a-a"
+    (tdir / f"{card}.md").write_text(
+        f"# {card} — Resolve the card's target slug in factory-merge-pr.sh\n"
+        "Repo: local-llm-software-factory.\n"
+    )
+    (tdir / f"{card}.done").write_text("merged via PR #273\n")
+    _run(env)
+    task = next(iter(json.loads(db.read_text()).values()))
+    assert task["title"].startswith("Resolve the card's target slug")
+    assert task["title"].endswith(f"({card})")
+    assert task["body"].startswith("Status: Merged.")
+    assert "PR:" in task["body"] and "/pull/273" in task["body"]
+    assert "Resolve the card's target slug" in task["body"]
+    assert f"Card: {card}" in task["body"]
+    assert "Card spec:" not in task["body"]
+

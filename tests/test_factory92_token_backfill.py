@@ -269,9 +269,18 @@ def test_conftest_isolates_host_claude_transcripts():
 # --------------------------------------------------------------------------- going forward + UI + docs
 
 def test_legacy_claude_builder_line_records_usage(tmp_path: Path):
-    """The unscoped claude builder line of factory-job.sh writes a per-round usage row and still logs the text."""
-    line = next(l for l in (REPO / "ops" / "hermes" / "factory-job.sh").read_text().splitlines()
-                if l.startswith('    if [ "$engine" = claude ]; then claude -p'))
+    """The unscoped claude builder path of factory-job.sh writes a per-round usage row and still logs the text."""
+    job = (REPO / "ops" / "hermes" / "factory-job.sh").read_text().splitlines()
+    start = next(
+        i for i, l in enumerate(job)
+        if l.strip() == 'if [ "$engine" = claude ]; then'
+        and i + 1 < len(job) and "claude_auth_tokenfile_first" in job[i + 1]
+    )
+    end = next(
+        i for i in range(start, min(start + 15, len(job)))
+        if "factory.metrics.cloud_usage claude" in job[i]
+    )
+    block = "\n".join(job[start:end + 1])
     bin_ = tmp_path / "bin"
     bin_.mkdir()
     out = {"type": "result", "result": "built it\n", "usage": {"input_tokens": 12, "output_tokens": 34,
@@ -280,8 +289,10 @@ def test_legacy_claude_builder_line_records_usage(tmp_path: Path):
     (bin_ / "claude").chmod(0o755)
     (tmp_path / "p.txt").write_text("p")
     ledger_dir = tmp_path / "state"
+    # Native path (claude_auth_tokenfile_first returns false): same usage recording as pre-#274.
     script = (f'card={CARD} round=4 engine=claude J="{tmp_path}" S="{tmp_path}/{CARD}.r4" P="{tmp_path}/p.txt" '
-              f'PY="{sys.executable}"\n' + line + "\nfi\n")
+              f'PY="{sys.executable}"\n'
+              'claude_auth_tokenfile_first(){ return 1; }\n' + block + "\nfi\n")
     env = dict(os.environ, PATH=f"{bin_}:{os.environ['PATH']}", PYTHONPATH=str(REPO),
                FACTORY_METRICS_STATE_DIR=str(ledger_dir))
     r = subprocess.run(["/bin/bash", "-c", script], env=env, capture_output=True, text=True, timeout=60)

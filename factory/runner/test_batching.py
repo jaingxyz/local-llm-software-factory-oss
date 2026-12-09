@@ -154,7 +154,7 @@ def junk_reason(rel: str, root: Optional[str] = None) -> Optional[str]:
     """
     p = Path(rel)
     name = p.name
-    if name == ".commit-msg.tmp":
+    if name in (".commit-msg.tmp", "COMMIT_MSG.tmp", ".merge-msg.txt"):
         return "commit-message scratch file"
     if any(part.startswith("-") for part in p.parts):
         return "name starts with '-' (a mistyped command option)"

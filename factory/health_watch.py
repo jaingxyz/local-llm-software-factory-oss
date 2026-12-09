@@ -164,6 +164,131 @@ def job_started_since(jobs_dir: str, since: float) -> bool:
     return False
 
 
+# Same rule as factory-detach.sh / factory-requests.py: a pid counts only if its command line
+# names a factory job script, a factory-runners/ wrapper, or the pid file's own fj-/req- name.
+FACTORY_CMD_MARKERS = ("factory-job.sh", "factory-run-round.sh", "factory-merge-pr.sh",
+                       "factory-detach", "factory-runners/")
+MEMORY_STATUSES = ("deferred: low memory", "deferred: memory paused", "aborted oom-resumable")
+MEMGATE_TIMEOUT_S = 20
+
+
+def _pid_command(pid: int) -> str:
+    try:
+        r = subprocess.run(["ps", "-p", str(pid), "-o", "command="], capture_output=True,
+                           text=True, check=False, timeout=10)
+    except (OSError, subprocess.SubprocessError):
+        return ""
+    return r.stdout.strip() if r.returncode == 0 else ""
+
+
+def _round_in_flight(jobs_dir: str, now: float, window_s: int,
+                     pid_command: Callable[[int], str]) -> Optional[str]:
+    """A live fj-/req- runner, or a round log / engine output written within ``window_s``."""
+    jobs = Path(jobs_dir)
+    for p in sorted(list(jobs.glob("fj-*.pid")) + list(jobs.glob("req-*.pid"))):
+        try:
+            pid = int(p.read_text(encoding="utf-8").strip())
+            os.kill(pid, 0)
+        except (OSError, ValueError):
+            continue
+        cmd = pid_command(pid)
+        name = p.name[: -len(".pid")]
+        if cmd and (any(m in cmd for m in FACTORY_CMD_MARKERS) or name in cmd):
+            return f"round in flight ({name} pid {pid})"
+    for p in sorted(list(jobs.glob("*.r*.log")) + list(jobs.glob("*.hermes.out"))):
+        try:
+            if now - p.stat().st_mtime < window_s:
+                return f"round in flight ({p.name} written {int(now - p.stat().st_mtime)}s ago)"
+        except OSError:
+            continue
+    return None
+
+
+def _memory_status(jobs_dir: str, since: float) -> Optional[str]:
+    """The newest round status of a card is a memory deferral / OOM continuation since ``since``."""
+    newest: Dict[str, Tuple[int, Path]] = {}
+    for p in Path(jobs_dir).glob("*.r*.status"):
+        card, _, rnd = p.name[: -len(".status")].rpartition(".r")
+        if card and rnd.isdigit() and int(rnd) >= newest.get(card, (-1, p))[0]:
+            newest[card] = (int(rnd), p)
+    for card, (rnd, p) in sorted(newest.items()):
+        try:
+            if p.stat().st_mtime < since:
+                continue
+            text = p.read_text(encoding="utf-8", errors="replace").strip()
+        except OSError:
+            continue
+        if text.startswith(MEMORY_STATUSES):
+            return f"{card} r{rnd} {text.splitlines()[0]}"
+    return None
+
+
+def _memory_paused(pause_dir: Optional[str]) -> Optional[str]:
+    """memory_degrade pause (or rounds pending on headroom); unreadable state = not paused."""
+    if not pause_dir:
+        return None
+    try:
+        from factory.runner.memory_degrade import PauseStore
+        d = PauseStore(pause_dir).load()
+    except Exception:  # fail open: a broken reader must not hide a real stall forever
+        return None
+    if d.get("paused") or d.get("pending"):
+        return f"memory pause ({d.get('reason') or 'rounds pending on headroom'})"
+    return None
+
+
+def _memgate_low(memgate: Optional[str]) -> Optional[str]:
+    """``factory-memgate.sh hermes`` exits 1 when memory is low; missing or broken = not low."""
+    if not memgate or not os.access(memgate, os.X_OK):
+        return None
+    try:
+        r = subprocess.run([memgate, "hermes"], capture_output=True, text=True, check=False,
+                           timeout=MEMGATE_TIMEOUT_S)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if r.returncode == 1:
+        return f"memgate says memory is low ({r.stdout.strip().splitlines()[-1] if r.stdout.strip() else 'rc=1'})"
+    return None
+
+
+def waiting_requests(requests_dir: str) -> Dict[str, str]:
+    """{card: reason} for pending request files listed in ``state/waiting.json``."""
+    import yaml
+
+    rq = Path(requests_dir)
+    try:
+        waiting = json.loads((rq / "state" / "waiting.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    out: Dict[str, str] = {}
+    for name, msg in (waiting.items() if isinstance(waiting, dict) else []):
+        try:
+            req = yaml.safe_load((rq / Path(str(name)).name).read_text(encoding="utf-8"))
+        except (OSError, yaml.YAMLError):
+            continue
+        card = req.get("card") if isinstance(req, dict) else None
+        if isinstance(card, str) and card:
+            out.setdefault(card, str(msg))
+    return out
+
+
+def stall_cause(*, jobs_dir: str, queued: List[str], merged_at: float, now: float,
+                window_s: int = IDLE_SECONDS, requests_dir: Optional[str] = None,
+                pause_dir: Optional[str] = None, memgate: Optional[str] = None,
+                pid_command: Callable[[int], str] = _pid_command) -> Optional[str]:
+    """Why no job is starting for a legitimate reason (None = no such reason found)."""
+    cause = (_round_in_flight(jobs_dir, now, window_s, pid_command)
+             or _memory_status(jobs_dir, merged_at)
+             or _memory_paused(pause_dir))
+    if cause:
+        return cause
+    if requests_dir and queued:
+        waiting = waiting_requests(requests_dir)
+        if queued[0] in waiting:
+            return f"request waiting for {queued[0]} ({waiting[queued[0]]})"
+    return _memgate_low(memgate)
+
+
 def revert_branch_name(card: str, ts: str) -> str:
     return f"revert/{card}-{ts}"
 
@@ -228,8 +353,14 @@ def hold_card(card: str, tasks_dir: str, inbox_dir: str, reason: str) -> str:
 
 def check(*, tasks_dir: str, jobs_dir: str, inbox_dir: str, now: float,
           idle_seconds: int = IDLE_SECONDS,
-          failure_threshold: int = DEFAULT_FAILURE_THRESHOLD) -> Dict[str, Any]:
-    """Decide without side effects: {status, reason, offending}. status: healthy|idle|failures."""
+          failure_threshold: int = DEFAULT_FAILURE_THRESHOLD,
+          requests_dir: Optional[str] = None, pause_dir: Optional[str] = None,
+          memgate: Optional[str] = None,
+          pid_command: Callable[[int], str] = _pid_command) -> Dict[str, Any]:
+    """Decide without side effects: {status, reason, offending}. status: healthy|idle|failures.
+
+    ``requests_dir`` defaults to ``<tasks_dir>/../requests``. ``pause_dir`` (memory_degrade
+    state) and ``memgate`` (factory-memgate.sh) are skipped when None; the CLI fills them in."""
     hit = repeated_failure(jobs_dir, failure_threshold)
     if hit:
         card, sig, n = hit
@@ -248,21 +379,35 @@ def check(*, tasks_dir: str, jobs_dir: str, inbox_dir: str, now: float,
     # Idle is measured from when the queue had a live card after the merge, not from the merge
     # itself: a card queued after a quiet night is not a stall.
     since = max(merged["mtime"], queued_since(inbox_dir, queued) or merged["mtime"])
-    if now - since < idle_seconds or job_started_since(jobs_dir, merged["mtime"]):
+    if now - since < idle_seconds:
         return {"status": "healthy", "offending": None, "reason": "queue is moving"}
+    if job_started_since(jobs_dir, merged["mtime"]):
+        mem = _memory_status(jobs_dir, merged["mtime"])
+        return {"status": "healthy", "offending": None,
+                "reason": f"not stalled: {mem}" if mem else "queue is moving"}
+    # A busy or memory-gated factory is not a stall: a round that started before the merge
+    # only rewrites its status when it ends, and memory deferral is the gate doing its job.
+    cause = stall_cause(jobs_dir=jobs_dir, queued=queued, merged_at=merged["mtime"], now=now,
+                        window_s=idle_seconds,
+                        requests_dir=requests_dir or str(Path(tasks_dir).parent / "requests"),
+                        pause_dir=pause_dir, memgate=memgate, pid_command=pid_command)
+    if cause:
+        return {"status": "healthy", "offending": None, "reason": f"not stalled: {cause}"}
     mins = int((now - since) // 60)
     return {"status": "idle", "offending": card,
             "reason": f"{len(queued)} card(s) queued and no factory job started for {mins} "
-                      f"minutes after {card} merged"}
+                      f"minutes after {card} merged (evidence: no round in flight, no memory "
+                      f"deferral, pause or low memgate, no waiting request for {queued[0]})"}
 
 
 def maybe_revert_and_hold(*, tasks_dir: str, jobs_dir: str, inbox_dir: str, repo: str,
                           now: float, idle_seconds: int = IDLE_SECONDS,
                           failure_threshold: int = DEFAULT_FAILURE_THRESHOLD,
                           runner: Runner = _run, dry_run: bool = False,
-                          workdir: Optional[str] = None) -> Dict[str, Any]:
+                          workdir: Optional[str] = None, **check_kw: Any) -> Dict[str, Any]:
+    """``check_kw`` (requests_dir, pause_dir, memgate, pid_command) is passed to ``check``."""
     res = check(tasks_dir=tasks_dir, jobs_dir=jobs_dir, inbox_dir=inbox_dir, now=now,
-                idle_seconds=idle_seconds, failure_threshold=failure_threshold)
+                idle_seconds=idle_seconds, failure_threshold=failure_threshold, **check_kw)
     res.update(hold_path=None, resumed=False)
     if res["status"] == "healthy":
         return res
@@ -328,11 +473,14 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     if not (args.tasks_dir and args.inbox_dir):
         print("--tasks-dir and --inbox-dir are required", file=sys.stderr)
         return 2
+    from factory.runner.memory_admission import state_dir
+    # jobs dir is <hermes home>/handoffs/jobs; the installed memgate lives in <hermes home>/bin.
+    memgate = Path(args.jobs_dir).resolve().parent.parent / "bin" / "factory-memgate.sh"
     res = maybe_revert_and_hold(
         tasks_dir=args.tasks_dir, jobs_dir=args.jobs_dir, inbox_dir=args.inbox_dir,
         repo=args.repo, now=time.time() if args.now is None else args.now,
         idle_seconds=args.idle_seconds, failure_threshold=args.failure_threshold,
-        dry_run=args.dry_run)
+        dry_run=args.dry_run, pause_dir=state_dir(), memgate=str(memgate))
     print(f"health watch: {res['status']}: {res['reason']}")
     if res["status"] == "healthy":
         return 0

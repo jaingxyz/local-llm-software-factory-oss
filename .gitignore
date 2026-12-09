@@ -72,3 +72,6 @@ tests/test_zz_repro_*.py
 .commit-msg.tmp
 COMMIT_MSG.tmp
 .merge-msg.txt
+
+# runtime job state (VM lease files) at the repo root only
+/jobs/

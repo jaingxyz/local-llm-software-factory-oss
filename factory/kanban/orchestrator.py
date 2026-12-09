@@ -30,6 +30,7 @@ from factory.kanban.engine_choice import choose_engine, is_strands_broken
 from factory.kanban import parallel_slots, rust_slot, start_pick
 from factory.kanban import overlap
 from factory.kanban import claim_lane
+from factory.kanban import target_merge
 from factory.kanban import held_dep_eligibility
 from factory.queue import dep_audit
 from factory.runner import coder_fallback, escalation_route, wrappers
@@ -86,6 +87,11 @@ def log_kanban_decision(
     except Exception:
         pass
 
+
+from factory.kanban.card_text import (
+    card_body, display_title, heading_and_summary, index_by_card_id,
+    plain_status, pr_url, repo_url_from_task,
+)
 
 # factory-96: the live probes live in factory/kanban/probes.py (stdlib only) so the
 # LaunchAgent wrapper need not import this module; re-exported under the old names.
@@ -465,7 +471,24 @@ def tick(
     else:
         merged_cards = get_merged_cards_from_git(REPO_ROOT, runner=runner, jobs_dir=jobs_dir, tasks_dir=tasks_dir)
 
+    # factory-191: a card whose Repo: line names another target merges in that repo, so the factory
+    # git log never shows it.  Check the target for each such merge-pending card; when merged, write
+    # .merged/.done, rename the marker aside and count the card merged this tick.  Factory-repo cards
+    # are untouched (the git-log path above).  Fail closed: errors leave the marker in place.
+    def _log_pending(card: str, action: str, reason: str) -> None:
+        log_kanban_decision(card=card, round_num=0, engine="", from_col="review",
+                            to_col="done" if action == "merge-pending-cleared" else "review",
+                            reason=reason, action=action, flags_path=flags_path, state_dir=state_dir)
+
+    try:
+        merged_cards |= target_merge.clear_target_merge_pending(jobs_dir, tasks_dir, runner=runner,
+                                                                log=_log_pending)
+    except Exception as e:  # never break the tick
+        print(f"target merge-pending: {type(e).__name__}: {e}", file=sys.stderr)
+
     existing_tasks = board.get_tasks_by_title()
+    for cid, task in index_by_card_id(existing_tasks.values()).items():
+        existing_tasks.setdefault(cid, task)
     if lane_on:
         # factory-61: cards still on the old mirror assignee move to the pull-lane assignee.
         claim_lane.adopt_legacy_assignees(board, existing_tasks, existing_tasks.keys())
@@ -511,14 +534,29 @@ def tick(
         tid = task_data.get("id") if task_data else None
 
         if not tid:
+            md = ""
+            try:
+                with open(os.path.join(tasks_dir, f"{c}.md"), errors="ignore") as fh:
+                    md = fh.read()
+            except OSError:
+                pass
+            _, summary = heading_and_summary(md)
+            title = display_title(c, md)
+            body = card_body(
+                c,
+                status_line=plain_status(state_key, desc),
+                summary=summary,
+                pr=pr_url(repo_url_from_task(md), desc=desc),
+            )
             tid = board.create_task(
-                title=c,
-                body=f"STATUS: {desc}\nCard: {c}\nUpdated {time.strftime('%F %T')}",
+                title=title,
+                body=body,
                 assignee=claim_lane.ASSIGNEE if lane_on else "factory-mirror",
                 initial_status="blocked",
+                card_id=c,
             )
             if tid:
-                existing_tasks[c] = {"id": tid, "status": "blocked", "title": c}
+                existing_tasks[c] = {"id": tid, "status": "blocked", "title": title, "body": body}
                 if lane_state is not None:
                     # created blocked by the factory: a factory hold, released below if queued
                     lane_state.update(c, tid=tid, factory_hold="factory: new card")

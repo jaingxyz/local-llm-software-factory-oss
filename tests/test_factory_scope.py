@@ -454,6 +454,23 @@ def test_sandbox_log_grouping_and_alerts():
     assert scope.is_alert("tool=Bash input={}") and scope.is_alert("launch-refused cwd-outside-worktree")
 
 
+def test_sandbox_log_folds_per_app_container_probes_into_one_line():
+    """Hermes' start-up cwd scan stats ~/Library/Containers/<app>/Data for every running app."""
+    lines = [f"Sandbox: python3.14(7) deny(1) file-read-metadata /h/Library/Containers/com.app{i}/Data"
+             for i in range(115)]
+    lines += ["Sandbox: python3.14(7) deny(1) file-read-metadata /h/Library/Group Containers/g.one/x",
+              "Sandbox: python3.14(7) deny(1) file-read-metadata /h/code/other-repo"]
+    d = scope.parse_sandbox_log("\n".join(lines))
+    assert d[0].startswith("sandbox proc=python3.14 op=file-read target=/h/Library/Containers/* (115 paths")
+    assert d[1:] == ["sandbox proc=python3.14 op=file-read target=/h/Library/Group Containers/g.one/x",
+                     "sandbox proc=python3.14 op=file-read target=/h/code/other-repo"]
+
+
+def test_card_report_says_read_denials_are_not_proof_of_model_action(env, tmp_path):
+    rp = scope.record_denials(_spec(env), ["sandbox proc=python3.14 op=file-read target=/h/x"], out=io.StringIO())
+    assert "HERMES TOOLCALLS" in Path(rp).read_text()
+
+
 def test_job_log_lines_capped_report_complete(env, tmp_path):
     out = io.StringIO()
     many = [f"tool=Bash input={i}" for i in range(scope.MAX_LOG_LINES + 5)]
@@ -705,7 +722,8 @@ def test_job_runs_no_worktree_code_unsandboxed():
     assert 'scoped_step docs env PYTHONDONTWRITEBYTECODE=1 "$PY" -m factory.docs.cli check' in body
     assert "Bash($PY -m pytest:*)" not in body and "Bash($TESTCMD:*)" in body
     assert "--step review-tests" in body
-    assert body.count("claude -p \"$PROMPT\" --setting-sources user --strict-mcp-config") == 2
+    # token-file-first (#274): preferred path + fallback, for both auth orders (4 sites).
+    assert body.count("claude -p \"$PROMPT\" --setting-sources user --strict-mcp-config") == 4
     assert "$PY -c 'import json" not in body  # json parsing uses -I
 
 

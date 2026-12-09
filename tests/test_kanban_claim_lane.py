@@ -70,7 +70,7 @@ def test_begin_claims_registers_pid_and_heartbeats(env):
     t = fake.tasks[tid]
     assert t["status"] == "running" and t["worker_pid"] == 4321
     assert fake.runs[tid][-1]["ttl"] >= 3600 and fake.runs[tid][-1]["heartbeats"] == 1
-    assert "r1 engine=claude" in t["body"]  # engine + round visible on the In Progress card
+    assert "Building on Claude round 1." in t["body"]  # engine + round visible on the In Progress card
     assert state.get("factory-61-x")["round"] == 1
     _no_direct_running(fake)
 

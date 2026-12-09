@@ -414,7 +414,7 @@ def test_job_health_hook_runs_in_bash(tmp_path):
     line = next(l for l in JOB_SH.read_text().splitlines() if l.startswith("selftune_health(){"))
     status = tmp_path / "S.status"
     status.write_text("failed engine=strands rc=137\n")
-    script = (f'PY={sys.executable}; WT={wt}; R={REPO}; card=c; engine=strands; round=3; erc=137; '
+    script = (f'PY={sys.executable}; WT={wt}; R={wt}; card=c; engine=strands; round=3; erc=137; '
               f'S={tmp_path / "S"}; cd {REPO}\n{line}\nselftune_health; echo "rc=$?"')
     env = dict(os.environ, PYTHONDONTWRITEBYTECODE="1", PYTHONPATH=str(REPO))
     r = subprocess.run(["bash", "-c", script], capture_output=True, text=True, timeout=120, env=env)

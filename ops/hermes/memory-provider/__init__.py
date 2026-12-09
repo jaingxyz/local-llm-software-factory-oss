@@ -286,6 +286,24 @@ def _format_entry(entry: Dict[str, Any]) -> str:
     return f"- [{label}] {content}" if label else f"- {content}"
 
 
+
+DASHBOARD_PORT_ENV = "HERMES_DASHBOARD_PORT"
+DEFAULT_DASHBOARD_PORT = "9120"
+
+
+def dashboard_port() -> str:
+    """Stand-alone dashboard port (default 9120). 9119 is the Hermes web app, not this."""
+    return (os.environ.get(DASHBOARD_PORT_ENV) or "").strip() or DEFAULT_DASHBOARD_PORT
+
+
+def dashboard_url(path: str = "") -> str:
+    """URL on the stand-alone dashboard, e.g. dashboard_url('/garvis-memory')."""
+    if path and not path.startswith("/"):
+        path = "/" + path
+    return f"http://127.0.0.1:{dashboard_port()}{path}"
+
+
+
 class GarvisMemoryProvider(HermesMemoryProvider):
     """Hermes MemoryProvider backed by the factory KB core."""
 
@@ -514,7 +532,7 @@ class GarvisMemoryProvider(HermesMemoryProvider):
              "default": activity_log_path(self._hermes_home)},
             {"key": "dashboard", "label": "Dashboard page",
              "description": "Read-only garvis memory page", "default": "/garvis-memory",
-             "url": "http://127.0.0.1:9119/garvis-memory"},
+             "url": dashboard_url("/garvis-memory")},
         ]
 
     def save_config(self, values: Dict[str, Any], hermes_home: str) -> None:

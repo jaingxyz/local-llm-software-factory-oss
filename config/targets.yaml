@@ -1,0 +1,23 @@
+# Target repos the factory may build cards for (design: docs/design/multi-repo-factory.md).
+# Resolve a card's `Repo:` value with: python -m factory.targets resolve <value>
+# The default target keeps the flat worktree layout ~/code/factory-wt/<card>;
+# other targets use ~/code/factory-wt/<target>/<card>.
+# ops/hermes/factory-job.sh resolves a card's Repo: line against this file.
+default: local-llm-software-factory
+worktree_root: ~/code/factory-wt
+targets:
+  local-llm-software-factory:
+    path: ~/code/local-llm-software-factory
+    gh: jaingxyz/local-llm-software-factory
+    base: main
+    test_command: pytest -q tests
+  plumerize:
+    path: ~/code/plumerize
+    gh: jaingxyz/plumerize
+    base: main
+    # setup_command runs OUTSIDE the sandbox, in the card worktree, before the engine (so the builder can run tests) and again (forced) right before the sandboxed
+    # test step (the job's test step has no network and cannot read ~/.npm, so `npm ci` fails there).
+    setup_command: npm ci --ignore-scripts --no-audit --no-fund
+    # Inside the sandbox, skip `npm ci` when dependencies are already installed (setup_command above).
+    # A fresh worktree (merge gate) has no node_modules, so it still runs `npm ci` unsandboxed.
+    test_command: '{ [ -f node_modules/vitest/package.json ] || npm ci --ignore-scripts --no-audit --no-fund; } && node_modules/.bin/vitest run'

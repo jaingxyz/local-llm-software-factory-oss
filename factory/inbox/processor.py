@@ -125,20 +125,39 @@ def apply_decision(
     tasks_dir: str,
     inbox_dir: str,
     board: Any = None,
+    replaces: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Apply a validated decision. Idempotent: re-applying gives the same queue and holds.
+
+    ``replaces`` (used by the Hermes timeout split, never by an inbox file) names a parent
+    card that is being held and replaced by the released sub-cards. The sub-cards then take
+    the parent's place in the queue: at the parent's old slot, or else right before the first
+    card that waits on the parent, and those waiting cards are re-pointed to run after the
+    last sub-card. Without it the sub-cards land at the end of the queue behind cards that
+    wait on the held parent, and the factory goes idle.
 
     The queue is saved first, then holds are written/moved. If a hold step fails after
     something has already changed, PartiallyApplied lists what was done.
     """
     queue = load_queue(inbox_dir)
+    parent_slot: Optional[int] = None
+    if replaces:
+        # The parent's slot, or (on a re-apply, when the parent is already gone) the slot of the
+        # first sub-card already queued, so applying the same split twice gives the same queue.
+        names = [replaces] + list(d.release)
+        found = next((i for i, e in enumerate(queue) if e["card"] in names), None)
+        if found is not None:
+            # slot among the entries that survive the hold/release filtering below
+            gone = set(d.hold) | set(d.release)
+            parent_slot = sum(1 for e in queue[:found] if e["card"] not in gone)
     if d.hold:
         queue = [e for e in queue if e["card"] not in d.hold]
     if d.release:
         queue = [e for e in queue if e["card"] not in d.release]
         prev: Optional[str] = None
+        new_entries: List[Dict[str, Any]] = []
         for card in d.release:
-            queue.append({
+            new_entries.append({
                 "card": card,
                 "after": prev if d.order == "sequential" else None,
                 "order": d.order,
@@ -147,6 +166,15 @@ def apply_decision(
                 "ts": time.strftime("%F %T"),
             })
             prev = card
+        if replaces:
+            slot = parent_slot
+            if slot is None:
+                slot = next((i for i, e in enumerate(queue) if e.get("after") == replaces), len(queue))
+            tail = d.release[-1]
+            queue = [dict(e, after=tail) if e.get("after") == replaces else e for e in queue]
+            queue = queue[:slot] + new_entries + queue[slot:]
+        else:
+            queue.extend(new_entries)
     if d.priority:
         by_card = {e["card"]: e for e in queue}
         head = [by_card.get(c) or {"card": c, "after": None, "order": "listed", "rebase_to": "main",

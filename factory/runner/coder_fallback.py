@@ -63,7 +63,10 @@ that factory-job.sh never started because preflight_headroom stayed insufficient
 after its bounded wait (status "aborted preflight-headroom") takes the OOM path
 above (same target walk and guards); its rows carry headroom=true.
 
-factory-91 (flag memory_degrade, default on; docs/oom-guard.md): the two paths above are replaced.
+factory-91 (flag memory_degrade, default on; docs/oom-guard.md): the two paths above are replaced,
+except that two ``aborted oom-resumable`` rounds in a row on a card take the OOM path above
+again (the next round goes to claude, when a usable cloud target exists) instead of burning
+a third local round.
 A local OOM, a low-headroom abort or an ``aborted oom-resumable`` round is resumable: no cloud
 coder is queued (skip, reason "resumable"); factory/runner/memory_degrade.py continues the card
 on the same local engine or pauses the factory until memory headroom returns.
@@ -165,6 +168,40 @@ def _degrade_on() -> bool:
         return False
 
 
+OOM_STREAK_LIMIT = 2  # consecutive local oom-resumable rounds before the card leaves the local engine
+
+
+def oom_resumable_streak(jobs_dir: str, card: str, rnd: int) -> int:
+    """Count consecutive rounds ending at ``rnd`` whose status is ``aborted oom-resumable``.
+
+    The count is per card, not per engine: host memory is shared, so two local engines
+    that both stop for memory still count as one streak.
+    """
+    n = 0
+    while rnd >= 1:
+        try:
+            with open(os.path.join(jobs_dir, f"{card}.r{rnd}.status"), encoding="utf-8", errors="ignore") as f:
+                st = f.read().strip().lower()
+        except OSError:
+            break
+        if not st.startswith(OOM_RESUMABLE_STATUS):
+            break
+        n += 1
+        rnd -= 1
+    return n
+
+
+def pressure_critical(jobs_dir: Optional[str]) -> bool:
+    """True while factory/memory_pressure.py's last tick saw critical host memory pressure."""
+    if not jobs_dir:
+        return False
+    try:
+        from factory import memory_pressure
+        return memory_pressure.critical(jobs_dir)
+    except Exception:  # noqa: BLE001 - a broken detector never changes routing
+        return False
+
+
 def headroom_round(status: str, engine: str) -> bool:
     """True if a local coder round was not started for lack of memory/context headroom (43e)."""
     return oom_health.is_local(engine) and (status or "").strip().lower().startswith(HEADROOM_STATUS)
@@ -252,6 +289,15 @@ def _pick_oom_target(d: "FallbackDecision", tasks_dir: Optional[str], worktree: 
         d.skipped.append(f"{e}: {why}")
         e = auto_recovery.next_fallback_coder(e, flags_path)
     return None, ""
+
+
+def can_escape_oom_to_cloud(card: str, from_engine: str, tasks_dir: Optional[str],
+                            worktree: Optional[str] = None, health_dir: Optional[str] = None,
+                            flags_path: Optional[str] = None) -> bool:
+    """True if the OOM fallback chain can leave this local engine for a usable target."""
+    d = FallbackDecision(action="skip", card=card, prev_round=0, from_engine=from_engine, oom=True)
+    target, _ = _pick_oom_target(d, tasks_dir, worktree, health_dir, flags_path)
+    return bool(target)
 
 
 def _round_cap(card: str, tasks_dir: Optional[str]) -> int:
@@ -429,7 +475,18 @@ def decide(
     d.oom = oom_round(jobs_dir, card, round, engine)
     d.headroom = not d.oom and headroom_round(status, engine)
     resumable = oom_health.is_local(engine) and (status or "").strip().lower().startswith(OOM_RESUMABLE_STATUS)
-    if (d.oom or d.headroom or resumable) and oom_health.is_local(engine) and _degrade_on():
+    # Repeated memory aborts on the same card (host memory, any local engine): more local rounds
+    # just loop, so after OOM_STREAK_LIMIT in a row the card walks the fallback chain off the
+    # local server (claude) for the next round, when a usable cloud target exists. Caps are
+    # unchanged; one-off OOMs stay local.
+    # While the memory-pressure detector reports critical (factory/memory_pressure.py), one memory
+    # stop is already enough: the host will not recover by itself between rounds.
+    streak_escape = (resumable and oom_health.is_local(engine) and _degrade_on()
+                     and (oom_resumable_streak(jobs_dir, card, round) >= OOM_STREAK_LIMIT
+                          or pressure_critical(jobs_dir)))
+    if streak_escape:
+        d.oom = True
+    if (d.oom or d.headroom or resumable) and not streak_escape and oom_health.is_local(engine) and _degrade_on():
         # factory-91 (docs/oom-guard.md): a local OOM / low headroom is resumable with a smaller
         # context; memory_degrade continues the card locally (or pauses the factory). Never a cloud
         # coder only because of memory.
@@ -460,7 +517,7 @@ def decide(
     if not d.failure:
         d.reason = f"round did not fail (status={status!r})"
         return d
-    if d.oom and not d.failure.endswith("(oom)"):
+    if d.oom and not re.search(r"\boom\b", d.failure, re.I):
         d.failure = re.sub(r" \(quota\)$", "", d.failure) + " (oom)"  # 43b: oom wins over quota
     if not d.headroom and d.failure.startswith("failed") and not engine_phase_ran(jobs_dir, card, round):
         d.reason = f"{d.failure} before the engine phase (infrastructure abort, not a coder failure)"
@@ -469,8 +526,11 @@ def decide(
     # reviews the partial work and the card is split into smaller sub-cards queued on
     # hermes. This check is before the declared-fallback / "no agy fallback" returns
     # so a plain `Engine: hermes` card still splits. Rollback: hermes_timeout_split: off.
+    # A card that is already a timeout-split child does not split again: fall through
+    # to the declared Engine-line fallback (Claude) instead of inventing grandchildren.
     from factory.runner.timeout_split import should_split as _hermes_timeout_split
-    if _hermes_timeout_split(engine, d.failure, flags_path):
+    from factory.runner.timeout_split import is_split_child as _is_timeout_split_child
+    if _hermes_timeout_split(engine, d.failure, flags_path) and not _is_timeout_split_child(card, tasks_dir):
         d.action, d.to_engine = "timeout-split", ""
         d.reason = (f"{engine} {d.failure} -> Claude reviews partial work and splits "
                     "into sub-cards queued on hermes (hermes_timeout_split)")
@@ -721,6 +781,7 @@ def apply(d: FallbackDecision, jobs_dir: str, scripts_dir: str,
     needs-action writes it, so later ticks/jobs report the same round only once.
     """
     rep_runner = report_runner or runner
+    split_continuation = False
     if d.action == "timeout-split":
         from factory.runner import timeout_split
         inbox_dir = os.path.join(os.path.dirname(os.path.abspath(jobs_dir)), "inbox") if jobs_dir else None
@@ -737,7 +798,17 @@ def apply(d: FallbackDecision, jobs_dir: str, scripts_dir: str,
                     f"queued on hermes; parent held (review: {result.proposal_path or 'n/a'})",
                     rep_runner)
             return True
-        d.action, d.reason = "needs-action", result.reason
+        if result.continuation:
+            # Refused split within the cap: one continuation round of the parent itself on
+            # hermes (Claude reviews), from the saved WIP (the parent's Base: line).
+            d.action, d.to_engine, d.reason = "queue", "hermes", result.reason
+            split_continuation = True
+        elif result.already_refused:
+            # Same round, same inputs: do not re-hold or rewrite .failed after a released hold.
+            d.action, d.reason = "blocked", result.reason
+            return False
+        else:
+            d.action, d.reason = "needs-action", result.reason
     if d.action == "queue":
         if queue(d, jobs_dir, scripts_dir, runner=runner):
             _failed_marker(d.card, tasks_dir, None)
@@ -746,6 +817,10 @@ def apply(d: FallbackDecision, jobs_dir: str, scripts_dir: str,
             _report(d.card, "queued", f"r{d.next_round} via {via} coder {d.to_engine} ({d.reason}); reviewer stays claude", rep_runner)
             return True
         d.action, d.reason = "needs-action", f"{d.to_engine} fallback cron create failed for r{d.next_round}"
+        if split_continuation and tasks_dir:
+            # The continuation never got queued: drop the refusal record so a later tick retries.
+            from factory.runner import timeout_split
+            timeout_split.clear_refusal(tasks_dir, d.card, d.prev_round)
     if d.action == "needs-action":
         log_fallback(d, "needs-action", state_dir)
         _failed_marker(d.card, tasks_dir, f"{d.to_engine or 'coder'} fallback r{d.next_round}: {d.reason}")

@@ -19,13 +19,20 @@ WIP_RE = re.compile(r"^wip/timeout-split/[A-Za-z0-9._-]+-r\d+$")
 
 def parse_base(text: str) -> Optional[str]:
     """Return main or a WIP branch from the first Base: token, else None."""
-    m = BASE_RE.search(text or "")
-    if not m:
-        return None
-    val = m.group(1).rstrip(".")
-    if val == "main" or WIP_RE.fullmatch(val):
-        return val
-    return None
+    # A split child copies its parent's header (target-repo cards say "Base: main.") and
+    # then carries its own "Base: wip/timeout-split/..." line, so a WIP base anywhere wins.
+    # Only the header (before the first "## " section) is searched for the WIP base, so a
+    # review quoted in the body cannot redirect a child; no header match falls back to the whole text.
+    text = text or ""
+    head = re.split(r"^## ", text, maxsplit=1, flags=re.M)[0]
+    first: Optional[str] = None
+    for m in BASE_RE.finditer(head if BASE_RE.search(head) else text):
+        val = m.group(1).rstrip(".")
+        if WIP_RE.fullmatch(val):
+            return val
+        if first is None:
+            first = val if val == "main" else ""
+    return first or None
 
 
 def _origin_has_branch(repo: str, branch: str) -> bool:

@@ -105,6 +105,24 @@ def isolate_factory_state(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> No
     for _v in ("FACTORY_TOKEN_PROXY_URL", "FACTORY_CARD", "FACTORY_ROUND"):
         monkeypatch.delenv(_v, raising=False)
 
+    # factory-193: a timeout split with no worktree argument resolves the card's worktree
+    # from config/targets.yaml; tests resolve under tmp, never the host's worktree root.
+    # Outside tmp_path itself: some tests use tmp_path as a git repo or scan it for leaks.
+    _targets_dir = Path(tmp_path).with_name(Path(tmp_path).name + "-targets")
+    _targets_dir.mkdir(parents=True, exist_ok=True)
+    _targets_cfg = _targets_dir / "timeout-split-targets.yaml"
+    _targets_cfg.write_text(
+        "default: local-llm-software-factory\n"
+        f"worktree_root: {tmp_path / 'no-factory-wt'}\n"
+        "targets:\n"
+        "  local-llm-software-factory:\n"
+        "    path: /nonexistent/factory\n"
+        "    gh: example/local-llm-software-factory\n"
+        "    test_command: pytest -q tests\n"
+    )
+    import factory.runner.timeout_split
+    monkeypatch.setattr(factory.runner.timeout_split, "TARGETS_CONFIG", str(_targets_cfg))
+
     # Langfuse spool & network stubs
     import factory.s0.langfuse_scores
     monkeypatch.setattr(factory.s0.langfuse_scores, "SPOOL", str(test_spool_path))
@@ -188,3 +206,24 @@ def baseline_flags_off(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     monkeypatch.setattr(factory.breaker.flags, "_CONFIG_PATH", str(cfg))
     monkeypatch.setattr(factory.model.registry, "FLAGS_PATH", str(cfg))
     return cfg
+
+
+@pytest.fixture(autouse=True)
+def _stall_lock_dirs_isolated(tmp_path_factory, monkeypatch):
+    """Stall checks read the orchestrator tick lock; keep tests off the host's real lock."""
+    d = tmp_path_factory.mktemp("orch-lock") / "factory-kanban-orchestrator.lock.d"
+    monkeypatch.setenv("FACTORY_ORCH_LOCK_DIRS", str(d))
+
+
+@pytest.fixture(autouse=True)
+def _stall_no_live_github(monkeypatch):
+    """Stall checks may ask GitHub whether a card's PR merged; unit tests never call gh."""
+    import factory.merge_aware as _ma
+    real = _ma.pr_merged_on_github
+
+    def guarded(card, repo_dir, jobs_dir, now=None, runner=None, use_cache=True):
+        if runner is None:
+            return None
+        return real(card, repo_dir, jobs_dir, now=now, runner=runner, use_cache=use_cache)
+
+    monkeypatch.setattr(_ma, "pr_merged_on_github", guarded)

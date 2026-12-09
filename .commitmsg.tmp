@@ -1,0 +1,15 @@
+Review merge gate: fall back to the factory repo when run from the installed copy
+
+The installed gate lives in ~/.hermes/bin, so ../.. resolves to $HOME and the
+target resolver could not find factory/targets.py or config/targets.yaml there.
+Use the factory checkout unless ../.. really is a checkout, matching what
+factory-merge-pr.sh already does. Skip the origin/main merge-commit fallback for
+target cards (their merge commit is never on the factory repo main branch).
+
+Tests: add an installed-copy test without the FACTORY_TARGETS_CONFIG override,
+assert the factory-slug Repo: card makes no --repo gh calls, drop a stray ""
+at the top of the test file.
+
+Plan update: none — the Current plan line for this change was added earlier on this branch.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>

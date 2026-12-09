@@ -14,7 +14,7 @@ from factory.runner import skill_packs as sp
 REPO = Path(__file__).resolve().parents[1]
 FIX = REPO / "tests" / "fixtures" / "factory-skills"
 NOHOME = Path("/nonexistent-home")
-ENV = {"HOME": str(NOHOME), "FACTORY_SKILLS_DIR": str(FIX)}
+ENV = {"HOME": str(NOHOME), "FACTORY_SKILLS_DIR": str(FIX), "FACTORY_SKILL_FULL_SET": "off"}  # path picks apply in chooser mode
 
 # Representative card text (the wording of the card that asked for this feature).
 CARD = (
@@ -215,7 +215,7 @@ def test_cli_fix_round_uses_previous_round_diff(tmp_path, repo):
     task = tmp_path / "c1.md"
     task.write_text(NO_PATHS)
     env = {**os.environ, "HOME": str(tmp_path / "h"), "PYTHONPATH": str(REPO), "FACTORY_SKILLS_DIR": str(FIX),
-           "FACTORY_SKILL_PACKS_CHOOSER": "rules"}
+           "FACTORY_SKILL_PACKS_CHOOSER": "rules", "FACTORY_SKILL_FULL_SET": "off"}
     out = subprocess.run([sys.executable, "-m", "factory.runner.skill_packs", "builder", "--card", "c1", "--round", "2",
                           "--task-file", str(task), "--jobs-dir", str(jobs), "--repo", str(REPO),
                           "--worktree", str(r), "--base", base], capture_output=True, text=True, env=env, cwd=str(REPO))

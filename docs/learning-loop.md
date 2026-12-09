@@ -110,6 +110,59 @@ Valid values for `status`:
 
 **Opt-out.** `lesson_auto_approve: on|off` in `config/factory-flags.yaml` (default `on`) turns the auto rules off without touching `learning_loop`. With `off`, or with the key missing, `record-outcome` still aggregates, backs up and rewrites `lessons.json`, but statuses change only by hand and nothing is written to the audit log. With `learning_loop` off, every hook stays a no-op whatever this sub-setting says.
 
+### 4. Two-level lessons: per target repo and global (`lesson_levels`)
+
+`lesson_levels: on|off` is a sub-setting of `learning_loop` (approved by the maintainer, 5 Dec 2026). A missing key reads as `off`, and it does nothing while `learning_loop` is off. With it off, everything above is unchanged: global theme lessons only, under `## Lessons from past cards`. Rollback is to set the key to `off`. The code is `factory/learn/lesson_levels.py` and the settings are in `config/lesson-levels.yaml`. This is the same lesson system, not a second one. It does not touch KB recall (`factory_kb_recall`), the memory provider, or card memory.
+
+**Two stores.**
+
+| Level | File | Holds |
+|---|---|---|
+| `global` | `state/learn/lessons.json` (the same file as above) | General ways of working that carry across every project. The existing theme lessons stay here. |
+| `project` | `state/learn/projects/<target-id>/lessons.json` | Lessons that only make sense for one target repo: its paths, files, test command, layout, or review nits specific to it. |
+
+The target id is the card's first `Repo:` line resolved by `factory/targets.py` against `config/targets.yaml` (or `FACTORY_TARGETS_CONFIG`). The factory repo is a normal target. A card with no `Repo:` line, or no task file, uses the default target. A repo that is not listed still gets a target id: the repo name from its `Repo:` line (`owner/name` -> `name`), so its project lessons go to `state/learn/projects/<repo-name>/lessons.json` with no extra setup. Two unlisted repos with the same name under different owners share that store. A `Repo:` that names a listed target under a different owner gets no target id (global only). Note that `factory-job.sh` itself still refuses to build a card whose repo is not listed in `config/targets.yaml`.
+
+Each lesson has `id` (`lg-…` or `lp-…`, a short hash), `text` (one line, at most `max_text_chars`), `level`, `target` (project only), `source_kind` (`review`, `abort`, `fix_note`, `human_note`), `source` and `sources` (card id plus round, such as `factory-12 r2`; never a host path), `evidence` (`count` = sources, `source_cards`), `status` (`proposed|approved|rejected|retired`), `created`, `updated`, `last_used`, and `cause` for abort lessons.
+
+**Capture.** It runs at every round end (`learn capture-lessons` from `fin()`) and again in `record-outcome`, before the global aggregation. It scans the card's job files, so a repeat run adds nothing new. Its sources are:
+
+- **Review findings.** BLOCKING and MAJOR findings of a review whose verdict is CHANGES_REQUESTED, parsed by the existing `history.extract_blocker_findings()`. It reads the review's markdown finding formats: `1. **BLOCKING:** text`, `1. **BLOCKING \`path:line\`** - text`, `1. **MAJOR** \`path:line\` – text`, and a heading-only finding whose text is in the next `- **Problem:**` bullet. Lines inside a prior-round recap section (`### Prior-round findings`, `## Prior findings (round 1)`, `**Round-1 findings:**`) and findings whose bold label ends in a status word (`**MAJOR, empty leak test – fixed.**`) are skipped. MINOR findings are skipped. A finding that matches one of the known blocker themes is already counted by the global theme lesson, so it is not added again.
+- **Aborted or failed rounds**, from `<card>.rN.status`. The cause is one of `oom` (`aborted oom-resumable`, `aborted preflight-headroom`), `stall` (`aborted stalled`, `aborted watchdog-timeout`), `empty_round` (`failed empty round`), or `test_failure` (`done … tests=N` with N not 0). Each cause has one fixed global lesson line.
+- **Notes.** Only lines that begin with `lesson:` (stored as `human_note`) or `Fix/rule:` (stored as `fix_note`) count. They are read from the card's task file, from reports in `handoffs/reports/` whose file name contains the card id, and from processed inbox decision files (`handoffs/inbox/processed/`) whose `note:` names the card or that release, hold or prioritise it. Other free text is ignored. The operator `lessons-learned.md` skill file is not read.
+
+New lessons start `proposed`. When a capture source contains text that looks like a secret (token or key assignments, bearer tokens, `ghp_`/`sk-` style keys, private-key headers, long hex strings) or a host path (`/Users/`, `~/`, `.hermes`, `.env`), the whole line is dropped. A class-P card captures nothing.
+
+**Level.** A lesson is `project` when the card has a target and the text names a repo path, file or test tool (for example `factory/learn/advisor.py`, `conftest`, `pytest`, `npm`). Otherwise it is `global`, so the classifier picks global when it is unsure. Abort-cause lessons are always global.
+
+**Merge.** A new lesson merges into an existing lesson at the same level and target when they have the same theme or cause, or when their word sets overlap by at least 60% (Jaccard). The sources are combined, the shorter text is kept, and `updated` is set. The same note read again in a later round is not counted as new evidence. Similar lessons already in a store are merged the same way: approved beats proposed, and the merged id is kept in `merged_ids`. Rejected lessons are never merged or revived.
+
+**Prune.** A `proposed` or `approved` lesson is retired when it has had no use (`last_used`) and no new evidence (`updated`) for `stale_days` (default 60). A lesson from before two-level lessons, which has no timestamp, is stamped on the first run so that its window starts then. Merges and retirements go to `lesson-status.log` next to the store. The project store also gets the factory-110 auto-approve and auto-retire rules in `record-outcome` when `lesson_auto_approve` is on. The global store gets them from `aggregate_lessons` as before.
+
+**Injection.** `advise` replaces the global-only list with approved lessons only. The target's project lessons come first, then the global ones. Each group is ranked by relevance (words shared with the card text), then evidence, then recency. The lessons go under these headers:
+
+```
+## Lessons for <target-id>
+- …
+
+## General lessons
+- …
+```
+
+The added text is capped at `token_budget` tokens (default 600; this is separate from the 800-token KB-recall budget) and at most `max_lessons` lessons (default 8). Tokens are estimated as max(words × 1.3, chars / 4), the same heuristic as KB recall. A lesson that would push the block over the budget is skipped. Each injected lesson gets `last_used` set. The round writes `<jobs>/<card>.rN.lessons.json`:
+
+```json
+{"kind": "factory-lessons", "card": "factory-12", "round": 2, "mode": "two-level", "target": "local-llm-software-factory",
+ "ts": "2026-12-06T20:00:00+00:00", "budget_tokens": 600, "token_count": 143,
+ "lessons": [{"id": "lp-3f0c1a9b2e", "level": "project", "tokens": 18}, {"id": "lesson-syntax-error", "level": "global", "tokens": 14}]}
+```
+
+The `advice` row in `decisions.jsonl` keeps `lessons` and `lesson_ids`, and adds `lesson_mode`, `target`, `lesson_levels` (id → level) and `lesson_tokens`. KB-recall text is never injected here.
+
+**Settings** (`config/lesson-levels.yaml`; a bad or out-of-range value uses the default): `token_budget` 600 (50–4000), `stale_days` 60 (1–3650), `max_lessons` 8 (1–20), `max_text_chars` 160 (40–400).
+
+The metrics page shows lessons added, lessons used, and the repeat-mistake rate. See "Factory lessons" in `docs/factory-metrics-dashboard.md`.
+
 ## `factory-job.sh` Integration
 
 **Status: runner wire done (factory-53a).** `ops/hermes/factory-job.sh` calls the hooks itself. Deploy with `ops/install.sh`; never hand-edit the copy under `~/.hermes`.
@@ -118,7 +171,7 @@ The helpers are the two lines in `factory-job.sh` that run from `LEARN_SD=` to t
 
 ```bash
 learn <phase> [...]   # = $PY -m factory.runner.hooks <phase> --card "$card" --round "$round" \
-                      #     --flags-path "$WT/config/factory-flags.yaml" --jobs-dir "$J" --tasks-dir "$T" \
+                      #     --flags-path "$R/config/factory-flags.yaml" --jobs-dir "$J" --tasks-dir "$T" \
                       #     --state-dir "${FACTORY_LEARN_STATE_DIR:-$R/state/learn}" [...] || true
 ```
 
@@ -130,6 +183,7 @@ All cards share one learn dir, the main checkout's `state/learn`, which the deci
 | Same point | `learn_lessons` (`advise`) | Logs `LEARN ADVISE engine=… expected_rounds=… fallback=… lessons=N (advisory; routing unchanged)`. The approved lessons (`prompt_addition`, at most 8) are **appended** to the coder prompt under `## Lessons from past cards`, after the previous review. The recommended engine is logged only and `$engine` is never changed. |
 | Before the review | `learn_memory` | The card memory is **prepended** to the reviewer `PROMPT`. Its `Reviewers: … confirm whether it is fixed` line asks the reviewer to settle each open finding. |
 | After the review PR comment, when `$PRURL` is set | `learn card-memory --pr-url "$PRURL" --post-pr` | Posts the open/fixed findings checklist as a PR comment. |
+| `fin()` (every exit path), every round end | `learn capture-lessons` | With `lesson_levels` on, captures this card's review findings, aborted or failed round causes, and `lesson:` / `Fix/rule:` notes into the global or target store (see "Two-level lessons"). Otherwise it prints nothing and changes nothing. |
 | `fin()` (every exit path), at most once per round | `learn_record` (`record-outcome`) | Re-parses history and rewrites `lessons.json`. It runs only when the round ended terminally: APPROVE with green tests and guest suite (`LEARN_OUTCOME=approved`), or stuck/needs-action with no automatic next round (round cap reached, no more rounds, approved but guest suite blocked, `aborted stalled`, `aborted watchdog-timeout`). Holds (Claude review retry, Claude quota) are not terminal and are not recorded. New lessons start `proposed`. With `lesson_auto_approve: on`, this run also applies the auto-approve / auto-retire rules, writes `lesson-status.log` and backs up `lessons.json` (see above). |
 
 Postflight (`hooks postflight`) still refreshes the card-memory cache and writes the L0 outcome row as before.
@@ -149,6 +203,11 @@ When `learning_loop: false` (or `off`), `advise`, `record-outcome`, and `card-me
 The sub-setting `lesson_auto_approve` (factory-110) gates only the automatic lesson status rules:
 ```yaml
 lesson_auto_approve: on   # off|on; a missing key reads as off; no effect when learning_loop is off
+```
+
+The sub-setting `lesson_levels` (factory-172) turns on two-level lessons (see "Two-level lessons" above):
+```yaml
+lesson_levels: on   # off|on; a missing key reads as off; no effect when learning_loop is off; rollback = off
 ```
 
 ## L1a: Skills Auto-Promotion (factory-48a)

@@ -1168,9 +1168,15 @@ pbpaste | tr -d '[:space:]' > ~/.hermes/secrets/claude-token    # or paste with 
 chmod 600 ~/.hermes/secrets/claude-token
 ```
 
-When the native keychain run fails with an auth error, `ops/hermes/factory-job.sh` retries the review with
-`CLAUDE_CODE_OAUTH_TOKEN` read from `$HOME/.hermes/secrets/claude-token`. That route is recorded as
-`review_route=hermes-cron-claude-tokenfile-fallback`. Both routes count as Claude for the merge gate.
+By default, `ops/hermes/factory-job.sh` tries the native keychain login first. When that fails with an auth
+error, it retries with `CLAUDE_CODE_OAUTH_TOKEN` read from `$HOME/.hermes/secrets/claude-token`. That route
+is recorded as `review_route=hermes-cron-claude-tokenfile-fallback`. Both routes count as Claude for the merge
+gate. The same order applies to Claude build/fix rounds.
+
+To use the token file first (and native login only if the token-file call fails with an auth error), set
+`FACTORY_CLAUDE_AUTH=tokenfile` in `~/.hermes/config/factory-stall.env`. New rounds source that file. Unset the
+key, or restore the file's backup, to return to native-first. The token is never echoed, logged, or written
+elsewhere.
 
 ### 6.4 Antigravity (`agy`, optional)
 
@@ -1767,7 +1773,7 @@ them with the commands in section 6. `config/engines.yaml` does **not** list the
 | Name | What it is for | Where it lives | How to create |
 | :-- | :-- | :-- | :-- |
 | Claude Code login (optional) | Builder/reviewer engine (keychain route) | macOS login keychain | `claude` then `/login` in the GUI session (section 6.3), only once you choose claude (section 6.2) |
-| `claude-token` (optional) | Claude review fallback, passed as `CLAUDE_CODE_OAUTH_TOKEN` | `~/.hermes/secrets/claude-token` (mode 600) | `claude setup-token` (section 6.3) |
+| `claude-token` (optional) | Claude review/build token (`CLAUDE_CODE_OAUTH_TOKEN`); fallback by default, or first when `FACTORY_CLAUDE_AUTH=tokenfile` | `~/.hermes/secrets/claude-token` (mode 600) | `claude setup-token` (section 6.3) |
 | GitHub CLI login | PRs and merges | macOS login keychain | `gh auth login` in the GUI session (section 6.5) |
 | Antigravity login (optional) | `agy` engine | macOS login keychain | sign in from the GUI session (section 6.4), only once you choose agy (section 6.2) |
 | `LANGFUSE_PUBLIC_KEY`, `LANGFUSE_SECRET_KEY` | Local Langfuse tracing | `~/.hermes/secrets/langfuse.env` | `ops/setup/langfuse.sh` generates them |

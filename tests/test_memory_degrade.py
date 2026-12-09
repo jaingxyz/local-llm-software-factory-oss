@@ -521,3 +521,89 @@ def test_memory_view_shows_headroom_queue_and_events(tmp_path):
     assert v["headroom_mb"] == 4321 and v["in_flight"] == 1 and v["queued"] == 2 and v["paused"]
     assert v["counts"]["degrade"] == 2 and v["counts"]["refused"] == 1 and v["counts"]["pause"] == 1
     assert v["recent"][0]["kind"] == "pause"
+
+
+def test_two_oom_resumable_rounds_in_a_row_leave_the_local_engine(tmp_path, degrade_on):
+    st = "aborted oom-resumable engine=hermes rc=1"
+    log = "=== card=%s\nENGINE START engine=hermes\nSession error: APIError('The model ran out of memory during generation.')\nENGINE EXIT 1\n" % CARD
+    jobs = _jobs(tmp_path, log, st)
+    (tmp_path / "jobs" / f"{CARD}.r1.status").write_text(st)
+    assert coder_fallback.oom_resumable_streak(jobs, CARD, 1) == 1
+    d1 = coder_fallback.decide(CARD, 1, "hermes", st, jobs, _task(tmp_path), str(tmp_path / "s"), active_crons=set(),
+                               health_dir=str(tmp_path / "h"), state_dir=str(tmp_path / "learn"))
+    assert d1.action == "skip" and "resumable" in d1.reason
+    (tmp_path / "jobs" / f"{CARD}.r2.status").write_text(st)
+    (tmp_path / "jobs" / f"{CARD}.r2.log").write_text(log)
+    assert coder_fallback.oom_resumable_streak(jobs, CARD, 2) == 2
+    d2 = coder_fallback.decide(CARD, 2, "hermes", st, jobs, _task(tmp_path), str(tmp_path / "s"), active_crons=set(),
+                               health_dir=str(tmp_path / "h"), state_dir=str(tmp_path / "learn"))
+    assert d2.action == "queue" and d2.to_engine == "claude"
+    assert "no cloud fallback" not in d2.reason
+    assert d2.failure == "oom (resumable)"
+
+
+def test_round_oom_second_memory_stop_does_not_queue_or_pend_locally(tmp_path, store):
+    """Production order: round-oom runs before the current status is written. A second stop
+    must not queue hermes r+1 or pause with pending, even when headroom is short."""
+    wt = git_repo(tmp_path / "wt")
+    jobs = tmp_path / "jobs"
+    jobs.mkdir()
+    (jobs / f"{CARD}.r1.status").write_text("aborted oom-resumable engine=hermes rc=1\n")
+    queued = []
+    act = md.round_oom(CARD, 2, "hermes", str(wt), store, cfg(), tasks_dir=_task(tmp_path),
+                       jobs_dir=str(jobs), probe_fn=lambda: snap(900),
+                       queue=lambda *a, **k: queued.append(a) or True, report=lambda *a, **k: None)
+    assert act == "fallback" and queued == []
+    assert not store.load()["paused"] and not store.load()["pending"]
+    assert not (jobs / f"{CARD}.r3.note").exists()
+
+
+def test_round_oom_then_decide_queues_claude_for_the_next_round(tmp_path, store, degrade_on):
+    """The production order: round-oom, then the status write, then coder_fallback.decide."""
+    st = "aborted oom-resumable engine=hermes rc=1"
+    log = ("=== card=%s\nENGINE START engine=hermes\n"
+           "Session error: APIError('The model ran out of memory during generation.')\n"
+           "ENGINE EXIT 1\n") % CARD
+    wt = git_repo(tmp_path / "wt")
+    jobs = tmp_path / "jobs"
+    jobs.mkdir()
+    (jobs / f"{CARD}.r1.status").write_text(st + "\n")
+    (jobs / f"{CARD}.r1.log").write_text(log)
+    act = md.round_oom(CARD, 2, "hermes", str(wt), store, cfg(), tasks_dir=_task(tmp_path),
+                       jobs_dir=str(jobs), probe_fn=lambda: snap(900),
+                       queue=lambda *a, **k: pytest.fail("must not queue locally"),
+                       report=lambda *a, **k: None)
+    assert act == "fallback"
+    (jobs / f"{CARD}.r2.status").write_text(st + "\n")
+    (jobs / f"{CARD}.r2.log").write_text(log)
+    d = coder_fallback.decide(CARD, 2, "hermes", st, str(jobs), _task(tmp_path), str(tmp_path / "s"),
+                              active_crons=set(), health_dir=str(tmp_path / "h"),
+                              state_dir=str(tmp_path / "learn"))
+    assert d.action == "queue" and d.to_engine == "claude" and d.next_round == 3
+
+
+def test_round_oom_first_memory_stop_still_queues_locally(tmp_path, store):
+    wt = git_repo(tmp_path / "wt")
+    jobs = tmp_path / "jobs"
+    jobs.mkdir()
+    queued = []
+    act = md.round_oom(CARD, 1, "hermes", str(wt), store, cfg(), tasks_dir=_task(tmp_path),
+                       jobs_dir=str(jobs), probe_fn=lambda: snap(20000),
+                       queue=lambda item, **kw: queued.append(item) or True, report=lambda *a, **k: None)
+    assert act == "queued" and queued[0]["engine"] == "hermes" and queued[0]["round"] == 2
+
+
+def test_round_oom_keeps_local_path_when_no_cloud_target(tmp_path, store):
+    """A hermes-only allowlist has no cloud fallback, so a second stop must not stall."""
+    wt = git_repo(tmp_path / "wt")
+    jobs = tmp_path / "jobs"
+    jobs.mkdir()
+    (jobs / f"{CARD}.r1.status").write_text("aborted oom-resumable engine=hermes rc=1\n")
+    tasks = tmp_path / "tasks"
+    tasks.mkdir()
+    (tasks / f"{CARD}.md").write_text(f"# {CARD}\nData class: O. Engine allowlist: hermes. Round cap: 4.\n")
+    queued = []
+    act = md.round_oom(CARD, 2, "hermes", str(wt), store, cfg(), tasks_dir=str(tasks),
+                       jobs_dir=str(jobs), probe_fn=lambda: snap(20000),
+                       queue=lambda item, **kw: queued.append(item) or True, report=lambda *a, **k: None)
+    assert act == "queued" and queued[0]["engine"] == "hermes" and queued[0]["round"] == 3

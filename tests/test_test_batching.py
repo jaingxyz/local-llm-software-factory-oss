@@ -255,6 +255,11 @@ class TestJunkFiles:
     def test_normal_names(self, rel):
         assert tb.junk_reason(rel) is None
 
+    @pytest.mark.parametrize("rel", [".commit-msg.tmp", "COMMIT_MSG.tmp", ".merge-msg.txt",
+                                     "sub/COMMIT_MSG.tmp"])
+    def test_commit_message_scratch_files_are_junk(self, rel):
+        assert tb.junk_reason(rel) == "commit-message scratch file"
+
     def test_root_binary_without_extension_is_junk(self, tmp_path):
         (tmp_path / "blob").write_bytes(b"ustar\0\0\0data")
         (tmp_path / "notes").write_text("plain text\n")
@@ -500,7 +505,9 @@ class TestReviewerPrompt:
 class TestMergeGate:
     def test_merge_gate_still_runs_full_suite_on_merged_result(self):
         s = MERGE.read_text()
-        assert "test_batching" not in s and "TARGETS" not in s
+        # FACTORY_TARGETS_CONFIG is the target-repo config override shared with factory-job.sh (factory-156),
+        # not a batched test-target selection; the merge gate must still not batch its tests.
+        assert "test_batching" not in s and "TARGETS" not in s.replace("FACTORY_TARGETS_CONFIG", "")
         # pre-merge: origin/$B + PR head merged in a temp worktree, full `tests`, failure blocks merge
         pre = '( cd "$TW" && FACTORY_SKIP_LIVE=1 PYTHONDONTWRITEBYTECODE=1 $PY -m pytest -q -p no:cacheprovider tests ) > "$J/$card.merge-$ts.pretests.log"'
         assert pre in s

@@ -139,7 +139,8 @@ def test_scoped_home_is_private_outside_hermes_and_gets_only_the_profile_config(
     assert hh != hb.prepare_scoped_home(CARD, 2, home)
     assert not hh.startswith(home) and hh.startswith(os.path.realpath(env["root"]) + "/")
     assert stat.S_IMODE(os.stat(hh).st_mode) == 0o700
-    assert os.listdir(hh) == ["config.yaml"]
+    assert sorted(os.listdir(hh)) == ["cache", "config.yaml"]  # cache/ holds only the prune stamp
+    assert os.listdir(Path(hh) / "cache" / "scratch") == [".last_prune"]
     cfg = Path(hh) / "config.yaml"
     assert cfg.read_text() == Path(hb.config_path(home)).read_text()
     assert "api_key: local-no-auth" in cfg.read_text() and "default profile" not in cfg.read_text()
@@ -972,3 +973,40 @@ def test_scoped_boot_never_writes_installs_inside_and_connects_to_the_allowed_so
     assert _tree(installs / INSTALL_KEY / "generations" / "g1" / ".leases") == []
     if real_sandbox:
         assert {d: _tree(h / ".hermes" / d) for d in ("gateway", "profiles")} == before
+
+
+def test_scoped_home_scratch_prune_stamp_is_future_dated_so_hermes_skips_its_process_scan(env):
+    """Hermes prunes scratch when the stamp is older than an hour; that pass scans every process's cwd and
+    logs ~115 sandbox read denials (~/Library/Containers/*/Data) in the first second of a round."""
+    home = str(env["home"])
+    hb.install(home, out=io.StringIO())
+    hh = hb.prepare_scoped_home(CARD, 1, home)
+    stamp = Path(hh) / hb.SCRATCH_STAMP_REL
+    assert stamp.is_file() and stat.S_IMODE(stamp.parent.stat().st_mode) == 0o700
+    import time
+    assert time.time() - stamp.stat().st_mtime < 3600  # Hermes' own test for "pruned recently"
+    assert stamp.stat().st_mtime > time.time() + 86400  # and it stays true for a long round and its resumes
+    mtime = stamp.stat().st_mtime
+    assert hb.prepare_scoped_home(CARD, 1, home) == hh and stamp.stat().st_mtime >= mtime  # resume keeps it
+
+
+def test_tool_call_audit_counts_only_what_the_model_named(tmp_path):
+    import json
+    import sqlite3
+    wt = "$HOME/code/factory-wt/card-b"
+    db = tmp_path / "state.db"
+    con = sqlite3.connect(db)
+    con.execute("CREATE TABLE messages (id INTEGER PRIMARY KEY, tool_calls TEXT)")
+
+    def call(cmd, name="terminal"):
+        return json.dumps([{"function": {"name": name, "arguments": json.dumps({"command": cmd})}}])
+    rows = [call(f"cd {wt} && git status"), call(f"cd {wt}-other && ls"), call("ls ~/code/other-repo"),
+            call("find ~/Library/Containers -name x"), call("$HOME/.venvs/factory/bin/python -m pytest -q"),
+            call("git grep -n x -- factory"), None, "not json"]
+    con.executemany("INSERT INTO messages (tool_calls) VALUES (?)", [(r,) for r in rows])
+    con.commit()
+    con.close()
+    a = hb.tool_call_audit(str(db), wt, home="$HOME")
+    assert a == {"total": 6, "outside_worktree": 3, "library": 1}
+    assert "total=6 outside_worktree=3 library=1" in hb.audit_line(a)
+    assert hb.tool_call_audit(str(tmp_path / "missing.db"), wt) is None and hb.audit_line(None) == ""

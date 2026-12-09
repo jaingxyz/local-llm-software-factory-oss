@@ -320,8 +320,9 @@ def _job_line(prefix: str) -> str:
 def _run_job_hooks(tmp_path: Path, mode: str):
     root = tmp_path / mode
     wt, hh, tasks = root / "wt", root / "hermes", root / "tasks"
-    (wt / "config").mkdir(parents=True)
-    (wt / "config" / "factory-flags.yaml").write_text(f"decider: shadow\nself_tuning: {mode}\n")
+    factory = root / "factory"  # the factory checkout ($R), separate from the card worktree ($WT)
+    (factory / "config").mkdir(parents=True)
+    (factory / "config" / "factory-flags.yaml").write_text(f"decider: shadow\nself_tuning: {mode}\n")
     tasks.mkdir()
     (tasks / "card-o.md").write_text("# card-o\nData class: O (code-only).\n")
     (hh / "state").mkdir(parents=True)
@@ -334,7 +335,7 @@ def _run_job_hooks(tmp_path: Path, mode: str):
     py.write_text(f'#!/bin/sh\nexec "{sys.executable}" -I -c "import sys; sys.path.insert(0, \'{REPO}\'); '
                   f'exec(open(\'{shim}\').read())" "$@"\n')
     py.chmod(0o755)
-    script = (f'PY="{py}"; card=card-o; engine=strands; WT="{wt}"; T="{tasks}"; P="{prompt}"\n'
+    script = (f'PY="{py}"; card=card-o; engine=strands; R="{factory}"; WT="{wt}"; T="{tasks}"; P="{prompt}"\n'
               + _job_line("$PY -m factory.runner.decider_shadow") + "\n"
               + _job_line("$PY -m factory.selftune ") + "\n"
               + _job_line("stc=$($PY -m factory.selftune caps") + "\n"

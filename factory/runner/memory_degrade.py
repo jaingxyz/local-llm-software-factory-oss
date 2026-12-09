@@ -11,7 +11,10 @@ Flag ``memory_degrade`` (config/factory-flags.yaml, installed checkout; off | on
 2. Round level. If the round still ends in OOM (fresh sessions used up, or memory stayed short),
    factory-job.sh commits the WIP, marks the round ``aborted oom-resumable engine=E`` and calls
    ``round-oom``: the continuation round r+1 on the same local engine is queued now when there is
-   headroom, otherwise the factory is paused with r+1 recorded as pending.
+   headroom, otherwise the factory is paused with r+1 recorded as pending. After two
+   ``aborted oom-resumable`` rounds in a row, ``round-oom`` checkpoints but does not queue or
+   pend a local r+1; factory-job.sh then marks the round and the exit trap's ``coder_fallback``
+   walks the fallback chain (typically claude).
 3. Pause / resume (like the breaker, but for the host). ``tick`` (run by
    scripts/factory-kanban-orchestrator.sh before every orchestrator tick) pauses the factory when
    headroom stays below ``resume_headroom_mb`` for ``pause_after_s`` with a refused request or an
@@ -20,6 +23,10 @@ Flag ``memory_degrade`` (config/factory-flags.yaml, installed checkout; off | on
    pending). Once headroom is back (>= ``resume_headroom_mb``) the factory resumes by itself and
    re-queues every pending round. Pause and resume post a status through factory-report.sh.
    Nothing here ever stops the MLX server or a VM.
+4. Memory pressure (factory/memory_pressure.py). While its last tick reported ``critical``, a single
+   memory stop already leaves the local engine (when a cloud target exists), otherwise the
+   continuation is pended (never queued locally), and neither ``tick`` nor a local round's ``gate``
+   ends the pause until the level drops.
 
 State: ``<state>/memory-pause.json``; events: ``<state>/memory-events.jsonl`` (shared with the
 proxy). ``<state>`` = ``$FACTORY_METRICS_STATE_DIR`` or ``<repo>/state``.
@@ -31,7 +38,8 @@ CLI::
     python -m factory.runner.memory_degrade tick                                 # rc 0 run, 6 paused
     python -m factory.runner.memory_degrade classify-round --log C.rN.log [--rc N]  # rc 0 = OOM-ended
     python -m factory.runner.memory_degrade round-oom --card C --round N --engine E --worktree WT
-        # rc 0 continuation queued/pending, 2 none (round cap / cron failure), 3 flag off
+        # rc 0 continuation queued/pending, or local streak left to coder_fallback;
+        # 2 none (round cap / cron failure), 3 flag off
     python -m factory.runner.memory_degrade defer --card C --round N --engine E [--reason R]
         # preflight headroom abort: pending + pause; rc 0, or 3 flag off (old 43e fallback)
     python -m factory.runner.memory_degrade pause --reason TEXT | resume --reason TEXT
@@ -368,10 +376,29 @@ def round_oom(card: str, rnd: int, engine: str, wt: str, store: PauseStore, cfg:
         store.events.append("degrade", card=card, round=rnd, engine=engine, action="cap", cap=cap)
         print(f"DEGRADE round cap {cap} reached; no continuation round")
         return "cap"
+    # This round's status is written only after we return, so count it on top of earlier
+    # oom-resumable statuses. After OOM_STREAK_LIMIT in a row, leave r+1 to coder_fallback
+    # (do not queue or pend a local continuation, and do not pause the factory, so a cloud
+    # coder can start). The streak is per card: host memory is shared across local engines.
+    # While factory/memory_pressure.py reports critical, one memory stop is enough to leave the local
+    # engine, and a card that cannot leave waits behind the memory pause instead of looping locally.
+    from factory.runner import coder_fallback
+    critical = coder_fallback.pressure_critical(jobs_dir)
+    if jobs_dir:
+        prior = coder_fallback.oom_resumable_streak(jobs_dir, card, rnd - 1)
+        if ((prior + 1 >= coder_fallback.OOM_STREAK_LIMIT or critical)
+                and coder_fallback.can_escape_oom_to_cloud(card, engine, tasks_dir, worktree=wt)):
+            # Do not write {card}.r{nxt}.note here: is_already_launched treats that file as
+            # "already queued", and the exit trap's coder_fallback would then skip Claude.
+            store.events.append("degrade", card=card, round=rnd, engine=engine, action="fallback",
+                                next_round=nxt, streak=prior + 1)
+            print(f"DEGRADE continuation r{nxt} leaves the local engine after {prior + 1} "
+                  f"memory-stopped rounds")
+            return "fallback"
     item = {"card": card, "round": nxt, "engine": engine, "reviewer": reviewer or "claude", "kind": "continue",
             "note": handoff_note(card, rnd, engine, sha, recent_commits(wt, runner=runner)), "ts": time.time()}
     snap = probe_fn()
-    short = snap.headroom_mb is not None and snap.headroom_mb < int(cfg["resume_headroom_mb"])
+    short = critical or (snap.headroom_mb is not None and snap.headroom_mb < int(cfg["resume_headroom_mb"]))
     # Decide and record under the lock: a tick/gate resume in between (which clears pending) must
     # not drop this continuation.
     with store.lock():
@@ -382,8 +409,9 @@ def round_oom(card: str, rnd: int, engine: str, wt: str, store: PauseStore, cfg:
             store.save(d)
     if short or paused:
         if not paused:
-            pause(store, f"{card} r{rnd} ran out of memory and headroom is {snap.headroom_mb}MB "
-                         f"< {cfg['resume_headroom_mb']}MB", snap, report=report)
+            why = ("memory pressure is critical" if critical else
+                   f"headroom is {snap.headroom_mb}MB < {cfg['resume_headroom_mb']}MB")
+            pause(store, f"{card} r{rnd} ran out of memory and {why}", snap, report=report)
         store.events.append("degrade", card=card, round=rnd, engine=engine, action="pending", next_round=nxt)
         print(f"DEGRADE continuation r{nxt} pending until memory headroom returns")
         return "pending"
@@ -415,11 +443,16 @@ def defer(card: str, rnd: int, engine: str, reason: str, store: PauseStore,
 def gate(card: str, rnd: int, engine: str, store: PauseStore, cfg: Dict[str, Any],
          probe_fn: Callable[[], ma.MemorySnapshot] = ma.probe, sleep: Callable[[float], None] = time.sleep,
          clock: Callable[[], float] = time.monotonic, report: Optional[Runner] = None,
-         requeue: Optional[Callable[[Dict[str, Any]], bool]] = None, reviewer: Optional[str] = None) -> int:
-    """factory-job.sh entry gate: 0 = run the round, EXIT_PAUSED = deferred (recorded as pending)."""
+         requeue: Optional[Callable[[Dict[str, Any]], bool]] = None, reviewer: Optional[str] = None,
+         jobs_dir: Optional[str] = None) -> int:
+    """factory-job.sh entry gate: 0 = run the round, EXIT_PAUSED = deferred (recorded as pending).
+    With *jobs_dir*, a local round does not end the pause while memory pressure is critical."""
     if not store.load().get("paused"):
         return 0
-    ok, snap = wait_for_headroom(cfg, float(cfg["gate_wait_s"]), probe_fn, sleep, clock)
+    from factory.runner import coder_fallback, oom_health
+    hold_local = oom_health.is_local(engine) and coder_fallback.pressure_critical(jobs_dir)
+    ok, snap = (False, probe_fn()) if hold_local else wait_for_headroom(cfg, float(cfg["gate_wait_s"]),
+                                                                        probe_fn, sleep, clock)
     if ok:
         base = requeue or queue_round
 
@@ -446,15 +479,17 @@ def gate(card: str, rnd: int, engine: str, store: PauseStore, cfg: Dict[str, Any
 
 def tick(store: PauseStore, cfg: Dict[str, Any], probe_fn: Callable[[], ma.MemorySnapshot] = ma.probe,
          now: Callable[[], float] = time.time, report: Optional[Runner] = None,
-         requeue: Optional[Callable[[Dict[str, Any]], bool]] = None) -> int:
+         requeue: Optional[Callable[[Dict[str, Any]], bool]] = None, jobs_dir: Optional[str] = None) -> int:
     """Periodic check: pause after sustained shortage with real refusals/OOMs; resume when headroom
-    is back. Returns EXIT_PAUSED while paused (the orchestrator tick is skipped), else 0."""
+    is back. Returns EXIT_PAUSED while paused (the orchestrator tick is skipped), else 0.
+    With *jobs_dir*, a pause does not end while factory/memory_pressure.py reports critical."""
     snap = probe_fn()
     head = snap.headroom_mb
     want = int(cfg["resume_headroom_mb"])
     d = store.load()
     if d.get("paused"):
-        if head is None or head >= want:
+        from factory.runner import coder_fallback
+        if (head is None or head >= want) and not coder_fallback.pressure_critical(jobs_dir):
             resume(store, f"headroom {head}MB >= {want}MB", snap, report=report, requeue=requeue or queue_round)
             return 0
         return EXIT_PAUSED
@@ -571,12 +606,13 @@ def main(argv: Optional[List[str]] = None) -> int:
         defer(a.card, a.round, a.engine, a.reason, store, reviewer=reviewer)
         return 0
     if a.cmd == "tick":
-        return tick(store, cfg)
+        return tick(store, cfg, jobs_dir=os.path.join(_hh(), "handoffs", "jobs"))
     if a.cmd == "gate":
-        return gate(a.card, a.round, a.engine, store, cfg, reviewer=reviewer)
+        return gate(a.card, a.round, a.engine, store, cfg, reviewer=reviewer,
+                    jobs_dir=os.path.join(_hh(), "handoffs", "jobs"))
     act = round_oom(a.card, a.round, a.engine, a.worktree, store, cfg, jobs_dir=a.jobs_dir,
                     scripts_dir=a.scripts_dir, tasks_dir=a.tasks_dir, reviewer=reviewer)
-    return 0 if act in ("queued", "pending") else 2
+    return 0 if act in ("queued", "pending", "fallback") else 2
 
 
 if __name__ == "__main__":

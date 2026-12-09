@@ -73,6 +73,19 @@ def test_extract_referenced_paths_and_new_markers():
     assert not existing2 and not new2
 
 
+def test_bare_path_before_question_mark_is_checked_but_unquoted_globs_are_skipped():
+    existing, _new = timeout_split.classify_referenced_paths(
+        [
+            "Does factory/runner/timeout_split.py? need a change",
+            "Is tests/test_x.py?",
+            "Run tests/test_kb_*.py and tests/test_a[bc].py and tests/test_q?.py",
+        ]
+    )
+    assert "factory/runner/timeout_split.py" in existing
+    assert "tests/test_x.py" in existing
+    assert not any(p.startswith(("tests/test_kb_", "tests/test_a", "tests/test_q")) for p in existing)
+
+
 def test_validate_subcard_paths_rejects_missing_existing_and_allows_new(tmp_path):
     repo = _init_repo(tmp_path / "repo")
     ok = timeout_split.SubCard(
@@ -169,7 +182,10 @@ Tests:
     assert result.ok is False
     assert "imaginary-settings.env" in result.reason
     assert not Path(env["tasks"], f"{PARENT}-a.md").exists()
-    assert Path(env["tasks"], f"{PARENT}.hold").exists()
+    # A refused split within the round cap no longer dead-ends the parent (no hold);
+    # the caller queues one parent continuation round instead.
+    assert result.continuation is True
+    assert not Path(env["tasks"], f"{PARENT}.hold").exists()
     assert load_queue(env["inbox"]) == []
 
 
