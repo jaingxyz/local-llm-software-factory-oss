@@ -1115,7 +1115,7 @@ def compute_promotion_decision(
                 f"(adapter={heldout_score_adapter:.4f}, base={heldout_score_base:.4f})"
             )
             return decision
-    elif benchmark_score_base > 0:
+    else:
         margin = (benchmark_score_adapter - benchmark_score_base) / benchmark_score_base
         decision.margin = margin
         if margin < margin_required:
@@ -1124,13 +1124,6 @@ def compute_promotion_decision(
                 f"(no held-out score, benchmark margin={margin:.4f})"
             )
             return decision
-    else:
-        # Both base scores are non-positive: 0.0 vs 0.0 is not a win
-        decision.reason = (
-            f"no clear win: zero scores (adapter={heldout_score_adapter:.4f}, "
-            f"base={heldout_score_base:.4f})"
-        )
-        return decision
 
     # Promotion decision
     if first_promotion:

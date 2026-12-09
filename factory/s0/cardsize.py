@@ -78,7 +78,11 @@ def main(argv=None):
     p = argparse.ArgumentParser(description="Estimate card size; exit 3 if it should be split.")
     p.add_argument("card", nargs="?", help="card markdown file (default stdin)")
     a = p.parse_args(argv)
-    text = open(a.card).read() if a.card else sys.stdin.read()
+    if a.card:
+        with open(a.card, encoding="utf-8") as fh:
+            text = fh.read()
+    else:
+        text = sys.stdin.read()
     est = estimate(text)
     print(json.dumps(est.as_dict()))
     return 3 if est.split else 0

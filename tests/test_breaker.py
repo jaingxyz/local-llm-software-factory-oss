@@ -1092,7 +1092,9 @@ class TestFlags:
         before = open(ENGINE_HEALTH_PATH).read()
         main(["record", "claude", "failure", "c1", "usage limit", "429"])
         assert "recording disabled" in capsys.readouterr().out
-        assert open(ENGINE_HEALTH_PATH).read() == before
+        with open(ENGINE_HEALTH_PATH, encoding="utf-8") as fh:
+            after = fh.read()
+        assert after == before
 
 
 class TestOutageEndToEnd:

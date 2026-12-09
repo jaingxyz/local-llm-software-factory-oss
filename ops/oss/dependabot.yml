@@ -1,23 +1,19 @@
 version: 2
 updates:
-  # Python dependencies (requirements.txt, requirements-dev.txt).
+  # Python dependencies (repo root and cell worker image grouped together so
+  # tests/test_cell_images.py::test_worker_requirements_match_repo_pins passes).
   - package-ecosystem: pip
-    directory: "/"
+    directories:
+      - "/"
+      - "/deploy/cell/images/worker"
     schedule:
       interval: weekly
     cooldown:
       default-days: 7
-    labels:
-      - dependencies
-      - python
-
-  # Python dependencies of the cell worker image.
-  - package-ecosystem: pip
-    directory: "/deploy/cell/images/worker"
-    schedule:
-      interval: weekly
-    cooldown:
-      default-days: 7
+    groups:
+      python-deps:
+        patterns:
+          - "*"
     labels:
       - dependencies
       - python
@@ -35,20 +31,17 @@ updates:
 
   # Base images in the cell Dockerfiles.
   - package-ecosystem: docker
-    directory: "/deploy/cell/images/worker"
+    directories:
+      - "/deploy/cell/images/worker"
+      - "/deploy/cell/images/stub-model"
     schedule:
       interval: weekly
     cooldown:
       default-days: 7
-    labels:
-      - dependencies
-      - docker
-  - package-ecosystem: docker
-    directory: "/deploy/cell/images/stub-model"
-    schedule:
-      interval: weekly
-    cooldown:
-      default-days: 7
+    groups:
+      cell-docker-images:
+        patterns:
+          - "*"
     labels:
       - dependencies
       - docker

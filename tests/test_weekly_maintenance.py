@@ -164,7 +164,9 @@ def test_backup_lists_pre_fetch_refs_and_is_written_before_fetch(fx):
     assert f"remote-tracking refs/remotes/origin/card/gone {fx['sha']['gone']}" in body
     assert f"branch card/a {fx['sha']['a']}" in body
     assert f"worktree {fx['wt'] / 'a'} card/a {fx['sha']['a']}" in body
-    assert open(rep.backup).read() == body
+    with open(rep.backup, encoding="utf-8") as fh:
+        rep_backup = fh.read()
+    assert rep_backup == body
 
 
 def test_backups_are_never_overwritten(fx):
@@ -172,7 +174,9 @@ def test_backups_are_never_overwritten(fx):
     first = open(r1.backup).read()
     r2 = do(fx)
     assert r1.backup != r2.backup
-    assert open(r1.backup).read() == first
+    with open(r1.backup, encoding="utf-8") as fh:
+        r1_backup = fh.read()
+    assert r1_backup == first
     assert re.search(rf"backup-\d{{8}}-\d{{6}}-{os.getpid()}-[0-9a-f]{{8}}\.txt$", r2.backup)
 
 

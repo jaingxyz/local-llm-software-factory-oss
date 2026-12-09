@@ -79,8 +79,9 @@ def test_strands_oom_queues_claude_round_with_claude_reviewer(env):
     assert (d.action, d.to_engine, d.next_round, d.oom) == ("queue", "claude", 2, True)
     assert d.failure == "empty round (oom)"
     calls = []
-    assert coder_fallback.apply(d, env["jobs"], env["scripts"], runner=lambda c: calls.append(c) or P(),
-                                state_dir=env["learn"], tasks_dir=env["tasks"])
+    applied = coder_fallback.apply(d, env["jobs"], env["scripts"], runner=lambda c: calls.append(c) or P(),
+                                   state_dir=env["learn"], tasks_dir=env["tasks"])
+    assert applied
     wrapper = Path(env["scripts"], f"fj-{CARD}-claude-r2.sh").read_text()
     assert "export FACTORY_REVIEWER=claude" in wrapper
     assert f"factory-run-round.sh\" {CARD} claude 2" in wrapper  # factory-63 detached wrapper

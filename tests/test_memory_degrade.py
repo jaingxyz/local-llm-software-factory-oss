@@ -397,8 +397,9 @@ def test_tick_resumes_on_headroom_and_requeues(store):
     store.add_pending(d, {"card": CARD, "round": 2, "engine": "hermes", "kind": "continue", "note": "n"})
     store.save(d)
     got = []
-    assert md.tick(store, cfg(), probe_fn=lambda: snap(20000), report=lambda *a, **k: None,
-                   requeue=lambda i: got.append(i) or True) == 0
+    rc = md.tick(store, cfg(), probe_fn=lambda: snap(20000), report=lambda *a, **k: None,
+                 requeue=lambda i: got.append(i) or True)
+    assert rc == 0
     assert got and not store.load()["paused"]
     kinds = [r["kind"] for r in store.events.read()]
     assert kinds[-2:] == ["pause", "resume"] or kinds[-1] == "resume"

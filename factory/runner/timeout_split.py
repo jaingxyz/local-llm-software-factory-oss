@@ -286,7 +286,8 @@ def collect_partial_work(
     if jobs_dir:
         log_path = os.path.join(jobs_dir, f"{card}.r{rnd}.log")
         try:
-            text = open(log_path, encoding="utf-8", errors="replace").read()
+            with open(log_path, encoding="utf-8", errors="replace") as fh:
+                text = fh.read()
             lines = text.splitlines()
             # Only read probes are dropped (the sandbox refuses them and the engine carries on);
             # write, exec and network denials stay in the log tail because they could be the cause.

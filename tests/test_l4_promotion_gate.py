@@ -415,7 +415,7 @@ def test_real_rollback_script_puts_base_back(shell_env):
     r = subprocess.run(
         [sys.executable, "-c",
          "import sys; from pathlib import Path; from factory.tuning import promotion_gate as g;"
-         "ok, out = g.run_rollback(Path(sys.argv[1])); print(ok); print(out)",
+         + "ok, out = g.run_rollback(Path(sys.argv[1])); print(ok); print(out)",
          env["GARVIS_MEMORY_ROOT"]],
         env={**env, "PYTHONPATH": str(REPO)}, cwd=REPO, capture_output=True, text=True, timeout=120,
     )

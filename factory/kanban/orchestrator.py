@@ -1121,6 +1121,7 @@ def tick(
                 file=sys.stderr,
             )
         gate_status = None
+        gate_reason = ""
         if not rust_slot.slot_is_free(slots_free, rust_status):
             gate_status = _rust_gate_status(rust_status)
             gate_reason = f"rust slot gate: slots_free={slots_free} (status={rust_status})"

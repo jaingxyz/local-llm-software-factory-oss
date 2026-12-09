@@ -295,8 +295,9 @@ def test_missing_target_checkout_fails_closed(env, tmp_path):
     env.card(PLUM, "Repo: jaingxyz/plumerize")
     os.rename(env.checkout, str(tmp_path / "moved"))
     logged = []
-    assert target_merge.clear_target_merge_pending(env.jobs_dir, env.tasks_dir, runner=env.runner,
-                                                   log=lambda *a: logged.append(a)) == set()
+    cleared = target_merge.clear_target_merge_pending(env.jobs_dir, env.tasks_dir, runner=env.runner,
+                                                      log=lambda *a: logged.append(a))
+    assert cleared == set()
     assert env.pending(PLUM)
     assert [(c, act) for c, act, _ in logged] == [(PLUM, "merge-pending-error")]
     assert "target checkout missing" in logged[0][2]
@@ -335,8 +336,9 @@ def test_unreadable_targets_config_leaves_everything_quiet(env, monkeypatch, tmp
     env.card(FACTORY_CARD, "Repo: local-llm-software-factory")
     env.card(PLUM, "Repo: jaingxyz/plumerize")
     logged = []
-    assert target_merge.clear_target_merge_pending(env.jobs_dir, env.tasks_dir, runner=env.runner,
-                                                   log=lambda *a: logged.append(a)) == set()
+    cleared = target_merge.clear_target_merge_pending(env.jobs_dir, env.tasks_dir, runner=env.runner,
+                                                      log=lambda *a: logged.append(a))
+    assert cleared == set()
     assert logged == [] and env.pending(FACTORY_CARD) and env.pending(PLUM) and env.gh_calls == []
 
 

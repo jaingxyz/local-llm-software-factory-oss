@@ -912,6 +912,7 @@ def test_cron_wrapper_runs_sweep(tmp_path, mode):
 @pytest.mark.skipif(shutil.which("hermes") is None, reason="hermes CLI not installed")
 def test_cron_options_exist_in_hermes_cli():
     """Options used in the template are accepted by the local `hermes cron create`."""
+    out = ""
     try:
         out = subprocess.run(["hermes", "cron", "create", "--help"],
                              capture_output=True, text=True, timeout=60).stdout

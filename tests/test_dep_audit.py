@@ -107,13 +107,19 @@ def test_55a_not_needed_drops_token_with_backup_report_and_lesson(tmp_path):
                  reports=reports)
 
     assert _deps(d, "factory-55a-next") == []
-    assert "Depends on: none" in open(os.path.join(d["tasks"], "factory-55a-next.md")).read()
+    with open(os.path.join(d["tasks"], "factory-55a-next.md"), encoding="utf-8") as fh:
+        next_body = fh.read()
+    assert "Depends on: none" in next_body
     (drop,) = [a for a in res["applied"] if a["action"] == "drop_token"]
-    assert open(drop["backup"]).read() == before
+    with open(drop["backup"], encoding="utf-8") as fh:
+        backup_body = fh.read()
+    assert backup_body == before
     assert drop["backup"].startswith(d["backups"])
     # one-command rollback restores the original file
     subprocess.run(drop["rollback"], shell=True, check=True)
-    assert open(os.path.join(d["tasks"], "factory-55a-next.md")).read() == before
+    with open(os.path.join(d["tasks"], "factory-55a-next.md"), encoding="utf-8") as fh:
+        check_body = fh.read()
+    assert check_body == before
     assert res["edited"] == ["factory-55a-next"]
     report = open(res["report"]).read()
     assert "factory-53b-notify" in report and "53b adds no contract" in report and "cp " in report
@@ -197,7 +203,9 @@ def test_shadow_mode_judges_and_plans_but_changes_nothing(tmp_path):
     assert len(judge.prompts) == 1 and "factory-55a-next" in judge.prompts[0]
     assert [a["action"] for a in res["actions"]] == ["drop_token"]
     assert res["applied"] == [] and res["report"] is None
-    assert open(os.path.join(d["tasks"], "factory-55a-next.md")).read() == before
+    with open(os.path.join(d["tasks"], "factory-55a-next.md"), encoding="utf-8") as fh:
+        check_body = fh.read()
+    assert check_body == before
     assert not os.path.exists(d["lessons"]) and not os.path.exists(d["backups"])
 
 
@@ -353,7 +361,9 @@ def test_stalled_dep_at_round_cap_is_a_blocker_never_a_cap_raise(tmp_path):
     res = _audit(d, set(), judge=Judge("NEEDED"), reports=reports)
     assert not [a for a in res["applied"] if a["action"] == "fix_round"]
     assert "round cap" in [r for r in reports if r[2] == "needs-action"][0][3]
-    assert "Round cap: 2" in open(os.path.join(d["tasks"], "factory-70-dep.md")).read()
+    with open(os.path.join(d["tasks"], "factory-70-dep.md"), encoding="utf-8") as fh:
+        dep_body = fh.read()
+    assert "Round cap: 2" in dep_body
 
 
 def test_in_flight_dep_gets_no_fix_round(tmp_path):
@@ -594,7 +604,9 @@ def test_fix_round_engine_follows_dep_allowlist(tmp_path):
     res = _audit(d, set(), judge=Judge("NEEDED"))
     (fx,) = [a for a in res["applied"] if a["action"] == "fix_round"]
     assert fx["engine"] == "strands"
-    assert "engine: strands" in open(fx["request"]).read()
+    with open(fx["request"], encoding="utf-8") as fh:
+        req_body = fh.read()
+    assert "engine: strands" in req_body
 
 
 @pytest.mark.parametrize("header,needle", [

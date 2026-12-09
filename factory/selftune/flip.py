@@ -289,7 +289,7 @@ def write_report(action: str, ok: bool, lines: Sequence[str], *,
     body += ["", "## Rollback (one command)", "",
              "    python -m factory.selftune.flip rollback --flags-path <repo>/config/factory-flags.yaml",
              "", "then commit `self_tuning: shadow` on main so new worktrees pick it up. "
-             "The marker keeps tuned caps off in every worktree until that lands."]
+             + "The marker keeps tuned caps off in every worktree until that lands."]
     try:
         return _exclusive_write(reports_dir(), f"{_stamp()}-{CARD}-selftune-{action}", ".md",
                                 "\n".join(body) + "\n")

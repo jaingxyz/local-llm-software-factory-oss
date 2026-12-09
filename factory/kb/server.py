@@ -246,7 +246,7 @@ def _write_entry(
     fd = os.open(
         str(filepath),
         os.O_WRONLY | os.O_CREAT | (os.O_EXCL if exclusive else 0),
-        0o644,
+        0o600,
     )
     try:
         os.write(fd, file_content.encode("utf-8"))
@@ -1010,7 +1010,7 @@ class KBServer:
             queue_dir.mkdir(parents=True, exist_ok=True)
             path = queue_dir / f"delete-{memory_type}-{safe_name}-{prov['entry_id']}.json"
             _ensure_under_root(path, self._root.resolve())
-            fd = os.open(str(path), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o644)
+            fd = os.open(str(path), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
             try:
                 os.write(fd, json.dumps(request, indent=2).encode("utf-8"))
             finally:
