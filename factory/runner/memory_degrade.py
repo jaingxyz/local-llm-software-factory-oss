@@ -231,7 +231,7 @@ class PauseStore:
         released by the kernel if the holder dies). Not re-entrant."""
         with _LOCK:
             os.makedirs(self.dir, exist_ok=True)
-            fd = os.open(self.lock_path, os.O_RDWR | os.O_CREAT, 0o644)
+            fd = os.open(self.lock_path, os.O_RDWR | os.O_CREAT, 0o600)
             try:
                 fcntl.flock(fd, fcntl.LOCK_EX)
                 yield

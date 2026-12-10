@@ -36,7 +36,10 @@ def test_release_moves_hold_to_backup_queues_and_acks(env):
     assert not os.path.exists(os.path.join(tasks, "factory-20-widgets.hold"))
     backups = os.listdir(os.path.join(tasks, "hold-backup"))
     assert sorted(b.split(".hold.")[0] for b in backups) == ["factory-18a", "factory-20-widgets"]
-    assert open(os.path.join(tasks, "hold-backup", [b for b in backups if b.startswith("factory-18a")][0])).read() == "parked\n"
+    backup_18a = os.path.join(tasks, "hold-backup", [b for b in backups if b.startswith("factory-18a")][0])
+    with open(backup_18a, encoding="utf-8") as fh:
+        b18_body = fh.read()
+    assert b18_body == "parked\n"
     assert os.listdir(os.path.join(inbox, "processed")) == ["d1.yaml"]
     assert not os.path.exists(os.path.join(inbox, "d1.yaml"))
     q = load_queue(inbox)
@@ -61,10 +64,18 @@ def test_invalid_and_unknown_files_rejected_with_reason_never_deleted(env):
     assert sorted(r["file"] for r in res) == ["bad.yaml", "script.sh", "unknown.yaml"]
     assert all(r["status"] == "rejected" for r in res)
     rej = os.path.join(inbox, "rejected")
-    assert open(os.path.join(rej, "script.sh")).read().startswith("#!/bin/sh")
-    assert "unknown key(s): exec" in open(os.path.join(rej, "bad.yaml.reason")).read()
-    assert "unsupported file type" in open(os.path.join(rej, "script.sh.reason")).read()
-    assert "unknown card factory-99" in open(os.path.join(rej, "unknown.yaml.reason")).read()
+    with open(os.path.join(rej, "script.sh"), encoding="utf-8") as fh:
+        sh_body = fh.read()
+    with open(os.path.join(rej, "bad.yaml.reason"), encoding="utf-8") as fh:
+        bad_reason = fh.read()
+    with open(os.path.join(rej, "script.sh.reason"), encoding="utf-8") as fh:
+        sh_reason = fh.read()
+    with open(os.path.join(rej, "unknown.yaml.reason"), encoding="utf-8") as fh:
+        unk_reason = fh.read()
+    assert sh_body.startswith("#!/bin/sh")
+    assert "unknown key(s): exec" in bad_reason
+    assert "unsupported file type" in sh_reason
+    assert "unknown card factory-99" in unk_reason
     assert os.path.exists(os.path.join(inbox, ".partial.yaml"))
     assert len(reports) == 3 and all(c[3].startswith("rejected ") for c in reports)
     assert load_queue(inbox) == []
@@ -76,7 +87,9 @@ def test_hold_writes_marker_and_drops_from_queue(env):
     process_inbox(inbox, tasks, report_runner=rr)
     _drop(inbox, "b.md", "---\nhold: factory-31\nnote: wait for review\n---\n")
     process_inbox(inbox, tasks, report_runner=rr)
-    assert "held by inbox decision b.md" in open(os.path.join(tasks, "factory-31.hold")).read()
+    with open(os.path.join(tasks, "factory-31.hold"), encoding="utf-8") as fh:
+        hold_body = fh.read()
+    assert "held by inbox decision b.md" in hold_body
     assert [e["card"] for e in load_queue(inbox)] == ["factory-25"]
 
 
@@ -105,7 +118,9 @@ def test_idempotent_reprocessing(env):
 
     assert res[0]["status"] == "processed" and res[0]["released_holds"] == [] and res[0]["new_holds"] == []
     assert [(e["card"], e["after"]) for e in load_queue(inbox)] == q1
-    assert open(os.path.join(tasks, "factory-31.hold")).read() == hold31
+    with open(os.path.join(tasks, "factory-31.hold"), encoding="utf-8") as fh:
+        hold_after = fh.read()
+    assert hold_after == hold31
     assert len(os.listdir(os.path.join(tasks, "hold-backup"))) == 1
     assert sorted(os.listdir(os.path.join(inbox, "processed"))) == ["d.yaml", "d.yaml.1"]
 

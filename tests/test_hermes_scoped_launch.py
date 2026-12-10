@@ -155,7 +155,7 @@ def test_scoped_home_refuses_a_planted_or_shared_dir(env, tmp_path):
         hb.prepare_scoped_home(CARD, 3, home)
     shared = hb.scoped_home(CARD, 4, home)
     os.mkdir(shared)
-    os.chmod(shared, 0o777)
+    Path(shared).chmod(0o710)
     with pytest.raises(ValueError):
         hb.prepare_scoped_home(CARD, 4, home)
 

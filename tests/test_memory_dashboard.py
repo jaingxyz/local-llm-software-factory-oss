@@ -319,7 +319,6 @@ def _journal_rows(path: Path):
 
 
 def test_provider_journals_recall_write_and_refusal(plugin, tmp_path, monkeypatch):  # noqa: F811
-    journal = tmp_path / "hermes" / "garvis-memory" / "activity.jsonl"
     root, p = _started(plugin, tmp_path, session_id="sess-a")
     assert p.prefetch("dark", session_id="sess-a")
     args = {"memory_type": "fact", "filename": "editor", "content": "SECRET-BODY uses vim"}

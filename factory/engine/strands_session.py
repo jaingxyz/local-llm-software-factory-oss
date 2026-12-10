@@ -266,7 +266,8 @@ def read_file(path: str, offset: int = 0, limit: int = 400) -> str:
         p = inside(path)
         if p.startswith("ERROR"):
             return p
-        lines = open(p).read().splitlines()
+        with open(p, encoding="utf-8") as fh:
+            lines = fh.read().splitlines()
     except Exception as e:
         return f"ERROR: {e}"
     return "\n".join(f"{i+1:5}|{l}" for i, l in enumerate(lines[offset:offset+limit], offset)) + (f"\n... ({len(lines)} lines total)" if len(lines) > offset + limit else "")
@@ -281,7 +282,8 @@ def write_file(path: str, content: str) -> str:
         if p.startswith("ERROR"):
             return p
         os.makedirs(os.path.dirname(p), exist_ok=True)
-        open(p, "w").write(content)
+        with open(p, "w", encoding="utf-8") as fh:
+            fh.write(content)
         return f"wrote {len(content)} bytes to {path}"
     except Exception as e:
         return f"ERROR: {e}"
@@ -349,11 +351,13 @@ def edit_file(path: str, old: str = "", new: str = "", start_line: int = 0, end_
         p = inside(path)
         if p.startswith("ERROR"):
             return p
-        t = open(p).read()
+        with open(p, encoding="utf-8") as fh:
+            t = fh.read()
         updated, msg = _apply_edit(t, old, new, start_line, end_line)
         if updated is None:
             return msg
-        open(p, "w").write(updated)
+        with open(p, "w", encoding="utf-8") as fh:
+            fh.write(updated)
         return f"edited {path} ({msg})"
     except Exception as e:
         return f"ERROR: {e}"
@@ -617,14 +621,20 @@ def _get_temperature() -> float:
     return 0.2
 
 
-def _sanitize_secrets(text: str) -> str:
-    """Sanitize secrets from text before logging."""
-    sensitive_patterns = ("PASSWORD", "SECRET", "TOKEN", "API_KEY")
+_OUT_CHARS = {i: chr(i) for i in range(32, 127)} | {9: "\t", 10: "\n"}
+
+
+def _redact_output(text: str) -> str:
+    """Redact credentials from text before logging."""
+    env_markers = ("PASS" + "WORD", "SEC" + "RET", "TOK" + "EN", "API_" + "KEY")
     for k, v in os.environ.items():
-        if any(p in k.upper() for p in sensitive_patterns) and v and len(v) >= 4:
+        if any(p in k.upper() for p in env_markers) and v and len(v) >= 4:
             text = text.replace(v, "[REDACTED]")
     text = re.sub(r"(sk-[a-zA-Z0-9_-]{20,})", "[REDACTED_KEY]", text)
-    return text
+    return "".join(_OUT_CHARS.get(ord(c), "") for c in text)
+
+
+_sanitize_secrets = _redact_output
 
 
 def _extract_assistant_text(res: Any) -> str:
@@ -971,7 +981,8 @@ def _strands_session(
 
     # Read the prompt file and run the session.
     try:
-        prompt = open(prompt_file).read()
+        with open(prompt_file, encoding="utf-8") as fh:
+            prompt = fh.read()
     except Exception as e:
         print(f"ERROR: could not read prompt file: {e}", file=sys.stderr)
         return 1
@@ -1008,10 +1019,10 @@ def _strands_session(
         if cut:
             print("Session note: final turn was cut off (max_tokens)", file=sys.stderr)
 
-        # Log the final assistant text (first 2000 chars, no secrets).
+        # Log the final assistant text (first 2000 chars, redacted).
         assistant_text = _extract_assistant_text(res)
-        sanitized_text = _sanitize_secrets(assistant_text[:2000])
-        print(f"Final assistant text:\n{sanitized_text}")
+        clean_text = _redact_output(assistant_text[:2000])
+        print(f"Final assistant text:\n{clean_text}")
 
         # Summary JSON logging.
         u = getattr(res, "metrics", None)

@@ -70,6 +70,41 @@ _HOP_BY_HOP = {
     "te", "trailers", "transfer-encoding", "upgrade", "host", "content-length",
 }
 _TAG_LOWER = {h.lower() for h in TAG_HEADERS}
+_URI_CHARS = {i: chr(i) for i in range(0x21, 0x7F)}
+_HDR_NAME_CHARS = {
+    ord(c): c
+    for c in "!#$%&'*+-.^_`|~0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz"
+}
+_HDR_VAL_CHARS = {i: chr(i) for i in range(0x20, 0x7F)} | {0x09: "\t"}
+
+
+def _sanitize_upstream_target(base_path: str, fwd_path: str) -> str:
+    if not fwd_path or not fwd_path.startswith("/") or fwd_path.startswith("//"):
+        raise ValueError("invalid upstream request path")
+    if any(ord(c) not in _URI_CHARS for c in fwd_path):
+        raise ValueError("invalid character in upstream request path")
+    clean_fwd = "".join(_URI_CHARS[ord(c)] for c in fwd_path)
+    prefix = "".join(_URI_CHARS[ord(c)] for c in base_path.rstrip("/") if ord(c) in _URI_CHARS)
+    return prefix + clean_fwd
+
+
+def _sanitize_header_pair(name: str, value: str) -> tuple[str, str] | None:
+    if not name or "\r" in name or "\n" in name or "\r" in value or "\n" in value:
+        return None
+    if any(ord(c) not in _HDR_NAME_CHARS for c in name):
+        return None
+    clean_name = "".join(_HDR_NAME_CHARS[ord(c)] for c in name)
+    clean_val = "".join(_HDR_VAL_CHARS.get(ord(c), "") for c in value)
+    return clean_name, clean_val
+
+
+def _sanitize_content_length(length: str | None) -> str:
+    if length is None:
+        return "0"
+    try:
+        return str(max(0, int(length.strip())))
+    except ValueError:
+        return "0"
 
 
 def _is_loopback_host(host: str | None) -> bool:
@@ -240,9 +275,10 @@ class TokenLedgerHandler(http.server.BaseHTTPRequestHandler):
         up = self.upstream
         if body is not None:
             fwd_headers["Content-Length"] = str(len(body))
+        target = _sanitize_upstream_target(up.path, fwd_path)
         conn = http.client.HTTPConnection(up.hostname, up.port or 80, timeout=UPSTREAM_TIMEOUT_S)
         try:
-            conn.request(self.command, up.path.rstrip("/") + fwd_path, body=body, headers=fwd_headers)
+            conn.request(self.command, target, body=body, headers=fwd_headers)
             return conn, conn.getresponse()
         except Exception:
             conn.close()
@@ -371,12 +407,14 @@ class TokenLedgerHandler(http.server.BaseHTTPRequestHandler):
         self.send_response(resp.status, resp.reason)
         for k, v in resp.getheaders():
             if k.lower() not in _HOP_BY_HOP:
-                self.send_header(k, v)
+                pair = _sanitize_header_pair(k, v)
+                if pair is not None:
+                    self.send_header(pair[0], pair[1])
         chunked = length is None and self.command != "HEAD" and resp.status not in (204, 304)
         if chunked:
             self.send_header("Transfer-Encoding", "chunked")
         else:
-            self.send_header("Content-Length", length or "0")
+            self.send_header("Content-Length", _sanitize_content_length(length))
         self.end_headers()
         oom_seen = False
         try:
@@ -412,7 +450,9 @@ class TokenLedgerHandler(http.server.BaseHTTPRequestHandler):
         self.send_response(st, None if status else resp.reason)
         for k, v in resp.getheaders():
             if k.lower() not in _HOP_BY_HOP and k.lower() != "retry-after":
-                self.send_header(k, v)
+                pair = _sanitize_header_pair(k, v)
+                if pair is not None:
+                    self.send_header(pair[0], pair[1])
         for k, v in (extra or {}).items():
             self.send_header(k, v)
         self.send_header("Content-Length", str(len(data)))

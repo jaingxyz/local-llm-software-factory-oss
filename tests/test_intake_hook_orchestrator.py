@@ -252,4 +252,6 @@ def test_needs_locks_holds_the_card_with_the_list(tmp_path, monkeypatch):
     res = tick(**_base_kwargs(env))
     assert res.get("status") == "held"
     hold = os.path.join(env["tasks"], f"{CARD}.hold")
-    assert open(hold).read().strip() == "intake plan gate: needs-locks: Decide A.; Decide B."
+    with open(hold, encoding="utf-8") as fh:
+        hold_text = fh.read().strip()
+    assert hold_text == "intake plan gate: needs-locks: Decide A.; Decide B."

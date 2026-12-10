@@ -85,14 +85,14 @@ def reminder(worktree: str, strong: bool = False, prev_round: int = 0, denials: 
         "SCOPE (hard rule, enforced by the sandbox):",
         f"- Stay in the worktree {wt}. Every file you need is in this repository.",
         "- Never list, glob, find, walk, or read ~/Library (Containers, Caches, DES or anything else), "
-        "~/.hermes outside the repo, other repositories or other card worktrees under ~/code, "
-        "or the home directory and its rc files (~/.bash_profile, ~/.bashrc, ~/.profile, ~/.zshrc).",
+        + "~/.hermes outside the repo, other repositories or other card worktrees under ~/code, "
+        + "or the home directory and its rc files (~/.bash_profile, ~/.bashrc, ~/.profile, ~/.zshrc).",
         "- Do not search from / or ~. Use paths relative to the worktree root.",
         "- Reads outside the worktree are refused and count against this round.",
         "- Naming (factory-56b): never put the personal agent's name in a new path, flag, doc or code line "
-        "under factory/, docs/, README.md or config/factory-flags.yaml, even when the card id or card text "
-        "contains it; use neutral names such as kb_ or memory_, and import external names from "
-        "factory/external_names.py. tests/test_no_personal_agent_names.py fails the merge otherwise.",
+        + "under factory/, docs/, README.md or config/factory-flags.yaml, even when the card id or card text "
+        + "contains it; use neutral names such as kb_ or memory_, and import external names from "
+        + "factory/external_names.py. tests/test_no_personal_agent_names.py fails the merge otherwise.",
     ]
     if strong:
         what = f"Round r{prev_round} " if prev_round else "The previous round "

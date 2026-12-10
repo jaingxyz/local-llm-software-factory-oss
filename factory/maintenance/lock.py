@@ -101,7 +101,7 @@ def _read_json(path: Path) -> Optional[Dict[str, Any]]:
 def _flock(path: Path) -> Iterator[None]:
     with _LOCK:
         path.parent.mkdir(parents=True, exist_ok=True)
-        fd = os.open(str(path) + ".flock", os.O_RDWR | os.O_CREAT, 0o644)
+        fd = os.open(str(path) + ".flock", os.O_RDWR | os.O_CREAT, 0o600)
         try:
             fcntl.flock(fd, fcntl.LOCK_EX)
             yield

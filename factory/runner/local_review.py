@@ -228,8 +228,8 @@ def render(r: Review, card: str, rnd: int) -> str:
         f" truncated={'yes' if r.truncated else 'no'}",
         "",
         "This is a read-only advisory review by the local model (one chat completion, no tools). It is "
-        "**not merge-authorizing**: the merge gate needs a Claude APPROVE (factory-71). This install has no "
-        "merge-authorizing reviewer configured; see docs/SETUP.md section 6.2 to configure one.",
+        + "**not merge-authorizing**: the merge gate needs a Claude APPROVE (factory-71). This install has no "
+        + "merge-authorizing reviewer configured; see docs/SETUP.md section 6.2 to configure one.",
         "",
     ]
     if r.error:

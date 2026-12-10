@@ -87,7 +87,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     p.add_argument("--factory-base", default="main")
     a = p.parse_args(argv)
     try:
-        text = open(a.task, encoding="utf-8").read()
+        with open(a.task, encoding="utf-8") as fh:
+            text = fh.read()
     except OSError:
         text = ""
     sys.stdout.write(start_ref(text, factory_base=a.factory_base, repo=a.repo))

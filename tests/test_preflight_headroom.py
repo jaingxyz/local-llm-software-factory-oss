@@ -853,8 +853,9 @@ def test_wait_timeout_then_fallback_chosen(fb_env, tmp_path, capsys):
     class _P:
         returncode, stdout, stderr = 0, "", ""
 
-    assert coder_fallback.apply(d, fb_env["jobs"], fb_env["scripts"], runner=lambda c: calls.append(c) or _P(),
-                                state_dir=fb_env["learn"], tasks_dir=fb_env["tasks"])
+    applied = coder_fallback.apply(d, fb_env["jobs"], fb_env["scripts"], runner=lambda c: calls.append(c) or _P(),
+                                   state_dir=fb_env["learn"], tasks_dir=fb_env["tasks"])
+    assert applied
     wrapper = Path(fb_env["scripts"], f"fj-{FB_CARD}-claude-r2.sh").read_text()
     assert "export FACTORY_REVIEWER=claude" in wrapper
     rows = DecisionStore(state_dir=fb_env["learn"]).read_all()

@@ -235,26 +235,28 @@ def test_install_creates_orchestrator_cron_once(tmp_path):
     # so only its first line ("cron create 120m <prompt line 1>") shows up here - match it by prefix.
     assert len(creates) == 10 and creates[-1].startswith("cron create 120m ")
     assert "--name factory-retro --deliver local" in hlog.read_text()
-    assert creates[:-1] == ["cron create 5m --name factory-kanban-orchestrator --no-agent "
-                       "--script factory-kanban-orchestrator.sh --deliver local",
-                       "cron create 5m --name factory-status-reaper --no-agent "
-                       "--script factory-status-reaper.sh --deliver local",
-                       "cron create 5m --name factory-idle-watchdog --no-agent "
-                       "--script factory-idle-watchdog.sh --deliver local",
-                       "cron create 5m --name factory-stall-escalate --no-agent "
-                       "--script factory-stall-escalate.sh --deliver local",
-                       "cron create 10m --name factory-publish-retry --no-agent "
-                       "--script factory-publish-retry.sh --deliver local",
-                       "cron create 0 4 * * 0 --name factory-weekly-maintenance --no-agent "
-                       "--script factory-weekly-maintenance.sh --deliver local",
-                       "cron create 0 5 * * 0 --name factory-fresh-install-check --no-agent "
-                       "--script factory-fresh-install-check.sh --deliver local --paused --paused-reason "
-                       "disabled pending the maintainer approval (factory-137)",
-                       "cron create 0 1 * * * --name factory-oss-sync --no-agent "
-                       "--script factory-oss-sync.sh --deliver local --timezone America/Los_Angeles "
-                       "--catch-up off --grace-minutes 0",
-                       "cron create 5m --name factory-requests --no-agent "
-                       "--script factory-requests.sh --deliver local"]
+    assert creates[:-1] == [
+        "cron create 5m --name factory-kanban-orchestrator --no-agent "
+        + "--script factory-kanban-orchestrator.sh --deliver local",
+        "cron create 5m --name factory-status-reaper --no-agent "
+        + "--script factory-status-reaper.sh --deliver local",
+        "cron create 5m --name factory-idle-watchdog --no-agent "
+        + "--script factory-idle-watchdog.sh --deliver local",
+        "cron create 5m --name factory-stall-escalate --no-agent "
+        + "--script factory-stall-escalate.sh --deliver local",
+        "cron create 10m --name factory-publish-retry --no-agent "
+        + "--script factory-publish-retry.sh --deliver local",
+        "cron create 0 4 * * 0 --name factory-weekly-maintenance --no-agent "
+        + "--script factory-weekly-maintenance.sh --deliver local",
+        "cron create 0 5 * * 0 --name factory-fresh-install-check --no-agent "
+        + "--script factory-fresh-install-check.sh --deliver local --paused --paused-reason "
+        + "disabled pending the maintainer approval (factory-137)",
+        "cron create 0 1 * * * --name factory-oss-sync --no-agent "
+        + "--script factory-oss-sync.sh --deliver local --timezone America/Los_Angeles "
+        + "--catch-up off --grace-minutes 0",
+        "cron create 5m --name factory-requests --no-agent "
+        + "--script factory-requests.sh --deliver local",
+    ]
     wrapper = home / ".hermes" / "scripts" / "factory-kanban-orchestrator.sh"
     assert "scripts/factory-kanban-orchestrator.sh" in wrapper.read_text()
     assert (home / ".hermes" / "bin" / "factory-boot-recover.sh").exists()

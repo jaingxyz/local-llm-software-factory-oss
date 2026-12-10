@@ -144,7 +144,9 @@ def test_marker_write_is_idempotent_and_ordered(tmp_path):
     assert order == ["b", "a"]  # oldest first
     order = [d["card"] for d in markers.queue_order(markers.list_all(jobs), ["x", "a", "b"])]
     assert order == ["a", "b"]  # inbox queue order wins
-    assert markers.remove(jobs, "a", "done") and not markers.remove(jobs, "a", "again")
+    removed_first = markers.remove(jobs, "a", "done")
+    removed_second = markers.remove(jobs, "a", "again")
+    assert removed_first and not removed_second
     assert [d["card"] for d in markers.list_all(jobs)] == ["b"]
 
 
