@@ -75,8 +75,7 @@ def _load_webhook_env(path: Optional[str] = None) -> Optional[Dict[str, str]]:
     """Read GROKBOT_WEBHOOK_URL and GROKBOT_WEBHOOK_KEY. Never logs the values."""
     env_path = path or WEBHOOK_ENV
     try:
-        with open(env_path, encoding="utf-8") as fh:
-            raw = fh.read()
+        raw = open(env_path, encoding="utf-8").read()
     except OSError:
         return None
     vals: Dict[str, str] = {}

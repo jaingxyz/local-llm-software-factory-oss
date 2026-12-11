@@ -395,10 +395,7 @@ def rollback(
             shutil.copy2(bak("board.json"), p.board_json)
             log.append(f"restored {p.board_json}")
         if os.path.exists(bak("config.yaml")):
-            same = False
-            if os.path.exists(p.config):
-                with open(bak("config.yaml"), "rb") as f_bak, open(p.config, "rb") as f_cur:
-                    same = f_bak.read() == f_cur.read()
+            same = os.path.exists(p.config) and open(bak("config.yaml"), "rb").read() == open(p.config, "rb").read()
             if same:
                 log.append("config.yaml unchanged since the backup (the migration never writes it)")
             elif restore_config:

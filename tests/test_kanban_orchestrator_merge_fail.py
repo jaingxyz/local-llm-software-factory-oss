@@ -44,11 +44,12 @@ def test_merge_failure_moves_card_to_blocked(tmp_path: Path):
                     t["status"] = cmd[5]
         return type("P", (), {"stdout": "", "returncode": 1 if "pgrep" in cmd else 0})()
 
-    merge_calls = []
+    merge_call_count = 0
     report_calls = []
 
     def fake_merge(cmd):
-        merge_calls.append(cmd)
+        nonlocal merge_call_count
+        merge_call_count += 1
         return type("P", (), {"returncode": 1})()
 
     def fake_report(cmd):
@@ -62,7 +63,7 @@ def test_merge_failure_moves_card_to_blocked(tmp_path: Path):
         merge_runner=fake_merge, report_runner=fake_report, merged_cards_override=set(),
     )
 
-    assert len(merge_calls) == 1
+    assert merge_call_count == 1
     card_reports = [r for r in report_calls if r[1] == card and r[2] == "needs-action"]
     assert card_reports == []  # no duplicate of factory-merge-pr.sh's own report
     assert os.path.exists(os.path.join(tasks_dir, f"{card}.failed"))
@@ -78,7 +79,7 @@ def test_merge_failure_moves_card_to_blocked(tmp_path: Path):
         merge_runner=fake_merge, report_runner=fake_report, merged_cards_override=set(),
     )
 
-    assert len(merge_calls) == 1  # No second merge call
+    assert merge_call_count == 1  # No second merge call
     card_reports_2 = [r for r in report_calls if r[1] == card and r[2] == "needs-action"]
     assert card_reports_2 == []  # No needs-action report from the orchestrator
     esc_rows_2 = [r for r in store.read_all() if r.get("action") == "escalation"]

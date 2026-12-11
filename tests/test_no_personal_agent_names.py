@@ -25,7 +25,6 @@ NAME = "gar" + "vis"
 
 
 def _tracked_in_scope() -> list[str]:
-    out = b""
     try:
         out = subprocess.run(
             ["git", "ls-files", "-z", "--", *SCOPE], cwd=REPO_ROOT,

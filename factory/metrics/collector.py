@@ -677,8 +677,7 @@ def load_queue_cards(path: Optional[str]) -> Optional[list[str]]:
     if not path:
         return None
     try:
-        with open(path, encoding="utf-8") as fh:
-            data = json.load(fh)
+        data = json.load(open(path, encoding="utf-8"))
     except (OSError, ValueError):
         return None
     return [c["card"] for c in data.get("cards") or [] if isinstance(c, dict) and c.get("card")]

@@ -62,6 +62,11 @@ fi
 # factory-82 (docs/token-ledger.md): token-ledger rows always go to $R/state (never the worktree); Strands uses the
 # :18000 token proxy when it answers and :8000 directly when it does not (FACTORY_TOKEN_PROXY_URL= disables it).
 export FACTORY_PYTHONPATH_ORIG="${PYTHONPATH:-}" PYTHONSAFEPATH=1 PYTHONPATH="$R${PYTHONPATH:+:$PYTHONPATH}" FACTORY_DATA_ROOT="$WT" FACTORY_METRICS_STATE_DIR="${FACTORY_METRICS_STATE_DIR:-$R/state}" FACTORY_TOKEN_PROXY_URL="${FACTORY_TOKEN_PROXY_URL-http://127.0.0.1:18000/v1}"
+# factory-192: per-job target-repo-settings check (best-effort; never fails the job).
+# Uses GH_REPO for --slug; the --default fallback is unreachable here because GH_REPO is always set above.
+# Output to /dev/null; failures logged to the jobs dir.
+if [ -n "${GH_REPO:-}" ]; then _tr_slug_args=(--slug "$GH_REPO"); else _tr_slug_args=(--default); fi
+"$PY" -P "$R/factory/targets_repo_settings.py" ensure "${_tr_slug_args[@]}" --apply --jobs-dir "$J" >/dev/null 2>&1 || true
 factory_install_git || true
 exec >>"$log" 2>&1
 echo "=== $(date) card=$card engine=$engine round=$round mode=$mode"

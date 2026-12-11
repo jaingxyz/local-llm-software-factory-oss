@@ -63,7 +63,6 @@ def _init_git_repo(path: Path, files: dict[str, str]) -> None:
 def _run_session(tmp_path: Path, repo: Path, prompt: str) -> subprocess.CompletedProcess:
     prompt_file = tmp_path / "prompt.txt"
     prompt_file.write_text(prompt)
-    res = None
     try:
         res = subprocess.run(
             [sys.executable, _SESSION, str(repo), str(prompt_file)],
@@ -71,10 +70,7 @@ def _run_session(tmp_path: Path, repo: Path, prompt: str) -> subprocess.Complete
         )
     except subprocess.TimeoutExpired:
         pytest.skip(f"live session exceeded {_SESSION_TIMEOUT_S}s (model busy?)")
-    assert res is not None and res.returncode == 0, (
-        f"Session failed (rc={res.returncode if res else 'timeout'}):\n"
-        f"STDOUT:\n{res.stdout if res else ''}\nSTDERR:\n{res.stderr if res else ''}"
-    )
+    assert res.returncode == 0, f"Session failed (rc={res.returncode}):\nSTDOUT:\n{res.stdout}\nSTDERR:\n{res.stderr}"
     return res
 
 

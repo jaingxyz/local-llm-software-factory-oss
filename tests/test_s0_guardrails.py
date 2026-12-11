@@ -134,11 +134,9 @@ def test_emit_off_sent_spooled(tmp_path):
     spool = str(tmp_path / "spool.jsonl")
     off = w(tmp_path, "off.yaml", "langfuse_scores: off\n"); on = w(tmp_path, "on.yaml", "langfuse_scores: on\n")
     sent = []
-    off_res = lf.emit(R, off, spool=spool, env={}, poster=lambda *a: sent.append(a) or True)
-    assert off_res == "off" and not sent
+    assert lf.emit(R, off, spool=spool, env={}, poster=lambda *a: sent.append(a) or True) == "off" and not sent
     env = {"LANGFUSE_PUBLIC_KEY": "pk", "LANGFUSE_SECRET_KEY": "sk"}
-    on_res = lf.emit(R, on, spool=spool, env=env, poster=lambda *a: sent.append(a) or True, trace_poster=lambda *a: True)
-    assert on_res == "sent"
+    assert lf.emit(R, on, spool=spool, env=env, poster=lambda *a: sent.append(a) or True, trace_poster=lambda *a: True) == "sent"
     assert len(sent) == 7 and sent[0][2].startswith("Basic ")
     def boom(*a): raise OSError("refused")
     assert lf.emit(R, on, spool=spool, env=env, poster=boom, trace_poster=lambda *a: True) == "spooled"

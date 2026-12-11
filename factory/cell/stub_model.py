@@ -38,8 +38,8 @@ MAX_BODY_BYTES = 1 << 20  # 1 MiB; contract requests are tiny.
 
 def _forced_tool(body: Dict[str, Any]) -> Optional[str]:
     """Return the tool name a request forces, or None."""
-    tools = body.get("tools")
-    if not isinstance(tools, list) or not tools:
+    tools = body.get("tools") or []
+    if not tools:
         return None
     choice = body.get("tool_choice")
     names = [

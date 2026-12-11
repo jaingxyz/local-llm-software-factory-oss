@@ -306,6 +306,13 @@ def run_pass(repo: str, jobs_dir: str, tasks_dir: str, inbox_dir: str, *, apply:
             except Exception as e:  # keep the prune report; record the housekeeping failure
                 rep.errors.append(f"housekeeping failed: {e}")
                 rep.say(f"housekeeping failed: {e}")
+        try:
+            from factory.targets_repo_settings import ensure_target_repo_settings
+            for rec in ensure_target_repo_settings(jobs_dir, tasks_dir, run=gh):
+                rep.say(f"target-repo-settings: {rec['slug']} {rec['decision']} ({rec['reason']})")
+        except Exception as e:  # never abort the pass
+            rep.errors.append(f"target-repo-settings failed: {e}")
+            rep.say(f"target-repo-settings failed: {e}")
     return rep
 
 

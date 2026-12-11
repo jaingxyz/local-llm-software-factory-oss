@@ -36,7 +36,7 @@ class Home:
         Path(self.p.waiting).write_text("{}")
         os.makedirs(os.path.dirname(self.p.report_hook))
         Path(self.p.report_hook).write_text("#!/bin/bash\n# kanban mirror\n" + SYNC_LINE + "echo report\n")
-        os.chmod(self.p.report_hook, 0o700)
+        os.chmod(self.p.report_hook, 0o755)
         Path(self.p.sync_live).write_text("#!/bin/bash\necho sync\n")
         os.makedirs(self.p.jobs)
         os.makedirs(os.path.dirname(self.p.flags))

@@ -96,10 +96,10 @@ FLAG_ALLOWED: dict[str, tuple[str, ...]] = {
 # Every anchor must appear within the cited line range.
 # ---------------------------------------------------------------------------
 JOB_LINE_PINS: dict[str, tuple[str, tuple[str, ...]]] = {
-    "536": ("VERDICT extraction", ("grep -iE '^[*_ #]*VERDICT",)),
-    "611-619": ("verdict echoed to log/status", ('REVIEW route=$route', 'verdict=${v:-none}')),
-    "477-483": ("ALLOW/DENY + read-only review prompt", ("ALLOW=", "DENY=", "READ-ONLY code review")),
-    "625": ("review posted as PR comment", ('gh pr comment "$PRURL"',)),
+    "541": ("VERDICT extraction", ("grep -iE '^[*_ #]*VERDICT",)),
+    "615-623": ("verdict echoed to log/status", ('REVIEW route=$route', 'verdict=${v:-none}')),
+    "482-488": ("ALLOW/DENY + read-only review prompt", ("ALLOW=", "DENY=", "READ-ONLY code review")),
+    "630": ("review posted as PR comment", ('gh pr comment "$PRURL"',)),
 }
 
 

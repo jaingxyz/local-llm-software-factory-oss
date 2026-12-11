@@ -232,7 +232,7 @@ def _unique_content(run: Run, repo: str, sha: str, base: str) -> Optional[bool]:
 def _append_log(path: str, record: Dict[str, object]) -> None:
     os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
     line = json.dumps(record, sort_keys=True) + "\n"
-    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o644)
     try:
         os.write(fd, line.encode("utf-8"))
         os.fsync(fd)
@@ -294,7 +294,7 @@ def cleanup_card(
             _fetch_prune(run, repo, remote)
         refs = _refs(run, repo, remote)
         checked_out = _worktree_branches(run, repo)
-        bases_in_use(tasks_dir, protected)
+        needed_bases = bases_in_use(tasks_dir, protected)
     except RuntimeError as e:
         rep.errors.append(str(e))
         rep.say(f"error: {e}; nothing deleted")

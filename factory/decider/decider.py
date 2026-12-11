@@ -332,7 +332,6 @@ def decide(
         return True, "ok"
 
     pref_allowed, pref_disallow_reason = is_engine_allowed(preferred_str)
-    reason = ""
 
     if pref_allowed:
         # Rule 5: default from flags.engine

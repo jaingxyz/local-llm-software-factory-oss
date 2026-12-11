@@ -267,7 +267,7 @@ def level_of(lesson: Dict[str, Any]) -> str:
 
 def _lesson_id(level: str, target: Optional[str], text: str) -> str:
     key = f"{level}|{target or ''}|{' '.join(sorted(tokens_of(text)))}"
-    return ("lp-" if level == "project" else "lg-") + hashlib.sha256(key.encode()).hexdigest()[:10]
+    return ("lp-" if level == "project" else "lg-") + hashlib.sha1(key.encode()).hexdigest()[:10]
 
 
 @dataclass

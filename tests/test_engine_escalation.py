@@ -252,9 +252,8 @@ def test_stalled_strands_round_at_threshold_queues_claude(env):
     d = _fallback(env, 2)
     assert (d.action, d.to_engine, d.next_round, d.escalated) == ("queue", "claude", 3, True)
     calls = []
-    applied = coder_fallback.apply(d, env["jobs"], env["scripts"], runner=lambda c: calls.append(c) or P(),
-                                   state_dir=env["learn"], tasks_dir=env["tasks"])
-    assert applied
+    assert coder_fallback.apply(d, env["jobs"], env["scripts"], runner=lambda c: calls.append(c) or P(),
+                                state_dir=env["learn"], tasks_dir=env["tasks"])
     wrapper = Path(env["scripts"], f"fj-{CARD}-claude-r3.sh").read_text()
     assert "export FACTORY_REVIEWER=claude" in wrapper and f"factory-run-round.sh\" {CARD} claude 3" in wrapper
     assert any("via escalation coder claude" in " ".join(c) for c in calls)
@@ -449,9 +448,8 @@ def test_empty_hermes_with_declared_claude_fallback_queues_r2(env):
     )
     assert "card Engine line fallback: claude" in d.reason
     calls = []
-    applied = coder_fallback.apply(d, env["jobs"], env["scripts"], runner=lambda c: calls.append(c) or P(),
-                                   state_dir=env["learn"], tasks_dir=env["tasks"])
-    assert applied
+    assert coder_fallback.apply(d, env["jobs"], env["scripts"], runner=lambda c: calls.append(c) or P(),
+                                state_dir=env["learn"], tasks_dir=env["tasks"])
     wrapper = Path(env["scripts"], f"fj-{CARD}-claude-r2.sh").read_text()
     assert "export FACTORY_REVIEWER=claude" in wrapper and f"factory-run-round.sh\" {CARD} claude 2" in wrapper
     assert any("via fallback coder claude" in " ".join(c) for c in calls)
@@ -639,9 +637,8 @@ def test_stalled_strands_round_at_threshold_queues_claude_and_wrapper_keeps_clau
     d = _fallback(env, 2)
     assert (d.action, d.to_engine, d.next_round, d.escalated) == ("queue", "claude", 3, True)
     calls = []
-    applied = coder_fallback.apply(d, env["jobs"], env["scripts"], runner=lambda c: calls.append(c) or P(),
-                                   state_dir=env["learn"], tasks_dir=env["tasks"])
-    assert applied
+    assert coder_fallback.apply(d, env["jobs"], env["scripts"], runner=lambda c: calls.append(c) or P(),
+                                state_dir=env["learn"], tasks_dir=env["tasks"])
     wrapper = Path(env["scripts"], f"fj-{CARD}-claude-r3.sh").read_text()
     assert "export FACTORY_REVIEWER=claude" in wrapper and f"factory-run-round.sh\" {CARD} claude 3" in wrapper
     assert any("via escalation coder claude" in " ".join(c) for c in calls)
@@ -655,9 +652,8 @@ def test_stalled_strands_round_queues_agy_when_escalation_engine_is_agy(env):
     d = _fallback(env, 2)
     assert (d.action, d.to_engine, d.next_round, d.escalated) == ("queue", "agy", 3, True)
     calls = []
-    applied = coder_fallback.apply(d, env["jobs"], env["scripts"], runner=lambda c: calls.append(c) or P(),
-                                   state_dir=env["learn"], tasks_dir=env["tasks"])
-    assert applied
+    assert coder_fallback.apply(d, env["jobs"], env["scripts"], runner=lambda c: calls.append(c) or P(),
+                                state_dir=env["learn"], tasks_dir=env["tasks"])
     wrapper = Path(env["scripts"], f"fj-{CARD}-agy-r3.sh").read_text()
     assert "export FACTORY_REVIEWER=claude" in wrapper and f"factory-run-round.sh\" {CARD} agy 3" in wrapper
     assert any("via escalation coder agy" in " ".join(c) for c in calls)

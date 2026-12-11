@@ -414,8 +414,7 @@ def _engine_round_exists(card: str, jobs_dir: Optional[str], engine: str,
         if not re.fullmatch(rf"{re.escape(card)}\.r\d+\.(status|log)", name):
             continue
         try:
-            with open(os.path.join(jobs_dir, name), encoding="utf-8", errors="replace") as fh:
-                body = fh.read()
+            body = open(os.path.join(jobs_dir, name), encoding="utf-8", errors="replace").read()
         except OSError:
             continue
         if name.endswith(".log"):

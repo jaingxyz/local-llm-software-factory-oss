@@ -1247,15 +1247,14 @@ def queue_pending_draft(card: str, learned_body: str, jobs: Path,
     pending.write_text(json.dumps(payload) + "\n", encoding="utf-8")
     logf = state_dir(state) / "process-pending.log"
     try:
-        with open(logf, "a", encoding="utf-8") as log_fh:
-            subprocess.Popen(
-                [sys.executable, "-m", "factory.learn.local_factory_skill",
-                 "process-pending", "--state", str(state_dir(state))],
-                cwd=str(REPO_ROOT),
-                stdout=log_fh,
-                stderr=subprocess.STDOUT,
-                start_new_session=True,
-            )
+        subprocess.Popen(
+            [sys.executable, "-m", "factory.learn.local_factory_skill",
+             "process-pending", "--state", str(state_dir(state))],
+            cwd=str(REPO_ROOT),
+            stdout=open(logf, "a", encoding="utf-8"),
+            stderr=subprocess.STDOUT,
+            start_new_session=True,
+        )
     except OSError as e:
         _log("hook_error", state, card=card, error=type(e).__name__)
         return {"status": "error", "error": type(e).__name__, "queued": False}

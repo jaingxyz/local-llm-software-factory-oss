@@ -35,8 +35,7 @@ def test_controller_refuses_to_start_while_held_and_resumes_after_release(lp):
     assert lock.gate("c1", 2, "hermes", path=lp, now=lambda: NOW + 90, pid_alive=alive) == lock.EXIT_HELD
     assert requeued == []
     assert lock.release(lp, pid=4242)
-    rc = lock.check(lp, now=lambda: NOW + 120, pid_alive=alive, requeue=lambda i: requeued.append(i) or True)
-    assert rc == 0
+    assert lock.check(lp, now=lambda: NOW + 120, pid_alive=alive, requeue=lambda i: requeued.append(i) or True) == 0
     assert [(i["card"], i["round"], i["engine"]) for i in requeued] == [("c1", 2, "hermes")]
     assert lock.gate("c1", 2, "hermes", path=lp, now=lambda: NOW + 130, pid_alive=alive) == 0
     assert lock.check(lp, now=lambda: NOW + 180, pid_alive=alive, requeue=lambda i: pytest.fail("twice")) == 0

@@ -7,28 +7,6 @@ digest section (digest.py).
 """
 from __future__ import annotations
 
-from typing import TYPE_CHECKING
-
-if TYPE_CHECKING:
-    from factory.flags import self_tuning_mode
-    from factory.selftune.apply import (
-        apply_recommendations,
-        effective_caps,
-        rollback_to_shadow,
-        run_selftune_apply,
-        validate_recommendations,
-    )
-    from factory.selftune.digest import write_digest_section
-    from factory.selftune.shadow import record_shadow_row, run_selftune_shadow
-    from factory.selftune.tuner import (
-        BanditContext,
-        BanditPolicy,
-        EnginePolicy,
-        EngineRecommendation,
-        RulesPolicy,
-        learn,
-    )
-
 # Lazy imports keep `python -m factory.selftune.wired_sampler` (started on
 # every build) and the telemetry hook from loading the tuner/shadow code.
 
@@ -53,9 +31,6 @@ __all__ = [
 
 def __getattr__(name: str):
     """Lazy-load symbols from sub-modules."""
-    if name == "BanditContext":
-        from factory.selftune.tuner import BanditContext
-        return BanditContext
     if name == "BanditPolicy":
         from factory.selftune.tuner import BanditPolicy
         return BanditPolicy

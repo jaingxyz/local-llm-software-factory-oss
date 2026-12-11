@@ -323,6 +323,13 @@ while [ "$_mt" -lt "${MAINT_TRIES:-150}" ]; do
   _mt=$((_mt+1)); sleep "${MAINT_SLEEP:-60}"
 done
 _gh pr merge "$PR" --merge --match-head-commit "$_head" 2>"$GE" || { gecat; ghdown merge; fail "gh pr merge failed ($PR)"; }
+# factory-192: best-effort repo-settings pass (auto-delete merged branches); never fails the merge.
+_ensure_settings(){
+  local _arg
+  if [ -n "$TGT" ]; then _arg=(--slug "$TGT"); else _arg=(--default); fi
+  PYTHONPATH="$_fr${PYTHONPATH:+:$PYTHONPATH}" "$PY" -m factory.targets_repo_settings ensure --apply "${_arg[@]}" --jobs-dir "$J" >/dev/null 2>&1 || true
+}
+_ensure_settings
 # factory-156b: after the merge, the target's local base branch is fast-forwarded only (--ff-only, never reset or
 # force); a base that cannot fast-forward (diverged, dirty) fails. The factory repo's own ff step below is unchanged.
 if [ -n "$TGT" ]; then

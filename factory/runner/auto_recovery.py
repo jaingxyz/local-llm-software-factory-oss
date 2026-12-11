@@ -286,23 +286,18 @@ def decide(
 _FINDING_HEADER_RE = re.compile(
     r'^(?:\s*[-*+]|\s*\d+[\.\)])?\s*(?:\*{1,2})?(BLOCKING|MAJOR|MINOR)(?:\*{1,2})?[:\s]'
 )
-_CRED_LINE_RE = re.compile(
-    r"(tok" + r"en|api[_-]?k" + r"ey|sec" + r"ret|pass" + r"word|au" + r"th|creden" + r"tial)\s*[:=]\s*\S+",
+_SECRET_RE = re.compile(
+    r'(token|api[_-]?key|secret|password|auth|credential)\s*[:=]\s*\S+',
     re.IGNORECASE,
 )
-_NOTE_CHARS = {i: chr(i) for i in range(32, 127)} | {9: "\t", 10: "\n"}
 
 
-def _redact_lines(text: str) -> str:
-    """Filter out lines containing credentials."""
+def _filter_secrets(text: str) -> str:
+    """Filter out lines containing secrets."""
     out = []
     for line in text.splitlines():
-        out.append("[FILTERED] redacted line removed" if _CRED_LINE_RE.search(line) else line)
-    cleaned = "\n".join(out)
-    return "".join(_NOTE_CHARS.get(ord(c), "") for c in cleaned)
-
-
-_filter_secrets = _redact_lines
+        out.append("[FILTERED] secret line removed" if _SECRET_RE.search(line) else line)
+    return "\n".join(out)
 
 
 def _extract_findings(text: str) -> str:
@@ -325,7 +320,7 @@ def _extract_findings(text: str) -> str:
                 cur = []
     if cur:
         findings.append("\n".join(cur).rstrip())
-    return _redact_lines("\n\n".join(findings)) if findings else _redact_lines(text[:2000])
+    return _filter_secrets("\n\n".join(findings)) if findings else _filter_secrets(text[:2000])
 
 
 def _latest_review_findings(jobs_dir: str, card: str) -> str:
@@ -364,7 +359,7 @@ def _build_note_content(plan: RecoveryPlan) -> str:
         f"Status: {plan.stall_status}",
     ]
     if plan.last_log_lines:
-        lines.append(f"Last log lines:\n```\n{_redact_lines(plan.last_log_lines)}\n```")
+        lines.append(f"Last log lines:\n```\n{_filter_secrets(plan.last_log_lines)}\n```")
     lines.append("")
     if plan.review_findings:
         lines.extend(["## Claude's latest review findings", plan.review_findings, ""])
@@ -385,9 +380,8 @@ def write_note(
 ) -> str:
     """Write .note file for next round and return path."""
     path = os.path.join(jobs_dir, f"{plan.card}.r{plan.next_round}.note")
-    note_body = "".join(_NOTE_CHARS.get(ord(c), "") for c in _build_note_content(plan))
-    with open(path, "w", encoding="utf-8") as f:
-        f.write(note_body)
+    with open(path, "w") as f:
+        f.write(_build_note_content(plan))
     return path
 
 
@@ -508,7 +502,7 @@ def _reschedule_deferral(
                 'PY="${PY:-$HOME/.venvs/factory/bin/python}"\n'
                 f'exec "$PY" -m factory.runner.hooks auto-recover {quoted_args}\n')
     # nosemgrep: python.lang.security.audit.insecure-file-permissions.insecure-file-permissions -- intended mode for a private dir or an executable the factory runs
-    os.chmod(path, 0o700)
+    os.chmod(path, 0o755)
 
     cron_cmd = [
         "hermes", "cron", "create", delay,

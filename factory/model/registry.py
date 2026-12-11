@@ -217,11 +217,6 @@ class ModelsResponse(list):
                     ids.append(item)
         super().__init__(ids)
 
-    def __eq__(self, other: object) -> bool:
-        if isinstance(other, ModelsResponse):
-            return super().__eq__(other) and self.raw == other.raw
-        return super().__eq__(other)
-
 
 class ModelClient:
     """Minimal stdlib (urllib) OpenAI-compatible client."""

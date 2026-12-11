@@ -142,6 +142,13 @@ Card specs are parsed by `factory/kanban/cards.py:parse_card_metadata()` for:
 - **Engine allowlist** (`Engine: hermes|strands|agy`) — which engines can run this card
 - **Engine constraints** — `hermes (local) only`, `never agy`, `<engine> allowed` clauses
 
+## After merge: auto-delete merged branches (best-effort)
+
+At job start (`factory-job.sh`, for the card's repo) and again after a merge succeeds (`factory-merge-pr.sh`),
+the factory runs a best-effort pass that sets `delete_branch_on_merge=true` on the
+target repo (only repos owned by `jaingxyz` where the factory has admin rights). It never fails the merge; every
+decision is appended to `jobs/target-repo-settings.jsonl` in the jobs dir that is passed in.
+
 ## After merge: weekly branch and worktree maintenance
 
 GitHub already deletes a PR's head branch on merge. Local branches, remote-tracking refs and card worktrees
@@ -175,6 +182,8 @@ One pass (dry-run and `--apply` alike):
 
 Never forced: no `branch -D`, no `worktree remove --force`, no force-push. This repo merges PRs with merge
 commits (not squash), so `git branch -d` and the is-ancestor check see merged card branches as merged.
+The same pass also applies the auto-delete-head-branches setting for every owned target (see `factory/targets_repo_settings.py`): it reports one `target-repo-settings: <slug> <decision> (<reason>)` line per slug and never aborts the pass on failure. Unlike pruning, it is applied even when the cron runs as a dry run (turning the setting on deletes nothing). Decisions are logged to `jobs/target-repo-settings.jsonl`.
+
 Installed only by `setup_weekly_maintenance_cron` in `ops/install.sh`, which creates the cron only if absent.
 Rollback: `hermes cron remove factory-weekly-maintenance` (and delete
 `~/.hermes/scripts/factory-weekly-maintenance.sh`).

@@ -477,7 +477,7 @@ def rollback(repo: str, reason: str) -> List[str]:
         f"- durable marker: {marker or 'NOT written (state dir unwritable)'}; the skip path stays refused "
         "even if the flags file is reverted, until `python -m factory.runner.agy_vm enable`.",
         "- effect: agy rounds use the factory-62 safe command (--mode accept-edits --sandbox --settings, "
-        + "no skip flag); parallel_slots off (single slot).",
+        "no skip flag); parallel_slots off (single slot).",
         f"- commit so pulls stay clean: git -C {repo} commit -m 'flags: factory-67 rollback' "
         "config/factory-flags.yaml"])
     return changes

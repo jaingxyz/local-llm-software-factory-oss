@@ -183,7 +183,7 @@ fn strip_prefix_nocase<'a>(s: &'a str, prefix: &'a str) -> Option<&'a str> {
 pub fn parse_flags(path: &Path) -> FlagsData {
     match fs::read_to_string(path) {
         Ok(content) if content.trim().is_empty() => FlagsData::default(),
-        Ok(content) => match serde_saphyr::from_str::<FlagsData>(&content) {
+        Ok(content) => match serde_yaml::from_str::<FlagsData>(&content) {
             Ok(f) => f,
             Err(_) => FlagsData::default(),
         },
@@ -195,7 +195,7 @@ pub fn parse_flags(path: &Path) -> FlagsData {
 pub fn parse_caps(path: &Path) -> CostCapsData {
     match fs::read_to_string(path) {
         Ok(content) if content.trim().is_empty() => CostCapsData::default(),
-        Ok(content) => match serde_saphyr::from_str::<CostCapsData>(&content) {
+        Ok(content) => match serde_yaml::from_str::<CostCapsData>(&content) {
             Ok(c) => c,
             Err(_) => CostCapsData::default(),
         },

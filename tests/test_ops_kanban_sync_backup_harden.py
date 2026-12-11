@@ -199,7 +199,7 @@ def test_backup_logs_exception_on_failure(tmp_path):
         assert "attempt 1/5 (mode=ro) failed" in log_text, log_text
         assert "attempt 5/5 (normal connection) failed" in log_text, log_text
     finally:
-        os.chmod(bk, 0o700)  # restore for other tests
+        os.chmod(bk, 0o755)  # restore for other tests
 
 
 def test_no_writes_when_backup_fails(tmp_path):
@@ -229,7 +229,7 @@ def test_no_writes_when_backup_fails(tmp_path):
         # No new tasks should have been created (backup failed, so no writes)
         assert count == 1, f"Expected no writes, but DB has {count} tasks"
     finally:
-        os.chmod(bk, 0o700)
+        os.chmod(bk, 0o755)
 
 
 def test_steady_state_no_new_backups(tmp_path):

@@ -343,7 +343,7 @@ def test_reviews_never_use_hermes_chat():
 @pytest.mark.parametrize("line", [
     # exactly what factory-job.sh writes
     "done engine=hermes tests=0 guest=skip review_route=local-advisory verdict=none "
-    + "local_advisory=APPROVE hold=merge-reviewer-required",
+    "local_advisory=APPROVE hold=merge-reviewer-required",
     # even if a verdict=APPROVE ever got recorded with this route
     "done engine=hermes tests=0 guest=skip review_route=local-advisory verdict=APPROVE",
 ])

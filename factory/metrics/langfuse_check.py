@@ -99,8 +99,7 @@ def inspect_postflight(repo_root: str = REPO_ROOT) -> tuple[bool | None, bool | 
     """(emit() called from postflight?, tokens hard-coded to 0?)."""
     path = os.path.join(repo_root, "factory", "runner", "postflight.py")
     try:
-        with open(path, encoding="utf-8") as fh:
-            src = fh.read()
+        src = open(path).read()
     except OSError:
         return None, None
     called = "langfuse_scores.emit(" in src
@@ -119,11 +118,10 @@ def inspect_telemetry(dirs: tuple[str, ...] = COMPOSE_DIRS) -> dict[str, str | N
         if not os.path.isfile(p):
             continue
         val = None
-        with open(p, errors="replace") as fh:
-            for line in fh:
-                m = re.match(r"^\s*TELEMETRY_ENABLED\s*=\s*([^\s#]+)", line)
-                if m:
-                    val = m.group(1).strip("'\"").lower()
+        for line in open(p, errors="replace"):
+            m = re.match(r"^\s*TELEMETRY_ENABLED\s*=\s*([^\s#]+)", line)
+            if m:
+                val = m.group(1).strip("'\"").lower()
         out[d] = val
     return out
 

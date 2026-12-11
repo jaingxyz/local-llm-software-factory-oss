@@ -345,7 +345,7 @@ def test_readonly_filesystem_does_not_crash(sample_args, tmp_flags_rust_shadow, 
     """When the shadow directory is read-only, the hook silently ignores it."""
     shadow_dir = tmp_path / "state" / "controller"
     shadow_dir.mkdir(parents=True)
-    os.chmod(shadow_dir, 0o500)
+    os.chmod(shadow_dir, 0o555)
     try:
         with patch.object(shadow_hook, "REPO_ROOT", str(tmp_path)):
             # Should not raise
@@ -354,7 +354,7 @@ def test_readonly_filesystem_does_not_crash(sample_args, tmp_flags_rust_shadow, 
                 flags_path=tmp_flags_rust_shadow,
             )
     finally:
-        os.chmod(shadow_dir, 0o700)
+        os.chmod(shadow_dir, 0o755)
     assert not os.path.exists(_shadow_file(tmp_path))
 
 

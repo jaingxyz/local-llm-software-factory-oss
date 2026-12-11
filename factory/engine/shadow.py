@@ -31,12 +31,6 @@ from factory.flags import get_flag
 from factory.runner.hooks import _match_class_p
 
 logger = logging.getLogger("factory.engine.shadow")
-_LOG_CHARS = {i: chr(i) for i in range(32, 127)}
-
-
-def _safe_log(val: object) -> str:
-    """Strip control characters before structured logging."""
-    return "".join(_LOG_CHARS.get(ord(c), "?") for c in str(val))
 
 
 def is_class_p(card: Any, workdir: str | None = None, flags_path: str | None = None) -> bool:
@@ -174,8 +168,8 @@ def _create_isolated_worktree_copy(
                 logger.warning(
                     "Isolated worktree checkout failed (rc=%s) for ref %s: %s",
                     proc_checkout.returncode,
-                    _safe_log(target_ref),
-                    _safe_log(proc_checkout.stderr),
+                    target_ref,
+                    proc_checkout.stderr,
                 )
                 return False
 
@@ -234,7 +228,7 @@ def _create_isolated_worktree_copy(
             with open(pre_push, "w", encoding="utf-8") as f:
                 f.write("#!/bin/sh\necho 'Push forbidden in shadow run' >&2\nexit 1\n")
             # nosemgrep: python.lang.security.audit.insecure-file-permissions.insecure-file-permissions -- intended mode for a private dir or an executable the factory runs
-            os.chmod(pre_push, 0o700)
+            os.chmod(pre_push, 0o755)
             return True
 
     # Fallback for non-git directories: copy tree while excluding heavy/build folders
@@ -406,14 +400,14 @@ def run_shadow(
         if not primary_workdir or not os.path.exists(primary_workdir):
             logger.warning(
                 "Shadow run skipped: primary workdir missing or nonexistent for card %s: %s",
-                _safe_log(card_id),
-                _safe_log(primary_workdir),
+                card_id,
+                primary_workdir,
             )
             return None
 
         # Refuse class-P cards
         if is_class_p(card, workdir=primary_workdir, flags_path=flags_path):
-            logger.info("Refusing shadow run for class-P card %s", _safe_log(card_id))
+            logger.info("Refusing shadow run for class-P card %s", card_id)
             return None
 
         now = clock or time.monotonic

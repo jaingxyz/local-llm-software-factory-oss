@@ -246,16 +246,14 @@ def test_critical_never_loops_local_rounds_and_recovery_reenables_them(tmp_path,
     assert queued == [] and store.load()["paused"]
     # Headroom is back but pressure is still critical: the pause holds.
     requeued = []
-    rc_crit = md.tick(store, _md_cfg(), probe_fn=lambda: ma.MemorySnapshot(available_mb=20000),
-                      report=lambda *a, **k: None, requeue=lambda i: requeued.append(i) or True, jobs_dir=j)
-    assert rc_crit == 6
+    assert md.tick(store, _md_cfg(), probe_fn=lambda: ma.MemorySnapshot(available_mb=20000),
+                   report=lambda *a, **k: None, requeue=lambda i: requeued.append(i) or True, jobs_dir=j) == 6
     assert md.gate(CARD, 2, "hermes", store, _md_cfg(), probe_fn=lambda: ma.MemorySnapshot(available_mb=20000),
                    report=lambda *a, **k: None, jobs_dir=j) == 6
     # Back to ok: the pause ends and the local continuation is re-queued.
     _set_level(j, "ok", NOW)
-    rc_ok = md.tick(store, _md_cfg(), probe_fn=lambda: ma.MemorySnapshot(available_mb=20000),
-                    report=lambda *a, **k: None, requeue=lambda i: requeued.append(i) or True, jobs_dir=j)
-    assert rc_ok == 0
+    assert md.tick(store, _md_cfg(), probe_fn=lambda: ma.MemorySnapshot(available_mb=20000),
+                   report=lambda *a, **k: None, requeue=lambda i: requeued.append(i) or True, jobs_dir=j) == 0
     assert [(i["round"], i["engine"]) for i in requeued] == [(2, "hermes")]
     # And a fresh one-off memory stop stays local again.
     store2 = md.PauseStore(str(tmp_path / "state2"))

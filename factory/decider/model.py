@@ -37,7 +37,6 @@ from __future__ import annotations
 
 import argparse
 import json
-import math
 import os
 import sys
 import urllib.error
@@ -379,7 +378,7 @@ def _parse_probabilities(data: Any, options: Sequence[str]) -> Optional[Dict[str
                 f = float(v)
             except (TypeError, ValueError):
                 continue
-            if not math.isnan(f) and f >= 0:
+            if f >= 0 and f == f:  # not NaN
                 clean[k] = f
     total = sum(clean.values())
     if not clean or total <= 0:

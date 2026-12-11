@@ -149,6 +149,14 @@ and refuses anything not listed or with an owner other than the configured one
 `~/code/factory-wt/<card>` worktree; other targets use
 `~/code/factory-wt/<target>/<card>`.
 
+## Auto-delete merged branches (best-effort)
+
+Adding a target (editing `config/targets.yaml`) needs no manual GitHub setting. On first use, each job (`factory-job.sh`, at job start) runs `python -m factory.targets_repo_settings ensure --slug <card's repo> --apply`, and after a successful merge `factory-merge-pr.sh` runs the same check again. For each resolved target slug it PATCHes only `delete_branch_on_merge=true` when the factory has admin rights on a repo owned by `jaingxyz` (case-insensitive; never a fork's parent or source repo); anything else is logged and skipped. The pass is best-effort (never fails the merge) and logs every decision to `jobs/target-repo-settings.jsonl` in the jobs dir that is passed in; the module creates that file at runtime and it is not committed.
+
+## Auto-delete-merged-branches setting (weekly)
+
+`python -m factory.targets_repo_settings ensure` (CLI: `ensure [--slug X | --default] [--apply]`) reads each target repo's `delete_branch_on_merge` setting, and with `--apply` PATCHes `delete_branch_on_merge=true` (only that field, never `visibility`/`private`). The weekly maintenance pass (`factory/maintenance/weekly.py`, `run_pass`) calls it after housekeeping, reporting one `target-repo-settings: <slug> <decision> (<reason>)` line per slug and appending any exception to the report errors so the pass never aborts. The collector gathers slugs from `config/targets.yaml` plus distinct `Repo:` lines in `tasks/*.md`, resolves each via `factory.targets.resolve`, dedupes and logs/skips unresolvable values. Ownership guard: only act when `permissions.admin` is true and the owner is `jaingxyz` (case-insensitive); never follow a fork's parent/source repo. Fails closed (gh missing/unauthenticated/network error/bad JSON): skip, log, exit 0. Decisions are appended to `jobs/target-repo-settings.jsonl` in the jobs dir passed in.
+
 ## Implemented so far: factory-job.sh uses the resolver
 
 The target-repo guard in `ops/hermes/factory-job.sh` keeps the old fast path: no

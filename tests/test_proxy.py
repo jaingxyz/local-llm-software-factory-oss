@@ -128,9 +128,7 @@ def test_ledger_never_contains_text(stack):
     _call(port, "/v1/chat/completions", {"messages": [SECRET]}, {"X-Factory-Engine": "chat"})
     _call(port, "/v1/chat/completions", {"stream": True, "messages": [SECRET]}, {"X-Factory-Engine": "chat"})
     assert len(_rows(ledger, 2)) == 2
-    with open(ledger, encoding="utf-8") as fh:
-        ledger_text = fh.read()
-    assert SECRET not in ledger_text
+    assert SECRET not in open(ledger).read()
 
 
 def test_path_prefix_tags(stack):

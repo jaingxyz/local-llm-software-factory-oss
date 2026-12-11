@@ -828,11 +828,13 @@ def cmd_sync(args: argparse.Namespace) -> int:
             fresh_install.record_path(), str(exported_tree), datetime.now(timezone.utc),
         )
 
+    defer, defer_reason = False, ""
     if gate == "pass":
         state["fresh_install"] = "pass"
         state["fresh_install_detail"] = "passing live e2e already recorded for this exact tree in the last 7 days"
         state["deferred_streak"] = 0
     elif args.skip_e2e:
+        defer, defer_reason = True, "--skip-e2e"
         state["fresh_install"] = "deferred"
         state["fresh_install_detail"] = "--skip-e2e"
         state["push"] = "awaiting sign-off" if not sign_off_present(sign_off) else "held"
@@ -985,11 +987,11 @@ def spawn_idle_window(args: argparse.Namespace) -> None:
     log = oss_idle_window.log_path()
     try:
         log.parent.mkdir(parents=True, exist_ok=True)
-        with open(log, "a", encoding="utf-8") as out:
-            subprocess.Popen(  # noqa: S603 - fixed argv, no shell
-                cmd, stdin=subprocess.DEVNULL, stdout=out, stderr=subprocess.STDOUT,
-                start_new_session=True, cwd=os.getcwd(), env=dict(os.environ),
-            )
+        out = open(log, "a", encoding="utf-8")  # noqa: SIM115 - handed to the child
+        subprocess.Popen(  # noqa: S603 - fixed argv, no shell
+            cmd, stdin=subprocess.DEVNULL, stdout=out, stderr=subprocess.STDOUT,
+            start_new_session=True, cwd=os.getcwd(), env=dict(os.environ),
+        )
         print(f"OSS sync: e2e deferred repeatedly; started the idle window (log {log})")
     except OSError as exc:
         print(f"OSS sync: could not start the idle window: {exc}", file=sys.stderr)

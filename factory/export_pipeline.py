@@ -43,7 +43,6 @@ EXPORT_TEMPLATES = (
     ("ops/oss/codeql.yml", ".github/workflows/codeql.yml"),
     ("ops/oss/semgrep.yml", ".github/workflows/semgrep.yml"),
     ("ops/oss/scorecard.yml", ".github/workflows/scorecard.yml"),
-    ("ops/oss/dependabot-auto-merge.yml", ".github/workflows/dependabot-auto-merge.yml"),
     ("ops/oss/dependabot.yml", ".github/dependabot.yml"),
     ("ops/oss/SECURITY.md", "SECURITY.md"),
 )

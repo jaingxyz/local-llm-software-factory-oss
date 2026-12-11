@@ -11,14 +11,6 @@ The re-export is lazy so importing other runner submodules (or running
 """
 from __future__ import annotations
 
-from typing import TYPE_CHECKING
-
-if TYPE_CHECKING:
-    from factory.runner.decider_shadow import (
-        run_decider_shadow,
-        run_decider_shadow_from_probes,
-    )
-
 __all__ = ["run_decider_shadow", "run_decider_shadow_from_probes"]
 
 

@@ -229,9 +229,8 @@ def test_probe_failure_no_agy_route_and_needs_action(env):
     d = _decide(env, probe=lambda: ProbeResult(False, "permission auto-denied in headless mode"))
     assert d.action == "needs-action"
     assert d.reason == "agy headless unavailable: permission auto-denied in headless mode"
-    applied = coder_fallback.apply(d, env["jobs"], env["scripts"], runner=lambda c: calls.append(c) or P(),
-                                   state_dir=env["learn"])
-    assert applied is False
+    assert coder_fallback.apply(d, env["jobs"], env["scripts"], runner=lambda c: calls.append(c) or P(),
+                                state_dir=env["learn"]) is False
     assert not any("cron" in c for c in calls)
     assert os.listdir(env["scripts"]) == []
     reports = [c for c in calls if c[2:3] == ["needs-action"]]
@@ -289,9 +288,8 @@ def test_queue_writes_wrapper_cron_and_decision_row(env):
     _task(env)
     calls = []
     d = _decide(env)
-    applied = coder_fallback.apply(d, env["jobs"], env["scripts"], runner=lambda c: calls.append(c) or P(),
-                                   state_dir=env["learn"])
-    assert applied is True
+    assert coder_fallback.apply(d, env["jobs"], env["scripts"], runner=lambda c: calls.append(c) or P(),
+                                state_dir=env["learn"]) is True
     wrapper = Path(env["scripts"], f"fj-{CARD}-agy-r2.sh").read_text()
     assert "export FACTORY_REVIEWER=claude" in wrapper  # Claude stays the reviewer
     assert f"factory-run-round.sh\" {CARD} agy 2" in wrapper  # factory-63 detached wrapper

@@ -104,7 +104,7 @@ def build_and_install(repo: str, binary: str, backup_dir: str, runner: Runner = 
         tmp = binary + ".new"
         shutil.copy2(built, tmp)
         # nosemgrep: python.lang.security.audit.insecure-file-permissions.insecure-file-permissions -- intended mode for a private dir or an executable the factory runs
-        os.chmod(tmp, 0o700)
+        os.chmod(tmp, 0o755)
         os.replace(tmp, binary)
         return {"ok": True, "backup": backup_path}
     except (OSError, subprocess.SubprocessError) as e:

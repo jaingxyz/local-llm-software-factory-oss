@@ -31,15 +31,6 @@ def normalize_url(url: str | None) -> str:
     return urllib.parse.urlunparse((p.scheme, netloc, p.path.rstrip("/"), p.params, p.query, p.fragment))
 
 
-_ENV_IDENT_CHARS = {
-    ord(c): c for c in "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_"
-}
-
-
-def _clean_env_identifier(raw: str) -> str:
-    return "".join(_ENV_IDENT_CHARS[ord(c)] for c in raw if ord(c) in _ENV_IDENT_CHARS)
-
-
 def env_vars(ep: Endpoint) -> dict[str, str]:
     """Environment variables exported by ``env`` for endpoint *ep* (ordered)."""
     env = {
@@ -51,9 +42,7 @@ def env_vars(ep: Endpoint) -> dict[str, str]:
     if ep.name != "DIRECT":
         env["MODEL_ENDPOINT"] = ep.name
     if ep.api_key_env:
-        clean_ident = _clean_env_identifier(ep.api_key_env)
-        if clean_ident:
-            env["MODEL_API_KEY_ENV"] = clean_ident
+        env["MODEL_API_KEY_ENV"] = ep.api_key_env
     env["MODEL_LOCAL"] = "true" if ep.local else "false"
     env["MODEL_CONTEXT_LIMIT"] = str(ep.context_limit)
     return env

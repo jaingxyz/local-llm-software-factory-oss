@@ -258,7 +258,7 @@ def test_check_mode_passes_on_committed_example():
 @pytest.mark.parametrize("bad", [
     "model:\n  api_key: sk-leaked-0000aaaa1111\n",
     "# api_key: sk-leaked-in-comment-0000\n",
-    "model:\n  command: /Users" + "/realperson/bin/x\n",
+    "model:\n  command: /Users" "/realperson/bin/x\n",
     "model:\n  token: plain\n",
     "model:\n  id: 0f8fad5b-d9cb-469f-a165-70867728950e\n",
 ])

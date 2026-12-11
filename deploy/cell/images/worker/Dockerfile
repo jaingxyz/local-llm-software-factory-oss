@@ -8,7 +8,7 @@
 # config/repos.yaml.  Local build only — never pushed (see deploy/cell/README.md).
 #
 #   docker build -f deploy/cell/images/worker/Dockerfile -t factory-cell-worker:local .
-FROM python:3.15-slim@sha256:41ffdbb4535cfbbf0217721cee1e491b961b3e72f2bd53b5504317a11f3ad381
+FROM python:3.15-slim
 
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
@@ -22,8 +22,8 @@ RUN apt-get update \
     && rm -rf /var/lib/apt/lists/* \
     && git config --system --add safe.directory /work
 
-COPY deploy/cell/images/worker/requirements.lock /tmp/worker-requirements.lock
-RUN pip install --require-hashes -r /tmp/worker-requirements.lock && rm /tmp/worker-requirements.lock
+COPY deploy/cell/images/worker/requirements.txt /tmp/worker-requirements.txt
+RUN pip install -r /tmp/worker-requirements.txt && rm /tmp/worker-requirements.txt
 
 WORKDIR /opt/factory
 COPY factory/ /opt/factory/factory/

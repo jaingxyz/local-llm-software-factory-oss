@@ -40,6 +40,7 @@ Every factory PR stands on its own: the title says what changed, and the body co
 - **Matching.** PRs are found by branch (`gh pr list --head card/<card>`), never by title, so a descriptive title cannot match a card name. `extract_card_id` reads the hidden comment first, then the old visible `Factory card <card>` wording, for PRs opened before this change.
 - **Later rounds, legacy stubs.** If an open PR was opened by an older `factory-job.sh` with the auto-opened stub body (`Factory card <card> (auto-opened by factory-job.sh …)`), the next `prepare` call replaces the title and body in full. A human-edited body that has had the generator markers removed stays frozen.
 - **Merge gate.** `factory-merge-pr.sh` runs `python -m factory.pr_description check` on the live PR title and body (card id required in the hidden comment), with `--repo "$R" --range "origin/$B..<head>"` so the PR's commit messages are leak-checked too, and refuses the merge when the check fails. This is the backstop when a stale installed `factory-job.sh` still opens stub PRs.
+- **Auto-delete head branches (best-effort).** After a successful `gh pr merge`, the merge helper runs `python -m factory.targets_repo_settings ensure --apply` (`factory/targets_repo_settings.py`); `factory-job.sh` runs the same check for the card's slug at job start, before any build. It reads the repo, acts only when the caller is an admin and the owner is `jaingxyz` (case-insensitive, never a fork's upstream), sends one PATCH with only `-f delete_branch_on_merge=true`, and reads back to confirm. Every decision is appended to the runtime log `jobs/target-repo-settings.jsonl`. A missing/unauthenticated/erroring `gh`, bad JSON, or a skipped decision never fails the merge; the check exits 0.
 - **Install drift.** After a successful merge, `python -m factory.install_drift` compares the host copies in `~/.hermes/scripts/` and `~/.hermes/bin/` to the `ops/install.sh` FILES table. It never overwrites a host file. A mismatch is a `needs-action` report (`stale`, `missing`, or `host-diverged` when the host copy is newer and different). `factory-merge-pr.sh` does not copy the PR body or hidden comment into the merge commit message.
 
 ## Claude review
@@ -50,9 +51,9 @@ After each round, Claude reviews the PR and returns a verdict:
 - **CHANGES REQUESTED** — Issues found; fix round queued
 - **NONE** — No verdict yet (provisional)
 
-The verdict line in the review file is `VERDICT: CHANGES REQUESTED` (with a space, not an underscore or hyphen). See `factory-job.sh:536` (VERDICT extraction) and `:611-619` (echo verdict reported to user).
+The verdict line in the review file is `VERDICT: CHANGES REQUESTED` (with a space, not an underscore or hyphen). See `factory-job.sh:541` (VERDICT extraction) and `:615-623` (echo verdict reported to user).
 
-Read-only review prompt is constructed in `factory-job.sh:477-483` with `ALLOW`/`DENY` tool lists. The review output (with `VERDICT:` line) is written to `<card>.r<N>.review.md` in `~/.hermes/handoffs/jobs/`. If the PR exists, the review is posted as a GitHub comment (`factory-job.sh:625`).
+Read-only review prompt is constructed in `factory-job.sh:482-488` with `ALLOW`/`DENY` tool lists. The review output (with `VERDICT:` line) is written to `<card>.r<N>.review.md` in `~/.hermes/handoffs/jobs/`. If the PR exists, the review is posted as a GitHub comment (`factory-job.sh:630`).
 
 Review findings are written to `<card>.r<N>.review.md` in `~/.hermes/handoffs/jobs/`. Findings are categorized as:
 
@@ -66,7 +67,7 @@ Claude's verdict is extracted from the review file (`VERDICT:` line) and the sta
 
 ## Code review (read-only Claude)
 
-The review prompt is constructed in `factory-job.sh:477-483` and includes:
+The review prompt is constructed in `factory-job.sh:482-488` and includes:
 
 - A list of allowed tools (read-only) — the prompt specifies `ALLOW` and `DENY` tool lists to constrain Claude to read-only review operations
 - The PR diff and the job's test results: the test step's mode (`affected` or `full`), rc and seconds, its log `<card>.r<N>.tests.log` and the affected-file list `<card>.r<N>.tests.affected`. The reviewer does not rerun the full suite; it may run targeted test files through the sandboxed `review-tests` step (factory-81, see `docs/batched-testing.md`). The merge gate still runs the full suite.
@@ -76,7 +77,7 @@ The review prompt is constructed in `factory-job.sh:477-483` and includes:
 - Findings must be real and evidenced (each points at a `file:line` or a concrete failing behavior). Style nitpicks and speculative suggestions do not block approval; list them as optional notes at most, never as BLOCKING or MAJOR. Only BLOCKING or MAJOR findings yield `VERDICT: CHANGES REQUESTED`
 - The factory-97 design-impact rule: no `docs/design/` change and no `Design impact: none — <reason>` line is BLOCKING (see [Design-impact gate](#design-impact-gate-factory-97))
 
-The review output is written to `<card>.r<N>.review.md` in `~/.hermes/handoffs/jobs/`. If the PR exists on GitHub, the review is posted as a GitHub comment (`factory-job.sh:625`).
+The review output is written to `<card>.r<N>.review.md` in `~/.hermes/handoffs/jobs/`. If the PR exists on GitHub, the review is posted as a GitHub comment (`factory-job.sh:630`).
 
 ## Frontier CLIs are optional; Claude stays the merge reviewer (factory-106)
 
@@ -179,7 +180,7 @@ Checker: `ops/hermes/design-impact-check.sh` (wraps `python -m factory.docs.cli 
 Where it is enforced:
 
 - **Builder prompt** (`factory-job.sh`, build mode): states the rule, so the engine updates `docs/design/` or writes the exemption line in a commit message. Factory-opened PR bodies are generated, so for factory cards the exemption normally lives in a commit message.
-- **Claude review prompt** (`factory-job.sh:477-483`): the reviewer checks `git diff --name-only` and `git log` for the branch and must report a missing design touch plus missing exemption line as BLOCKING (so the verdict cannot be APPROVE), and a design-doc change that leaves the Current plan section untouched without a `Plan update: none — <reason>` line as BLOCKING, and a design doc left stale by the change as MAJOR.
+- **Claude review prompt** (`factory-job.sh:482-488`): the reviewer checks `git diff --name-only` and `git log` for the branch and must report a missing design touch plus missing exemption line as BLOCKING (so the verdict cannot be APPROVE), and a design-doc change that leaves the Current plan section untouched without a `Plan update: none — <reason>` line as BLOCKING, and a design doc left stale by the change as MAJOR.
 - **`factory-merge-pr.sh`** (step 10 above): reads the PR body with `gh pr view --json body` and runs the checker on the fetched PR head. Any non-zero rc, or a PR body that cannot be read, refuses the merge before pytest and before `gh pr merge`.
 
 This gate is separate from the factory-55b docs↔code drift gate (`ops/hermes/docs-drift-check.sh`, [docs-code-drift.md](../docs-code-drift.md)), which checks that specific doc claims still match the code. The drift gate runs on every round; the design-impact gate runs per PR.
@@ -251,6 +252,19 @@ Factory-repo cards (no `Repo:` line or the default target) are untouched by this
 
 The script is at `~/.hermes/bin/factory-merge-pr.sh` (external to this repo).
 
+
+### Auto-delete merged branches (best-effort)
+
+The job gate (`ops/hermes/factory-job.sh`, at job start, for the card's slug) and, after a successful merge, the
+merge path (`ops/hermes/factory-merge-pr.sh`) run
+`python -m factory.targets_repo_settings ensure --apply`, which PATCHes the target repo with only
+`delete_branch_on_merge=true` when the factory has admin rights on a repo owned by `jaingxyz` (case-insensitive;
+never a fork or parent repo). It is best-effort: any failure is swallowed and never fails the merge. Every
+decision is appended to `jobs/target-repo-settings.jsonl` in the jobs dir that is passed in.
+
+### Auto-delete-head-branches setting (weekly)
+
+The weekly maintenance pass also ensures GitHub's "automatically delete head branches" setting is on for every owned target repo (`factory/targets_repo_settings.py`). It reads each repo once, acts only when the caller is an admin and the owner is `jaingxyz` (never a fork's parent/source repo), PATCHes only `delete_branch_on_merge=true` (never `visibility` or `private`), confirms the read-back, and logs every decision to `jobs/target-repo-settings.jsonl`. gh failure, bad JSON or any exception skips the slug and is recorded in the report errors; the pass never aborts. The setting is applied even though the weekly cron is otherwise a dry run: turning it on deletes nothing, so it is not gated by `--apply`.
 
 ### Finished-card branch cleanup
 

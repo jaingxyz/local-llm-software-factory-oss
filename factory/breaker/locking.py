@@ -25,7 +25,7 @@ def locked(path: str):
                 _held[lock_path][1] -= 1
             return
         os.makedirs(os.path.dirname(lock_path), exist_ok=True)
-        fd = os.open(lock_path, os.O_RDWR | os.O_CREAT, 0o600)
+        fd = os.open(lock_path, os.O_RDWR | os.O_CREAT, 0o644)
         try:
             fcntl.flock(fd, fcntl.LOCK_EX)
             _held[lock_path] = [fd, 1]
