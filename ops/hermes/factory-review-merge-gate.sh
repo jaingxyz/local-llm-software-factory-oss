@@ -74,7 +74,25 @@ fi
 WT="$HOME/code/factory-wt/$CARD"
 # factory-156c: a non-default target's card worktree is the resolver's worktree_dir (<worktree_root>/<name>/<card>).
 [ -n "$TGT" ] && [ -n "$TWT" ] && WT="$TWT"
-if [ -d "$WT" ]; then git -C "$WT" push -q origin "card/$CARD:refs/heads/card/$CARD" && echo "pushed card/$CARD (fast-forward only, no force)" || echo "push of card/$CARD failed or not fast-forward; merging the PR as it is on GitHub"; fi
+# Card branch sync (docs/design/review-and-merge.md "Card branch sync"): split pieces of one card edit the same
+# files, so once one piece merges the next approved piece conflicts with the base. factory-card-sync.sh fetches,
+# replaces a stale remote card branch with the locally rewritten (rebased) reviewed head, lease-pinned, card branch only, and merges
+# origin/<base> into the card branch when that merge is clean. A conflicting merge is aborted and leaves a
+# "merge origin/<base>" note for the next fix round; the gate then stops with a clear .failed instead of calling
+# the merge helper on a PR GitHub already reports as conflicting. FACTORY_CARD_SYNC=0 restores the old push.
+_sync_base=${FACTORY_BASE:-main}
+if [ -n "$TGT" ]; then _sync_base=$(printf '%s\n' "$_tgt" | sed -n 's/^base: //p' | head -1); [ -n "$_sync_base" ] || _sync_base=main; fi
+_sync="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/factory-card-sync.sh"; [ -x "$_sync" ] || _sync="$HOME/.hermes/bin/factory-card-sync.sh"
+if [ -d "$WT" ] && [ "${FACTORY_CARD_SYNC:-1}" != 0 ] && [ -x "$_sync" ]; then
+  "$_sync" "$WT" "$CARD" "$_sync_base" "$J/$CARD.r$((RN+1)).note"; _src=$?
+  if [ $_src -eq 3 ]; then
+    echo "card branch conflicts with $_sync_base; needs a fix round that merges origin/$_sync_base (note: jobs/$CARD.r$((RN+1)).note)"
+    [ -f "$T/$CARD.failed" ] || printf 'merge conflict with %s for %s r%s (%s): needs a fix round that merges origin/%s; see jobs/%s.r%s.note\n' \
+      "$_sync_base" "$CARD" "$RN" "$TS" "$_sync_base" "$CARD" "$((RN+1))" > "$T/$CARD.failed"
+    "$HOME/.hermes/bin/factory-report.sh" "$CARD" needs-action "r$RN approved but the branch conflicts with $_sync_base; needs a fix round that merges origin/$_sync_base (note jobs/$CARD.r$((RN+1)).note)" || true
+    exit 1
+  fi
+elif [ -d "$WT" ]; then git -C "$WT" push -q origin "card/$CARD:refs/heads/card/$CARD" && echo "pushed card/$CARD (fast-forward only, no force)" || echo "push of card/$CARD failed or not fast-forward; merging the PR as it is on GitHub"; fi
 # factory-136: non-blocking leak-check warning (forbid-list over the merge head; never fails the merge).
 _LEAK_TMP=$(mktemp -d)
 _LEAK_OUT="$_LEAK_TMP/tree"

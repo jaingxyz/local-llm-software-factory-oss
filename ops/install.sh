@@ -242,6 +242,7 @@ declare -a FILES=(
   "factory-detach.sh:$BIN_DIR/factory-detach.sh"
   "factory-run-round.sh:$BIN_DIR/factory-run-round.sh"
   "factory-review-merge-gate.sh:$BIN_DIR/factory-review-merge-gate.sh"
+  "factory-card-sync.sh:$BIN_DIR/factory-card-sync.sh"
   "factory-memgate.sh:$BIN_DIR/factory-memgate.sh"
   "factory-runtime-cap.py:$BIN_DIR/factory-runtime-cap.py"
   "factory-status-reaper.sh:$SCRIPTS_DIR/factory-status-reaper.sh"

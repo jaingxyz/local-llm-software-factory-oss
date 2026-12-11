@@ -241,3 +241,99 @@ def test_no_delete_branch_no_force_no_push_to_main(tmp_path):
     assert "--delete-branch" not in s and "push --force" not in s and "--force" not in s
     # The only push in the gate is the card branch refspec (fast-forward, no force).
     assert "refs/heads/card/$CARD" in s
+
+
+# --- end-to-end card branch sync through the real gate ------------------------------------------
+
+import subprocess as _sp
+
+
+def _git_env():
+    return dict(os.environ, GIT_AUTHOR_NAME="t", GIT_AUTHOR_EMAIL="t@example.invalid",
+                GIT_COMMITTER_NAME="t", GIT_COMMITTER_EMAIL="t@example.invalid",
+                GIT_TERMINAL_PROMPT="0")
+
+
+def _git(cwd, *args):
+    return _sp.run(["git", "-C", str(cwd), *args], capture_output=True, text=True, check=True, env=_git_env())
+
+
+def _setup_gate_repo(tmp_path, home, conflict=False):
+    """Bare origin + main clone + a card worktree under $HOME/code/factory-wt/<card>."""
+    origin = tmp_path / "origin.git"
+    _sp.run(["git", "init", "-q", "--bare", "-b", "main", str(origin)], check=True, env=_git_env())
+    main = tmp_path / "repo"
+    _sp.run(["git", "clone", "-q", str(origin), str(main)], check=True, env=_git_env())
+    (main / "shared.txt").write_text("a\nb\nc\n")
+    _git(main, "add", "shared.txt")
+    _git(main, "commit", "-q", "-m", "base")
+    _git(main, "push", "-q", "origin", "main")
+    wt = home / "code" / "factory-wt" / CARD
+    wt.parent.mkdir(parents=True, exist_ok=True)
+    _git(main, "worktree", "add", "-q", "-b", f"card/{CARD}", str(wt), "origin/main")
+    # card change
+    (wt / "card.txt").write_text("x\n")
+    if conflict:
+        (wt / "shared.txt").write_text("a\nCARD\nc\n")
+    _git(wt, "add", ".")
+    _git(wt, "commit", "-q", "-m", "card change")
+    _git(wt, "push", "-q", "origin", f"card/{CARD}:refs/heads/card/{CARD}")
+    # sibling change on main
+    _git(main, "checkout", "-q", "main")
+    if conflict:
+        (main / "shared.txt").write_text("a\nSIBLING\nc\n")
+        _git(main, "add", "shared.txt")
+    else:
+        (main / "other.txt").write_text("sibling\n")
+        _git(main, "add", "other.txt")
+    _git(main, "commit", "-q", "-m", "sibling change")
+    _git(main, "push", "-q", "origin", "main")
+    return origin, main, wt
+
+
+def _run_gate_with_repo(home, tmp_path):
+    _stub_merge(home)
+    env = _env(home)
+    env.update(_git_env())
+    env["HOME"] = str(home)  # _git_env() carries the real HOME; keep the temp one
+    env["FACTORY_TARGETS_CONFIG"] = str(tmp_path / "targets.yaml")
+    (tmp_path / "targets.yaml").write_text(_targets_yaml(home))
+    return _sp.run(["bash", str(GATE_SH), CARD, "1"], env=env, capture_output=True, text=True, timeout=120)
+
+
+def test_gate_stops_on_conflict_and_writes_failed_and_note(tmp_path):
+    """Card branch conflicts with the base: the gate exits 1, does not call the merge helper,
+    writes the .failed text naming the base and the note path, and writes the next-round note."""
+    home = _home(tmp_path)
+    _status(home, 1, f"done engine=claude tests=0 guest=skip review_route={CLAUDE_NATIVE} verdict=APPROVE")
+    _write_task(home, "Data class: O.\n")
+    _setup_gate_repo(tmp_path, home, conflict=True)
+    res = _run_gate_with_repo(home, tmp_path)
+    assert res.returncode == 1, res.stdout + res.stderr
+    assert not (home / "merge-pr-args.log").exists(), "the merge helper must not be called on conflict"
+    failed = home / ".hermes" / "handoffs" / "tasks" / f"{CARD}.failed"
+    assert failed.exists(), res.stdout + res.stderr
+    text = failed.read_text()
+    assert "conflict" in text and "main" in text and f"r2.note" in text, text
+    note = home / ".hermes" / "handoffs" / "jobs" / f"{CARD}.r2.note"
+    assert note.exists(), res.stdout + res.stderr
+    assert "git merge --no-edit origin/main" in note.read_text()
+    assert "shared.txt" in note.read_text()
+
+
+def test_gate_merges_clean_branch_and_calls_merge_helper(tmp_path):
+    """Card branch merges cleanly with the base: the gate calls the merge helper and the branch
+    now contains origin/main."""
+    home = _home(tmp_path)
+    _status(home, 1, f"done engine=claude tests=0 guest=skip review_route={CLAUDE_NATIVE} verdict=APPROVE")
+    _write_task(home, "Data class: O.\n")
+    origin, main, wt = _setup_gate_repo(tmp_path, home, conflict=False)
+    res = _run_gate_with_repo(home, tmp_path)
+    assert res.returncode == 0, res.stdout + res.stderr
+    assert CARD in _merge_log(home), res.stdout + res.stderr
+    r = _sp.run(["git", "-C", str(wt), "merge-base", "--is-ancestor", "origin/main", "HEAD"],
+                capture_output=True, text=True, env=_git_env())
+    assert r.returncode == 0, "the card branch should contain origin/main after the sync"
+    r = _sp.run(["git", "-C", str(origin), "merge-base", "--is-ancestor", "main", f"card/{CARD}"],
+                capture_output=True, text=True, env=_git_env())
+    assert r.returncode == 0, "the remote card branch should contain main after the sync"

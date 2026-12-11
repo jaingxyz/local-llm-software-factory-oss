@@ -797,6 +797,26 @@ def cap_gate(r):
         return "rejected", m, "blocked"
     return "rejected", f"round {n} exceeds the card's round cap {cap}: {pol['reason']}", "needs-action"
 
+def write_round_note(r, card, n):
+    """Hand a fix_round request's note to the engine: factory-job.sh adds jobs/<card>.r<n>.note to the
+    round prompt. Before this the note was only logged, so a "rebase onto main" request never reached the
+    coder. An existing note (e.g. a card-sync conflict note) is kept and the request note is appended."""
+    note = str(r.get("note") or "").strip()
+    if not note:
+        return None
+    line = f"REQUEST NOTE (from {r.get('from') or 'request'}): {note}"
+    path = os.path.join(J, f"{card}.r{n}.note")
+    try:
+        existing = open(path, encoding="utf-8").read() if os.path.exists(path) else ""
+        if line in existing.splitlines():
+            return path
+        with open(path, "a", encoding="utf-8") as f:
+            f.write(line + "\n")
+    except OSError as e:
+        log(f"round note for {card} r{n} not written: {type(e).__name__}")
+        return None
+    return path
+
 def launch_fix_round(r, name):
     card, n = r["card"], r["round"]
     if status(card, n) or os.path.exists(os.path.join(J, f"{card}.merged")):
@@ -805,6 +825,7 @@ def launch_fix_round(r, name):
     if why:
         return "waiting", why, False
     rid = re.sub(r"[^A-Za-z0-9_.-]", "-", str(r.get("id") or name.rsplit(".", 1)[0]))[:60]
+    write_round_note(r, card, n)
     fl = os.path.join(T, f"{card}.failed")
     moved = ""
     if os.path.exists(fl):

@@ -227,6 +227,18 @@ The result (`pass` or `fail`) is written to `~/.hermes/state/oss-fresh-install.j
 
 **Daily OSS sync (enabled).** On 3 Dec 2026 the maintainer asked for a daily Hermes job to clean up and sync the export. `ops/install.sh` also creates `factory-oss-sync` (`0 1 * * *` PT, no agent, no catch-up). That job rebuilds the cleaned export, fails closed on scanner findings, and runs the live fresh-install e2e only when the factory is idle and `:8000` is already free; it never starts, stops or reconfigures the model server. After a pass it adds one new commit on the local public-repo clone and pushes only if `~/.hermes/state/oss-publish-approved` exists (the job never creates that file, never creates the public GitHub repo, and never force-pushes). Rollback: `hermes cron remove factory-oss-sync`.
 
+### Card branch sync
+
+Split pieces of one card edit the same files, so once one piece merges, the next approved piece usually conflicts with the base. Before calling the merge helper, `factory-review-merge-gate.sh` runs `factory-card-sync.sh <worktree> <card> <base> jobs/<card>.r<N+1>.note` in the card worktree, for every target repo alike:
+
+- It fetches `origin/<base>` and `origin/card/<card>`.
+- If the round rewrote the branch locally (for example the engine rebased it), the reviewed local head replaces the stale remote card branch with a lease pinned to the fetched remote sha. Only `card/<card>` is ever pushed; the base branch is never touched.
+- If `origin/<base>` is not in the branch, it runs `git merge --no-edit origin/<base>`. A clean merge is committed and pushed fast-forward; the merge helper's pre-merge tests then run on exactly that tree.
+- A conflicting merge is aborted, leaving the branch as it was. The script writes a "merge origin/<base>" instruction to `jobs/<card>.r<N+1>.note` (which `factory-job.sh` adds to the next round's prompt), and the gate stops with a `.failed` that says a fix round must merge the base, instead of calling the merge helper on a PR GitHub already reports as conflicting.
+- Fetch or push failures, or uncommitted tracked changes, fall back to the old behaviour (merge the PR as it is on GitHub). `FACTORY_CARD_SYNC=0` turns the step off.
+
+A `fix_round` request's `note` is also written to `jobs/<card>.r<n>.note` (appended to any existing note), so a "rebase onto main" request reaches the engine instead of only the request log.
+
 ### Merge-pending handling
 
 When the merge script exits 0 but `git log --merges main` does not yet show the merge, the orchestrator (not the merge script) writes a `<card>.merge-pending` marker in `~/.hermes/handoffs/jobs/`. On later ticks, an approved card with that marker is never sent to the merge script again; there is no timeout that turns it into `.failed`. Once the merge is visible in the factory repo's git log, the card is in the tick's merged set and moves to `done`.
