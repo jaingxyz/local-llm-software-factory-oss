@@ -78,3 +78,40 @@ In the repo, revert this card's commit.
 
 Tests: `tests/test_factory60_stall_retry_compaction.py`. These use a fake Strands model and mocked
 health/restart/sleep; no GPU or server is involved.
+
+## Hung engine (fast detection and one retry)
+
+The long stall threshold above (`FACTORY_STALL_MINUTES`, host 100) is right for an engine that is still
+working, but far too long for one that has gone silent, for example a provider-retry message followed by
+nothing while the model server is healthy. `factory/runner/hung_engine.py` covers that case. The job
+watchdog in `ops/hermes/factory-job.sh` runs `hung_engine check` on each tick during the engine phase,
+after the stall check.
+
+- **Progress** is only growth of the round's engine output streams (`<jobs>/<card>.rN.*.out`, e.g. the
+  Hermes tee files and `agy.out`) or a new commit / worktree fingerprint change. The round log is never
+  read, so host-hook, sampler and guard lines do not reset the timer. Per-round state:
+  `<jobs>/<card>.rN.hung.json`.
+- **Hung** = no progress for `hung_engine_minutes` (config/factory-flags.yaml, default 10; 0 = off) and
+  either the engine's last output line is a provider retry / unavailable message, or a local engine
+  (hermes, strands) holds no ESTABLISHED connection to port 8000 (read-only `lsof`; if `lsof` cannot be
+  read, this ground is not used). A cloud engine with no retry line keeps the long threshold only.
+- **On hung** the watchdog writes `aborted hung-engine engine=E: <reason>`, stops every descendant of the
+  job except its own chain (TERM, KILL after `HUNG_STOP_GRACE` s, default 15), then runs
+  `hung_engine recover`: the first hang of a card in an hour drops a `fix_round` request for r+1 on the
+  same engine (`handoffs/requests`; the request processor applies the round cap and the auto cap policy);
+  a hang of that retry round, or another hang within the hour, holds the card through the inbox hold path
+  and posts one `stalled` check-in through `~/.hermes/bin/grokbot-checkin.sh <status> <summary>` (when
+  that script is absent, the same webhook via `factory.kanban.idle_watchdog`). Record:
+  `<jobs>/<card>.hung-retries.json`. The coder fallback and timeout split skip this status.
+- The job shell honours that mark: when the stopped engine returns, `mark_engine_exit` sees
+  `aborted hung-engine`, leaves the status as is and waits for the watchdog's TERM, so neither the
+  `failed engine=` mark, the empty-round path nor a coder fallback round runs after a hung stop.
+- Known limits: Strands writes no `<card>.rN.*.out` stream (its stdout goes to the round log, which is
+  never read here), so for a Strands round only commits, worktree changes and the endpoint connection
+  sample count. The connection check sees any client of port 8000 (Hermes reaches it through the
+  `:18000` proxy), so it reads as "the model server is in use"; that avoids false kills while another
+  round uses the server, at the cost of precision.
+- The model server (`:8000`, `:18000`) is never restarted from here.
+
+Rollback: set `hung_engine_minutes: 0`. Tests: `tests/test_hung_engine.py` (fake engine streams, fake
+`curl`, no network or model).

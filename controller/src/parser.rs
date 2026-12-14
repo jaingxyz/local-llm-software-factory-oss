@@ -137,6 +137,26 @@ pub fn parse_failed_markers(tasks_dir: &Path) -> BTreeSet<String> {
         .collect()
 }
 
+/// The hold line the intake plan gate writes (`intake_locks.HOLD_PREFIX`).
+pub const INTAKE_GATE_HOLD_PREFIX: &str = "intake plan gate: needs-locks";
+
+/// Cards waiting on intake locks (`intake_locks.waiting_on_locks`): the
+/// `.hold` is exactly one non-blank line starting with the gate's prefix (never
+/// an inbox or human hold) and `<card>.locks-needed.md` exists.
+pub fn parse_waiting_on_locks(tasks_dir: &Path) -> BTreeSet<String> {
+    file_names(tasks_dir)
+        .into_iter()
+        .filter_map(|n| n.strip_suffix(".hold").filter(|c| !c.is_empty()).map(str::to_string))
+        .filter(|c| {
+            let text = fs::read_to_string(tasks_dir.join(format!("{c}.hold"))).unwrap_or_default();
+            let lines: Vec<&str> = text.lines().filter(|l| !l.trim().is_empty()).collect();
+            lines.len() == 1
+                && lines[0].trim().starts_with(INTAKE_GATE_HOLD_PREFIX)
+                && tasks_dir.join(format!("{c}.locks-needed.md")).is_file()
+        })
+        .collect()
+}
+
 /// Read `jobs/` markers into `(started, merged)` card sets.
 ///
 /// started: `<card>.r<N>.status` (any round status means the card is no
@@ -409,6 +429,24 @@ mod tests {
         assert_eq!(holds[0].round_num, Some(2));
         assert_eq!(holds[1].reason, "json");
         assert_eq!(holds[2].reason, "no id");
+    }
+
+    #[test]
+    fn waiting_on_locks_needs_gate_hold_and_list() {
+        let dir = scratch("locks");
+        let gate = "intake plan gate: needs-locks: 2 open question(s); full list in x\n";
+        for c in ["factory-a", "factory-b", "factory-c"] {
+            fs::write(dir.join(format!("{c}.locks-needed.md")), "1. q\n").unwrap();
+        }
+        fs::write(dir.join("factory-a.hold"), gate).unwrap();
+        // A human hold that mentions the gate is not the gate's own hold.
+        fs::write(dir.join("factory-b.hold"), format!("held by a human\n{gate}")).unwrap();
+        fs::write(dir.join("factory-c.hold"), "operator hold\n").unwrap();
+        // Gate hold but no open list.
+        fs::write(dir.join("factory-d.hold"), gate).unwrap();
+        let got: Vec<String> = parse_waiting_on_locks(&dir).into_iter().collect();
+        assert_eq!(got, ["factory-a"]);
+        assert!(parse_waiting_on_locks(&dir.join("missing")).is_empty());
     }
 
     #[test]

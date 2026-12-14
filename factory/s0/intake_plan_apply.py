@@ -361,6 +361,9 @@ Rules:
 - Be specific and bounded; do not invent scope beyond the card.
 - The card's "Design decisions" section is locked; follow it and do not contradict or re-decide it.
 - If this is a revision, address every challenge from the previous grill round.
+- Settle every open question you can from the card text, the repo, the design docs, the lessons and
+  the knowledge base, and state the answer in the plan. Any "## ... locked" section is answered;
+  treat it as decided.
 
 Card text:
 ---
@@ -420,8 +423,9 @@ def plan_gate(
     """
     from factory.s0.card_intake_plan import (
         frontier_grill, _gate_reason, _lessons_used_today, _kb_recall,
-        _engine_scope_learnings, split_needs_locks,
+        _engine_scope_learnings, split_needs_locks_items,
     )
+    from factory.s0.intake_locks import dedupe, drop_answered
 
     flag = flag if flag in ALLOWED else _flag_value(flags_path)
     if flag == "off":
@@ -463,6 +467,7 @@ def plan_gate(
         approved = False
         skip_line = plan_gate_skip_line(raw_text) if raw_text else None
         locks: List[str] = []
+        lock_items: List[Dict[str, str]] = []
         if raw_text is None:
             state["action"] = "skipped"
             state["reason"] = "card text missing"
@@ -501,13 +506,21 @@ def plan_gate(
                     approved = True
                     break
                 if verdict in ("CHANGES REQUESTED", "NEEDS-LOCKS"):
-                    rest, found = split_needs_locks(challenges)
-                    for item in found:
-                        if item not in locks:
-                            locks.append(item)
+                    rest, found = split_needs_locks_items(challenges)
+                    # One complete, deduped list; questions already answered under a locked
+                    # section of the card are never asked again.
+                    lock_items = drop_answered(dedupe(lock_items + found), card_text)
+                    locks = [i["question"] for i in lock_items]
                     if verdict == "NEEDS-LOCKS":
-                        if not locks and rest:
-                            locks.append(rest)
+                        if not lock_items and found:
+                            # Everything it asked is already answered: nothing left to lock.
+                            approved = True
+                            challenges = rest
+                            break
+                        if not lock_items and rest:
+                            lock_items = [{"question": " ".join(rest.split())[:600],
+                                           "default": "", "reason": ""}]
+                            locks = [lock_items[0]["question"]]
                         challenges = rest
                         break
                     # Open decisions are for the task file, not the plan writer.
@@ -523,12 +536,13 @@ def plan_gate(
                 if locks:
                     # One outcome listing every open decision, instead of burning rounds on them.
                     state["action"] = "needs-locks"
-                    state["reason"] = ("needs-locks: " + "; ".join(locks))[:600]
+                    state["reason"] = f"needs-locks: {len(locks)} open question(s)"
                 else:
                     state["action"] = "held"
                     state["reason"] = f"round cap ({cap}) reached; not approved"
         if locks:
             state["locks"] = list(locks)
+            state["lock_items"] = [dict(i) for i in lock_items]
         if approved:
             state["action"] = "approved"
             state["approved"] = True

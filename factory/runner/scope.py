@@ -671,6 +671,10 @@ def run_forwarding(argv: Sequence[str], **kw) -> subprocess.CompletedProcess:
     import signal
     tee = kw.pop("tee", None)
     deadline_s = kw.pop("deadline_s", None)
+    # watch: called every watch_interval_s while the engine runs; a truthy result stops it cleanly
+    # with SIGINT (the watchdog's path), then SIGTERM if it is still running after a grace.
+    watch = kw.pop("watch", None)
+    watch_interval_s = float(kw.pop("watch_interval_s", 30.0))
     kw.setdefault("start_new_session", True)
     if tee:
         # factory-90: stream engine output to the job log live AND keep a copy for the resume check.
@@ -697,6 +701,26 @@ def run_forwarding(argv: Sequence[str], **kw) -> subprocess.CompletedProcess:
         timer = threading.Timer(max(1.0, float(deadline_s)), fwd, args=(signal.SIGTERM, None))
         timer.daemon = True
         timer.start()
+    stop_watch = None
+    if watch is not None:
+        import threading
+        stop_watch = threading.Event()
+
+        def watcher():
+            while not stop_watch.wait(watch_interval_s):
+                if p.poll() is not None:
+                    return
+                try:
+                    hit = watch()
+                except Exception:  # noqa: BLE001 - a broken check never stops a round
+                    hit = None
+                if hit:
+                    fwd(signal.SIGINT, None)
+                    if not stop_watch.wait(30.0) and p.poll() is None:
+                        fwd(signal.SIGTERM, None)
+                    return
+
+        threading.Thread(target=watcher, daemon=True).start()
     try:
         if tee:
             stdout = None
@@ -717,6 +741,8 @@ def run_forwarding(argv: Sequence[str], **kw) -> subprocess.CompletedProcess:
     finally:
         if timer is not None:
             timer.cancel()
+        if stop_watch is not None:
+            stop_watch.set()
         for sig, h in prev.items():
             signal.signal(sig, h)
         if kw.get("start_new_session"):
@@ -979,6 +1005,41 @@ def _hermes_rounds(spec: Spec, prompt_file: str, prefix: Sequence[str], wt: str,
             return md.wait_for_headroom(cfg, max_s)
     events = ma.EventLog()
     degrades = 0
+    starved: List[str] = []
+    starved_after = int(cfg.get("admission_starved_after", ma.DEFAULTS["admission_starved_after"]) or 0)
+
+    def untouched(head0: str) -> bool:
+        """No commit and no worktree change since the session started (git errors: untouched)."""
+        try:
+            st = git_runner(["git", "-C", wt, "status", "--porcelain"], capture_output=True, text=True, timeout=30)
+            hd = git_runner(["git", "-C", wt, "rev-parse", "HEAD"], capture_output=True, text=True, timeout=30)
+            return not (st.stdout or "").strip() and (hd.stdout or "").strip() == head0
+        except Exception:  # noqa: BLE001
+            return True
+
+    def starvation_watch(tee: str):
+        """Fail fast (card factory-233): a session whose model requests are all refused by memory
+        admission (admission_starved_after refusals, 0 admitted, 0 tool calls, no edit) is stopped
+        through the SIGINT path instead of burning the round's whole run budget."""
+        if starved_after <= 0:
+            return None
+        since = time.time()
+        try:
+            head0 = (git_runner(["git", "-C", wt, "rev-parse", "HEAD"], capture_output=True, text=True,
+                                timeout=30).stdout or "").strip()
+        except Exception:  # noqa: BLE001
+            head0 = ""
+
+        def watch() -> Optional[str]:
+            text = _read_text(tee)
+            prog = hb.session_progress(state_db, hb.parse_session_id(text))
+            why = md.admission_starved(events.read(since=since), spec.card, spec.round,
+                                       int((prog or {}).get("tool_calls", 0) or 0), starved_after, text)
+            if why and untouched(head0):
+                starved.append(why)
+                return why
+            return None
+        return watch
 
     def launch(argv_tail: List[str], attempt: "int | str", deadline_s: Optional[int] = None) -> subprocess.CompletedProcess:
         if builder:
@@ -992,6 +1053,9 @@ def _hermes_rounds(spec: Spec, prompt_file: str, prefix: Sequence[str], wt: str,
             pass
         out.flush()
         kw = {"deadline_s": deadline_s} if deadline_s is not None else {}
+        watch = starvation_watch(tee)
+        if watch is not None:
+            kw["watch"] = watch
         cp = popen(list(prefix) + argv_tail, cwd=wt, env=env, stdin=subprocess.DEVNULL, tee=tee, **kw)
         cp.tee_path = tee
         return cp
@@ -1013,6 +1077,14 @@ def _hermes_rounds(spec: Spec, prompt_file: str, prefix: Sequence[str], wt: str,
                   "~/.hermes/installs inside the sandbox; the scoped entry refused it (needs a launcher "
                   "fix, not a wider sandbox)", file=out)
         sid = hb.parse_session_id(text) or sid
+        if starved:
+            # Not a model OOM and not a disconnect: no fresh session, no resume. factory-job.sh marks the
+            # round `failed empty round ... cause=admission-starved` and the empty-round fallback runs.
+            print(f"{md.STARVED_MARK} session stopped: {starved[-1]} rc={cp.returncode} "
+                  f"elapsed_s={int(clock() - t0)} {_dt.datetime.now():%c}", file=out)
+            events.append("degrade", action="admission-starved", reason=starved[-1], engine="hermes",
+                          card=spec.card, round=spec.round)
+            return cp
         action, reason = hb.classify(cp.returncode, text, hb.session_progress(state_db, sid), degrade=degrade)
         if action == "degrade":
             degrades += 1

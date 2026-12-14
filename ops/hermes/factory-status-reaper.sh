@@ -89,6 +89,12 @@ if [ -x "$RPY" ] && [ -d "$RR/factory" ] && [ -f "$RR/factory/progress_watch.py"
     fi
   fi
 fi
+# Post-merge self-install (docs/design/review-and-merge.md "Post-merge self-install"): every tick, install any
+# component in ops/hermes/installed-components.json whose installed copy drifted from origin/main, only when
+# the installer's busy guard says idle (pending otherwise). Failures alert and roll back inside the module.
+if [ -x "${RPY:-}" ] && [ -f "${RR:-}/factory/self_install.py" ]; then
+  (cd "$RR" && "$RPY" -m factory.self_install run --repo "$RR") >>"$J/self-install-run.log" 2>&1 </dev/null || true
+fi
 # Finished-card branch cleanup: leftover wip/timeout-split snapshots and the
 # merged card branch of any card that is .done. Never deletes a branch for a
 # queued, running, or held-unfinished card. SHA logged first. Best-effort.

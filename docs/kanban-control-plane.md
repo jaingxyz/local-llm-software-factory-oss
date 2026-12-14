@@ -67,6 +67,46 @@ if Hermes is down, every lane call is a logged no-op.
 - A card a human moves while its round runs keeps the human's column. The round's write-back is
   skipped (`not clobbering` in the job log).
 
+## Every board steers one line (factory-230)
+
+Code: `factory/kanban/board_order.py`, called by the tick when `kanban_claim_lane` is on.
+
+- **All boards, one line, one slot.** Every board except `default` and `lineage-*` is read each
+  tick. A card's *home* task is the one on its target repo's board (the board whose slug is the
+  target name; the default target's board is `software-factory`), else its factory-board copy.
+  Order: home-board priority, highest first; ties keep `queue.json` order; `after:`/sequential waits
+  still apply. `parallel_slots` is unchanged.
+- **Board → inbox (one tick).** A human move of the home task to Blocked/Scheduled/Todo/Triage
+  writes `tasks/<card>.hold` ("held on the board …"). A drag back to Ready moves the marker to
+  `tasks/hold-backup/` and puts the card in `queue.json`. The home priority is copied into the card's
+  `queue.json` entry (`priority`). A factory block for a failure is not a human hold and writes nothing.
+- **Inbox → board (one tick).** An inbox `hold:` blocks a Ready home task
+  ("factory: held by inbox decision"); an inbox `release:` moves a held home task back to Ready
+  (unblock, promote from Todo, or the non-LLM triage release). An inbox `priority:` moves the card up
+  in `queue.json`; on the board it shows through the position line (board priority still sorts first).
+- **Conflict.** `jobs/board-sync.json` remembers each card's last board hold and marker. If both
+  changed in the same tick and disagree, the board move wins and `inbox/state/inbox.log` gets a
+  `board/inbox conflict` line. The first time a card is seen, only its state is recorded.
+- **Real order.** Each card face gets a `Line:` line under `Status:`: `#2 of 6 in the run line`, plus
+  why it waits (`waiting on <title>`, `held`, `plan check`, `needs-locks`, `held (failed, needs a look)`).
+  The running card shows `running now — <engine> round N`; a card in review shows `in review`,
+  `review asked for changes — next round queued` or `approved, waiting to merge`. Eligible cards that
+  are not in `queue.json` follow the queued ones in the line. Only changed bodies are edited. The same
+  rows are saved to `inbox/state/run-order.json` and printed by `factory-inbox.sh status` and
+  `factory-status` (`python -m factory.kanban.board_order status`).
+- **Hand-made cards.** A board task with a title and description and no factory card id, on a board
+  that has a target repo, becomes `tasks/factory-<title-slug>.md` (repo = the board's target, base main,
+  round cap 3, `Engine: hermes (fallback: claude)`, the standard safety lines). Its board body gets
+  `Card: <id>`. It waits held (Todo/Triage) until dragged to Ready; created directly in Ready, it is
+  released at once. It gets the intake plan check like any card. A task with no description stays in
+  Triage and is reported once. Tasks already on a board when this first runs are never imported.
+- **Board down.** If listing any board fails, the tick writes nothing to the boards, picks from
+  `queue.json` order and starts the round through the legacy path (no claim). It logs
+  `kanban board unreachable` at most once an hour.
+- **Turning it on** is the existing cutover: `lane_migrate apply` (it now also backs up every target
+  board's `kanban.db` as `kanban-<slug>.db`); `lane_migrate rollback` restores them. Hold markers the
+  sync wrote stay in place after a rollback (release them with the inbox).
+
 ## What stays off
 
 - **No Nudge, no Auto orchestration, no chat profiles.** Nudge is `dispatch_once` and would try to spawn a

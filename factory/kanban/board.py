@@ -68,6 +68,19 @@ class KanbanBoard:
             pass
         return []
 
+    def list_tasks_checked(self) -> Optional[List[Dict[str, Any]]]:
+        """Like ``list_tasks`` (archived included), but None when the board cannot be read."""
+        try:
+            res = self._hk("list", "--archived", "--json")
+            if getattr(res, "returncode", 1) != 0:
+                return None
+            data = json.loads(getattr(res, "stdout", "") or "")
+        except Exception:
+            return None
+        if not isinstance(data, list):
+            return None
+        return [t for t in data if isinstance(t, dict)]
+
     def get_tasks_by_title(self) -> Dict[str, Dict[str, Any]]:
         """Return a mapping of title -> task dict for non-archived tasks."""
         tasks = self.list_tasks(include_archived=True)

@@ -132,6 +132,9 @@ def classify_failure(status: str, log_tail: str = "") -> Optional[str]:
     # factory-43a: `failed engine=E rc=N` is the mid-round mark (tests/review still running), not a result.
     if not st or st.startswith(("running", "done", "failed engine=")) or st.startswith("aborted preflight-refused"):
         return None
+    # A hung engine is retried (or the card held) by factory.runner.hung_engine, not by a fallback.
+    if st.startswith("aborted hung-engine"):
+        return None
     if st.startswith(HEADROOM_STATUS):
         return "preflight headroom insufficient"
     if st.startswith(OOM_RESUMABLE_STATUS):

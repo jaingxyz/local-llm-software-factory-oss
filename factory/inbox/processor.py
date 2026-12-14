@@ -306,6 +306,7 @@ def order_eligible(
     merged_cards: Set[str],
     inbox_dir: str,
     report_runner: Optional[Runner] = None,
+    pass_through: Optional[Callable[[str, str], bool]] = None,
 ) -> List[str]:
     """Reorder the tick's (already sorted) eligible list by the inbox queue.
 
@@ -314,12 +315,26 @@ def order_eligible(
     Finished cards are pruned from the queue file. Waiting cards are written to
     state/waiting.json (shown by `status`); a card newly stuck behind a held/failed/
     stuck predecessor is acked once so it never waits silently.
+
+    ``pass_through(card, after)`` (optional): True when ``card`` may skip past ``after``
+    (the intake gate's stall guard: ``after`` waits on locks and ``card`` does not depend
+    on it). The card then waits on ``after``'s own predecessor instead.
     """
     queue = load_queue(inbox_dir)
     if not queue:
         return eligible
 
     ordered, live, waiting = order_by_queue(eligible, card_states, merged_cards, queue)
+    if pass_through is not None and waiting:
+        after_of = {e["card"]: e.get("after") for e in live}
+        rewired = []
+        for e in live:
+            a, seen = e.get("after"), set()
+            while a and a not in seen and e["card"] in waiting and pass_through(e["card"], a):
+                seen.add(a)
+                a = after_of.get(a)
+            rewired.append(dict(e, after=a) if a != e.get("after") else e)
+        ordered, _, waiting = order_by_queue(eligible, card_states, merged_cards, rewired)
     if len(live) != len(queue):
         try:
             save_queue(inbox_dir, live)

@@ -270,7 +270,7 @@ any edited card with the `cp` line from its report.
 factory-inbox.sh validate <file>   # schema + card check, prints "valid" or "invalid: <reason>" (rc 1)
 factory-inbox.sh submit <file>     # validate, then copy atomically into the inbox as <ts>-<name>
 factory-inbox.sh process           # process now instead of waiting for the tick (sends acks)
-factory-inbox.sh status            # waiting files, the queue, and sequential cards still waiting
+factory-inbox.sh status            # waiting files, the queue, sequential cards still waiting, and the run line
 ```
 
 It runs `python -m factory.inbox` with `~/.venvs/factory/bin/python` (override with `PY=`). This

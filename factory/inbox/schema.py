@@ -139,7 +139,7 @@ def resolve_card(name: str, tasks_dir: str) -> str:
     hits = sorted(
         os.path.basename(p)[:-3]
         for p in glob.glob(os.path.join(glob.escape(tasks_dir), f"{name}-*.md"))
-        if not p.endswith(".claude-review.md")
+        if not p.endswith((".claude-review.md", ".locks-needed.md"))
     )
     if len(hits) == 1:
         return hits[0]

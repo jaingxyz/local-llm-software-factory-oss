@@ -21,6 +21,7 @@ circuit_breaker: on         # S1b off|shadow|on  off => fixed routing (local, Cl
 grok_interim_review: off    # S1b off|on   only effective when circuit_breaker=on and Claude breaker open
 claude_rereview_queue: on   # kept/drained even when circuit_breaker=off so no grok-reviewed merge goes unchecked (queue is empty today)
 stall_detection: on         # S0  off|shadow|on  (proposed N=15 min; factory/s0/stall.py)
+hung_engine_minutes: 10     # minutes of no engine output / worktree change before a round whose engine is stuck on a provider retry or holds no model connection is stopped and retried once (factory/runner/hung_engine.py); 0 = off. The long stall threshold above is unchanged.
 escalation_engine: claude   # agy|claude  claude (default; the maintainer 4 Dec 2026) => escalation and automatic empty-round fallback rounds are built by Claude; Hermes stays the default builder and Claude stays the reviewer. The factory does not drive agy unless this flag is set back to agy (opt-in). docs/engine-escalation.md
 escalate_after_one_round: off  # S0 off|on   off => 2 failed local (strands/hermes) rounds before the next round is built by Claude ($0, credits off); on => 1 (factory-50, docs/engine-escalation.md)
 langfuse_scores: on         # S0 off|on   per-card Langfuse scores (factory/s0/langfuse_scores.py); spools locally if Langfuse down

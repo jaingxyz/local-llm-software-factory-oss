@@ -184,6 +184,7 @@ def _priority(task: Dict[str, Any]) -> int:
 def ready_order(
     candidates: Sequence[str],
     tasks_by_title: Dict[str, Dict[str, Any]],
+    priorities: Optional[Dict[str, int]] = None,
 ) -> List[str]:
     """Candidates on the board's Ready column, in board order.
 
@@ -191,10 +192,13 @@ def ready_order(
     priority field on /kanban).  Equal priorities keep the factory order the
     caller passed in (inbox queue, then card Order:), so a board where nobody
     has set a priority picks exactly what the factory picked before.
+    ``priorities`` (factory-230): each card's priority on its home board (its target
+    repo's board), which wins over the factory board's copy.
     """
     ready = [c for c in candidates if (tasks_by_title.get(c) or {}).get("status") == "ready"]
     idx = {c: i for i, c in enumerate(ready)}
-    return sorted(ready, key=lambda c: (-_priority(tasks_by_title[c]), idx[c]))
+    pri = priorities or {}
+    return sorted(ready, key=lambda c: (-int(pri.get(c, _priority(tasks_by_title[c]))), idx[c]))
 
 
 # --- board helpers ----------------------------------------------------------------------

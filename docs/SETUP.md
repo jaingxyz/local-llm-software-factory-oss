@@ -873,6 +873,8 @@ file atomically: write `.name.part`, then rename it to `name.yaml`.
 | `create_card` | `card`, `title`, `body` (must contain `Round cap: N`), `release` (bool) | Writes `tasks/<card>.md`. It does not start a round. With `release: true` it also unholds the card. |
 | `release` / `unhold` | `card` or `cards` | Moves `tasks/<card>.hold` to `tasks/hold-backup/`. It does not launch work or change queue order; use the inbox for that. |
 | `raise_cap` | `card`, `from_cap`, `to_cap` | Raises the card's `Round cap:` by exactly +1. `from_cap` must match the file (a `to_cap` already in force is a no-op), and the task file is backed up first. Processed before any `fix_round` in the same pass. Set `approved_by`. Most raises need no request: see `docs/auto-cap-raise.md`. |
+| `answer_locks` | `card`, `answers` (numbered lines, e.g. `2. use X`) | Answers the intake plan gate's open questions in `tasks/<card>.locks-needed.md`. Backs up the task file to `~/factory-backups/`, appends a `## Decisions (locked)` section (unanswered questions take the recommended default, marked `(default)`), and removes only the hold the gate itself wrote, so the gate runs once more. Never removes an inbox or human hold. |
+| `deps_install` | `card`, `ecosystem` (`npm`\|`pip`\|`uv`\|`cargo`), `packages` (list of `name` or `name@version`), `approved_by` (required) | Adds a card's approved new dependency on the host, outside the engine sandbox (builders have no network), in the card's worktree on `card/<card>` (created from `origin/<base>` when missing). See below. |
 
 Example:
 
@@ -888,6 +890,43 @@ note: second round after Claude review
 ```
 
 Results appear in `requests/processed/` or `requests/rejected/`, with one line each in `requests/state/requests.log`.
+
+#### `deps_install`: the networked dependency step
+
+A card that needs a new package cannot add it from the sandbox, and must not hand-write lockfile hashes. File a
+`deps_install` request instead. The next round is filed separately: this step never starts a round, clears
+`.failed` or changes the cap.
+
+```yaml
+id: 20261213-deps-opendal
+action: deps_install
+card: factory-218-object-store
+ecosystem: npm            # npm | pip | uv | cargo
+packages: [opendal]       # name (latest stable, pinned exactly) or name@1.2.3 (exact versions only)
+approved_by: <your name>  # required; a request without it is rejected
+from: <your name>
+note: object store backend
+```
+
+- A missing `approved_by`, an unknown ecosystem, a malformed or ranged version, or an unknown card is rejected.
+- It waits while the kill switch is on or the card has a round running. It refuses a dirty worktree, a worktree
+  not on `card/<card>`, and worktree config that could point the tool at another registry (`.npmrc`, `pip.conf`,
+  `uv.toml`, `[tool.uv]` index or sources, `.cargo/config*`, non-registry lockfile URLs).
+- Commands run with an argument list and a minimal environment pinned to the public registry, scripts and builds
+  off: npm `npm install --save-exact --ignore-scripts --no-audit --no-fund <pkgs>`; pip resolves with
+  `pip install --dry-run --report --no-deps --only-binary=:all:` and pins `name==version` in `requirements.txt`
+  (pip has no lockfile); uv `uv add --no-sync --no-build name==version`; cargo `cargo add name@=version` (latest
+  from `cargo search`).
+- Verified before committing: only the manifest and lockfile changed and HEAD did not move; the new top-level
+  entries are exactly the requested packages, pinned exactly, with no existing entry changed (transitive and
+  platform packages may appear in the lockfile only); the tool output shows no install or build script. Otherwise
+  the worktree is restored and the request is rejected with the reason.
+- It commits `Add <pkgs> dependency (networked step)` and pushes `card/<card>` (normal push, after the same
+  private-visibility and origin checks as the job). A GitHub outage keeps the local commit and is recorded in the
+  shared outage state (one ping per outage); the next round pushes it. Any other push failure undoes the commit
+  and rejects the request.
+- The license and unpacked size of each new package (from the registry; `null` when it does not say) go to
+  `jobs/<card>.deps.json` and the requests log.
 
 ### 4.6 The decision inbox and `ops/hermes/factory-inbox.sh`
 
@@ -906,7 +945,7 @@ $F status                      # waiting files, the queue, sequential cards stil
 It runs `python -m factory.inbox` with `$HOME/.venvs/factory/bin/python` (override with `PY=`).
 `ops/install.sh` does not install it, so run it from the repo.
 
-The inbox handles `release` and `hold`; request files handle `fix_round`, `create_card`, `unhold` and `raise_cap`.
+The inbox handles `release` and `hold`; request files handle `fix_round`, `create_card`, `unhold`, `raise_cap`, `answer_locks` and `deps_install`.
 A card can need both, for example an `unhold` request followed by an inbox `release` that puts it in the queue.
 
 ## 5. Installing the factory scripts (file by file)

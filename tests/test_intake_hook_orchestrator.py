@@ -252,4 +252,7 @@ def test_needs_locks_holds_the_card_with_the_list(tmp_path, monkeypatch):
     res = tick(**_base_kwargs(env))
     assert res.get("status") == "held"
     hold = os.path.join(env["tasks"], f"{CARD}.hold")
-    assert open(hold).read().strip() == "intake plan gate: needs-locks: Decide A.; Decide B."
+    assert open(hold).read().strip() == (
+        f"intake plan gate: needs-locks: 2 open question(s); full list in {CARD}.locks-needed.md")
+    listing = open(os.path.join(env["tasks"], f"{CARD}.locks-needed.md")).read()
+    assert "1. Decide A." in listing and "2. Decide B." in listing

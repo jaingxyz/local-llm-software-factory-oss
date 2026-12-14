@@ -62,6 +62,9 @@ def main(argv=None) -> int:
         w = stalled.get(e["card"])
         note = f" — waiting on {w['after']} ({w.get('after_state', '?')})" if isinstance(w, dict) and w.get("after") else ""
         print(f"{i}. {e['card']} ({e.get('order', 'listed')}{after}; from {e.get('source', '?')}){note}")
+    from factory.kanban.board_order import status_lines  # lazy: keeps the CLI import light
+    for line in status_lines(inbox):
+        print(line)
     return 0
 
 

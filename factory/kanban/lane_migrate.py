@@ -78,12 +78,24 @@ class Paths:
         self.job_script = os.path.join(h, "scripts", "factory-job.sh")
         self.lane_module = os.path.join(self.repo, "factory", "kanban", "claim_lane.py")
 
+    def other_board_dbs(self) -> List[Tuple[str, str]]:
+        """factory-230: (backup name, live path) of every other board the lane writes to
+        (target-repo boards; not lineage boards, not ``default``)."""
+        out = []
+        for db in sorted(glob.glob(os.path.join(self.hermes, "kanban", "boards", "*", "kanban.db"))):
+            slug = os.path.basename(os.path.dirname(db))
+            if (slug in (claim_lane.BOARD, "default") or slug.startswith("lineage-")
+                    or not re.fullmatch(r"[a-z0-9][a-z0-9-]{0,62}", slug)):
+                continue
+            out.append((f"kanban-{slug}.db", db))
+        return out
+
     def backup_items(self) -> List[Tuple[str, str]]:
         """(name in backup dir, live path)."""
         return [("kanban.db", self.db), ("board.json", self.board_json), ("config.yaml", self.config),
                 ("queue.json", self.queue), ("waiting.json", self.waiting),
                 ("factory-report.sh", self.report_hook), ("factory-kanban-sync.sh", self.sync_live),
-                ("factory-flags.yaml", self.flags)]
+                ("factory-flags.yaml", self.flags)] + self.other_board_dbs()
 
 
 # --- preconditions -----------------------------------------------------------------------
@@ -171,7 +183,7 @@ def make_backups(p: Paths, stamp: str) -> str:
         if not os.path.exists(src):
             continue
         dst = os.path.join(dst_dir, name + ".bak-before-factory-61")
-        if name == "kanban.db":
+        if name.endswith(".db"):
             _sqlite_copy(src, dst)
         else:
             shutil.copy2(src, dst)
@@ -391,6 +403,10 @@ def rollback(
         if os.path.exists(bak("kanban.db")) and os.path.exists(p.db):
             _sqlite_copy(bak("kanban.db"), p.db)
             log.append(f"restored {p.db}")
+        for name, live in p.other_board_dbs():
+            if os.path.exists(bak(name)):
+                _sqlite_copy(bak(name), live)
+                log.append(f"restored {live}")
         if os.path.exists(bak("board.json")):
             shutil.copy2(bak("board.json"), p.board_json)
             log.append(f"restored {p.board_json}")

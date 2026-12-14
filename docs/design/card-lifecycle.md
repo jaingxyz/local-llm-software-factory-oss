@@ -115,6 +115,8 @@ The fix round wrapper is written by `ops/hermes/factory-job.sh:169-170`.
 
 If `auto_stall_recovery` flag is on (default), stalled or failed hermes rounds are automatically retried on strands with a recovery note. Auto-recovery is capped at 2 retries per card; exceeded retries escalate the card to stuck.
 
+A hung engine is caught sooner than a stall. The job watchdog runs `factory/runner/hung_engine.py` on each tick during the engine phase: after `hung_engine_minutes` (default 10) with no engine output growth and no commit or worktree change, a round whose engine last printed a provider retry message, or whose local engine holds no connection to the model port, is stopped (TERM, then KILL), marked `aborted hung-engine`, and retried once on the same engine through a `fix_round` request (at most once per card per hour; it counts against the round cap and the auto cap policy applies). If the retry hangs too, the card is held and one `stalled` check-in is posted. A hung round never takes the coder fallback or timeout-split path.
+
 ## Card eligibility
 
 A card is eligible to start (by the orchestrator) when:

@@ -455,3 +455,13 @@ def test_bad_card_or_target_ids_are_refused(env):
     with pytest.raises(ValueError):
         ll.project_path(str(env["state"]), "../x")
     assert ll.capture("../evil", 1, str(env["jobs"]), str(env["tasks"]), str(env["state"]))["skipped"]
+
+
+def test_lesson_id_prefix_is_unchanged_for_a_sample():
+    """Stored lesson ids are the SHA-1 prefix of the level key. That prefix must stay byte-identical."""
+    assert ll._lesson_id("global", None, "Keep each lesson short and in plain words.") == "lg-9f99307d2a"
+    assert ll._lesson_id(
+        "project",
+        "local-llm-software-factory",
+        "factory/learn/advisor.py reads the jobs dir twice per call.",
+    ) == "lp-1e004ccb36"

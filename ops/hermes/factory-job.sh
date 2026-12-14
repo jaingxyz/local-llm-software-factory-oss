@@ -150,7 +150,9 @@ quota_rereview_kick(){ $PY -m factory.runner.engine_quota rereview list 2>/dev/n
 # longer reads `running` while tests/review run); exit 0 leaves the status untouched. Non-terminal: tests,
 # review and fix-round queueing still run, the final `done` line carries engine_rc=N, and fin() treats a
 # crash while it is set as an abnormal exit (the only non-terminal `failed*`). Status readers treat it like running.
-ERX=""; mark_engine_exit(){ [ "${1:-0}" -ne 0 ] || return 0; ERX="engine_rc=$1 "; echo "failed engine=$engine rc=$1" > "$S.status"; }
+# factory-229: an engine stopped by the hung-engine watchdog keeps its `aborted hung-engine` status; the job waits for
+# the watchdog (which queues the retry, then TERMs the job) instead of running the empty-round / fallback path.
+ERX=""; mark_engine_exit(){ case "$(cat "$S.status" 2>/dev/null)" in "aborted hung-engine"*) echo "ENGINE STOPPED by the hung-engine watchdog; waiting for it $(date)"; [ -n "${WD:-}" ] && wait "$WD" 2>/dev/null; exit 143;; esac; [ "${1:-0}" -ne 0 ] || return 0; ERX="engine_rc=$1 "; echo "failed engine=$engine rc=$1" > "$S.status"; }
 # factory-43b (docs/oom-guard.md): a failed/aborted round's engine output is classified; an OOM crash opens the
 # engine's breaker and marks it unhealthy with a cooldown in state/engine_health.json. Runs at most once, never fails the job.
 # Local coders only. fin() passes --settle: after a watchdog kill the orphaned engine may flush its OOM line late.
@@ -193,6 +195,22 @@ PAUSED=0; T0=$(date +%s)
         echo "WATCHDOG stall detected exit 4 $(date)"; echo "aborted stalled" > "$S.status"
         rep needs-action "r$round engine=$engine STALLED (${FACTORY_STALL_MINUTES:-15}m without progress); worktree $WT (see $log)"
         pkill -TERM -P $ME; kill -TERM $ME; exit 4
+      fi
+      # --- Hung engine (factory.runner.hung_engine; hung_engine_minutes, default 10): progress = engine output
+      # stream growth or a worktree/commit change, never round-log lines. Hung => stop the engine tree (TERM, KILL after
+      # a grace), then one automatic same-engine retry per card per hour via a fix_round request (round cap / auto cap
+      # policy apply there); a hung retry holds the card and posts one "stalled" check-in. Never touches :8000.
+      _hung=$(cd "$WT" && $PY -m factory.runner.hung_engine check --card "$card" --round "$round" --engine "$engine" --jobs-dir "$J" --worktree "$WT" --flags-path "$R/config/factory-flags.yaml"); hgrc=$?
+      if [ $hgrc -eq 5 ]; then
+        _hwhy=${_hung#hung }; echo "WATCHDOG hung engine: $_hwhy $(date)"; echo "aborted hung-engine engine=$engine: $_hwhy" > "$S.status"
+        (cd "$WT" && $PY -m factory.runner.hung_engine stop --pid "$ME" --grace "${HUNG_STOP_GRACE:-15}")
+        _hact=$(cd "$WT" && $PY -m factory.runner.hung_engine recover --card "$card" --round "$round" --engine "$engine" --jobs-dir "$J" --tasks-dir "$T" --reason "$_hwhy")
+        case "$_hact" in
+          retry) rep queued "r$round engine=$engine hung engine ($_hwhy): engine stopped; r$((round+1)) requested on $engine (see $log)";;
+          hold) rep needs-action "r$round engine=$engine hung engine again after an automatic retry ($_hwhy): engine stopped, card held (see $log)";;
+          *) rep needs-action "r$round engine=$engine hung engine ($_hwhy): engine stopped, no retry queued (see $log)";;
+        esac
+        kill -TERM $ME; exit 5
       fi
     fi
   done
@@ -296,6 +314,18 @@ if [ "$mode" = build ]; then
   # (HEADROOM_WAIT_SEC): the engine is not started, the round is `aborted preflight-headroom` and coder_fallback
   # queues r+1 on the next usable engine (43c path). Any other rc proceeds.
   case "$engine" in hermes|strands)
+    # factory-233 (docs/oom-guard.md "Admission gate and fail fast"): the same fits() decision the :18000 proxy
+    # makes (memory_admission check, run from $R so it works while the proxy still has older code loaded). Still
+    # refused after gate_wait_s => no local session; the round goes straight to the coder fallback (claude).
+    (cd "$R" && $PY -m factory.runner.memory_admission check --prompt-file "$P"); _mac=$?
+    if [ $_mac -eq 7 ]; then
+      echo "LOCAL ADMISSION REFUSED engine=$engine: no $engine session started; coder fallback (reason local-admission-refused) $(date)"
+      echo "failed empty round engine=$engine rc=0 cause=admission-refused reason=local-admission-refused" > "$S.status"; OOM_DONE=1
+      coder_fallback || rep needs-action "r$round engine=$engine local admission refused (memory); engine not started, no fallback round queued (see $log)"
+      exit 0
+    fi;;
+  esac
+  case "$engine" in hermes|strands)
     $PY -m factory.runner.preflight_headroom --card "$card" --engine "$engine" --prompt-file "$P" --flags-path "$R/config/factory-flags.yaml"; hrc=$?
     if [ $hrc -eq 5 ]; then
       echo "PREFLIGHT HEADROOM INSUFFICIENT engine=$engine; engine not started $(date)"
@@ -385,15 +415,17 @@ if [ "$mode" = build ]; then
     if $PY -m factory.runner.memory_degrade classify-round --log "$log" --rc "$erc"; then
       (cd "$WT" && $PY -m factory.runner.memory_degrade round-oom --card "$card" --round "$round" --engine "$engine" --worktree "$WT" --jobs-dir "$J" --tasks-dir "$T"); _mdo=$?
       if [ $_mdo -ne 3 ]; then
-        echo "aborted oom-resumable engine=$engine rc=$erc" > "$S.status"; OOM_DONE=1
+        echo "aborted oom-resumable engine=$engine rc=$erc cause=oom" > "$S.status"; OOM_DONE=1
         if [ $_mdo -eq 0 ]; then rep queued "r$round engine=$engine ran out of model memory: work committed, continuation r$((round+1)) queued or pending on memory headroom (see $log)"
         else rep needs-action "r$round engine=$engine ran out of model memory: work committed, no continuation round (round cap or cron create failed; see $log)"; fi
         exit 0
       fi
     fi;;
   esac
-  _ahead=$(git rev-list --count "$base..HEAD" 2>/dev/null || echo 0); if [ "$(git rev-parse HEAD)" = "$h0" ] && [ "$(git status --porcelain; git diff HEAD | shasum)" = "$d0" ] && ! { nochange_ok "${_ahead:-0}" && echo "NO-CHANGE ROUND: engine made no change but card/$card already has $_ahead commit(s) ahead of base; continuing to setup, tests, review, push and merge gate $(date)"; }; then  # factory: a clean no-change fix round on an already-built branch re-tests it instead of failing empty
-    echo "EMPTY ROUND: no new commits and no worktree change (engine rc=$erc) $(date)"; echo "failed empty round engine=$engine rc=$erc" > "$S.status"
+  _ahead=$(git rev-list --count "$base..HEAD" 2>/dev/null || echo 0); if [ "$(git rev-parse HEAD)" = "$h0" ] && [ "$(git status --porcelain; git diff HEAD | shasum)" = "$d0" ] && ! { nochange_ok "${_ahead:-0}" && echo "NO-CHANGE ROUND: engine made no change but card/$card already has $_ahead commit(s) ahead of base; continuing to setup, tests, review, push and merge gate $(date)" && RCAUSE=noop-verified; }; then  # factory: a clean no-change fix round on an already-built branch re-tests it instead of failing empty
+    # factory-233: cause= admission-starved | admission-refused | budget-expired | oom | no-edit (memory_degrade round-cause).
+    _cause=""; if [ "$engine" = hermes ] || [ "$engine" = strands ]; then _cause=$($PY -m factory.runner.memory_degrade round-cause --log "$log" --rc "$erc" 2>/dev/null); fi; _cause=${_cause:-no-edit}
+    echo "EMPTY ROUND: no new commits and no worktree change (engine rc=$erc cause=$_cause) $(date)"; echo "failed empty round engine=$engine rc=$erc cause=$_cause" > "$S.status"
     coder_fallback || rep needs-action "r$round engine=$engine EMPTY ROUND (no commits, no edits; rc=$erc) - review skipped, no next round queued (see $log)"
     [ -z "${OVL:-}" ] && declare -F ovl >/dev/null && ovl review-done --card "$card" --round "$round" --verdict EMPTY; exit 0
   fi
@@ -621,7 +653,7 @@ echo "REVIEW route=$route rc=$crc verdict=${v:-none} $(date)"; rm -f "$S.reviewi
 # written before verdict= (still the last field before the hold markers) so the verdict= parsers are untouched. Missing helper or bad output => no tokens.
 _rv=$REVIEWER; [ -n "$QUOTA_WAIT" ] && _rv=none
 RMOD=$($PY -m factory.model.round_record status --card "$card" --round "$round" --engine "$engine" --reviewer "$_rv" 2>/dev/null | tail -1 | tr -cd 'A-Za-z0-9._:/@+~= -'); case "$RMOD" in coder_model=*) ;; *) RMOD="";; esac
-echo "done engine=$engine ${ERX}tests=$trc guest=$guest review_route=$route ${RMOD:+$RMOD }verdict=${v:-none}${AGY_ADVISORY:+ agy_advisory=$AGY_ADVISORY}${CLAUDE_HOLD:+ hold=claude-review-retry}${QUOTA_HOLD:+ hold=claude-quota}${LOCAL_ADV:+ local_advisory=$LOCAL_ADV hold=merge-reviewer-required}" > "$S.status"
+echo "done engine=$engine ${ERX}${RCAUSE:+cause=$RCAUSE }tests=$trc guest=$guest review_route=$route ${RMOD:+$RMOD }verdict=${v:-none}${AGY_ADVISORY:+ agy_advisory=$AGY_ADVISORY}${CLAUDE_HOLD:+ hold=claude-review-retry}${QUOTA_HOLD:+ hold=claude-quota}${LOCAL_ADV:+ local_advisory=$LOCAL_ADV hold=merge-reviewer-required}" > "$S.status"
 echo "$card r$round: tests rc=$trc guest=$guest verdict=${v:-none}"
 rep review "r$round verdict=${v:-none} route=$route claude_rc=$crc tests_rc=$trc guest=$guest review=$out"
 # --- S0 Postflight: Langfuse scores + breaker outcome + L0 outcome log (flags: langfuse_scores, circuit_breaker, learning_log) ---

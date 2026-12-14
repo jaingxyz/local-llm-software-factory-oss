@@ -403,4 +403,12 @@ echo "$_sa"
 _id=$(PYTHONPATH="$_fr${PYTHONPATH:+:$PYTHONPATH}" $PY -m factory.install_drift --repo "$R" --ref "origin/$B" 2>&1); _idrc=$?
 echo "$_id"
 [ $_idrc -eq 0 ] || rep needs-action "merged $PR but installed factory scripts differ from the repo (rc=$_idrc): $(printf '%s' "$_id" | head -1)"
+# Post-merge self-install (docs/design/review-and-merge.md "Post-merge self-install"): for a factory-repo merge,
+# run the guarded installer of each component in ops/hermes/installed-components.json whose installed copy
+# differs from origin/main. Busy => pending, retried by the status-reaper tick; a failed health check restores
+# the backup and alerts. Never fails the merge.
+if [ -z "$TGT" ]; then
+  _si=$(cd "$R" && PYTHONPATH="$_fr${PYTHONPATH:+:$PYTHONPATH}" $PY -m factory.self_install run --repo "$R" --ref "origin/$B" 2>&1) || true
+  echo "$_si"
+fi
 echo "OK $(date)"

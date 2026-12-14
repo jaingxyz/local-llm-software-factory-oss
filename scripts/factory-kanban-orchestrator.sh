@@ -5,19 +5,6 @@ set -u
 
 LOCK="${TMPDIR:-/tmp}/factory-kanban-orchestrator.lock"
 
-# Atomic lock acquisition using mkdir
-if ! mkdir "$LOCK.d" 2>/dev/null; then
-  # Check for stale lock. The window must outlast one intake plan_gate tick
-  # (up to three local plan writes at PLAN_WRITER_TIMEOUT_S plus Claude grills).
-  if [ -n "$(find "$LOCK.d" -maxdepth 0 -mmin +25 2>/dev/null)" ]; then
-    rmdir "$LOCK.d" 2>/dev/null && mkdir "$LOCK.d" 2>/dev/null || exit 0
-  else
-    exit 0
-  fi
-fi
-
-trap 'rmdir "$LOCK.d" 2>/dev/null' EXIT
-
 PY="${PY:-$HOME/.venvs/factory/bin/python}"
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 if [ -d "$SCRIPT_DIR/../factory" ]; then
@@ -27,6 +14,26 @@ else
 fi
 
 export PYTHONPATH="$REPO_DIR:${PYTHONPATH:-}"
+
+# A tick that finds the lock held (e.g. an intake plan gate pass running) still applies waiting
+# inbox decisions, so the inbox never waits on a gate pass. process_inbox has its own lock.
+inbox_only() {
+  "$PY" -m factory.inbox process >/dev/null 2>&1 || true
+  exit 0
+}
+
+# Atomic lock acquisition using mkdir
+if ! mkdir "$LOCK.d" 2>/dev/null; then
+  # Check for stale lock. The window must outlast one intake plan_gate tick
+  # (up to three local plan writes at PLAN_WRITER_TIMEOUT_S plus Claude grills).
+  if [ -n "$(find "$LOCK.d" -maxdepth 0 -mmin +25 2>/dev/null)" ]; then
+    rmdir "$LOCK.d" 2>/dev/null && mkdir "$LOCK.d" 2>/dev/null || inbox_only
+  else
+    inbox_only
+  fi
+fi
+
+trap 'rmdir "$LOCK.d" 2>/dev/null' EXIT
 
 # Memory-pressure detector (docs/oom-guard.md): logs pressure, posts one de-duplicated check-in and
 # runs the guarded model-server restart when it is due. Never fails the tick (rc 0 always).

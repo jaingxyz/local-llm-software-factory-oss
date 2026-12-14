@@ -83,7 +83,7 @@ def log_of(wt: Path) -> list[str]:
 @pytest.mark.parametrize("rc,text,oom", [
     (1, HERMES_OOM, True),
     (0, HERMES_OOM, True),              # rc 0 but "Request was not processed"
-    (1, PROXY_BUSY, True),              # the admission proxy's refusal
+    (1, PROXY_BUSY, False),             # the admission proxy's refusal is not a model OOM (factory-233)
     (0, NARRATIVE, False),              # a finished session that only mentions OOM
     (1, "Error: model not found\n", False),
     (1, HERMES_OOM + "\n".join(f"line {i}" for i in range(40)), False),  # OOM far from the end

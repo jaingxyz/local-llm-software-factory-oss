@@ -823,6 +823,78 @@ def discover_boards(boards_dir: Optional[str]) -> Optional[list[dict[str, Any]]]
     return sorted(boards.values(), key=lambda b: (b["name"].lower(), b["slug"]))
 
 
+_PR_REPO_RE = re.compile(r"^PR=\s*https://github\.com/([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)/pull/\d+", re.M)
+
+
+def card_repo(card: str, tasks_dir: str, jobs_dir: str) -> Optional[str]:
+    """factory-216: the card's target repo from durable records, or ``None``.
+
+    The task file's first ``Repo:`` line (same parser as the job) wins; otherwise the ``PR=`` URL
+    of ``jobs/<card>.merged`` (``owner/name``).  Card ids that are not ``factory-...`` are refused.
+    """
+    if not _CARD_ID_RE.fullmatch(card or ""):
+        return None
+    from factory.learn.lesson_levels import _REPO_LINE_RE  # lazy: keeps the import light
+    for path, rx in ((os.path.join(tasks_dir, f"{card}.md"), _REPO_LINE_RE),
+                     (os.path.join(jobs_dir, f"{card}.merged"), _PR_REPO_RE)):
+        try:
+            with open(path, encoding="utf-8", errors="ignore") as f:
+                m = rx.search(f.read(65536))
+        except OSError:
+            continue
+        if m:
+            return m.group(1).rstrip(".")
+    return None
+
+
+def _repo_board(repo: str, targets: dict[str, Any], default: Optional[str], slugs: set[str],
+                factory_slug: Optional[str]) -> Optional[str]:
+    """Board slug for a ``Repo:``/PR repo value: the default target's repo maps to the factory board
+    (the board of the configured kanban DB); any other repo to the board whose slug is its name.  A
+    listed target named under a different owner is not that target (``None``)."""
+    owner, _, name = repo.strip().rstrip("/").rpartition("/")
+    name = name[:-4] if name.endswith(".git") else name
+    entry = targets.get(name)
+    if owner and isinstance(entry, dict) and str(entry.get("gh", "")).lower() != f"{owner}/{name}".lower():
+        return None
+    if default and name == default:
+        return factory_slug if factory_slug in slugs else None
+    slug = name.lower()
+    return slug if slug in slugs else None
+
+
+def attribute_board_cards(boards: Optional[list[dict[str, Any]]], cards: Iterable[str], tasks_dir: str,
+                          jobs_dir: str, factory_slug: Optional[str]) -> None:
+    """factory-216: set each board row's ``cards`` from the cards' target repos.
+
+    A card whose ``Repo:`` line or merge record ``PR=`` URL maps to a listed board (see
+    :func:`_repo_board`) belongs to that board only; a card with neither (or whose repo has no
+    board) keeps its kanban membership.  Kanban status ``counts`` are unchanged.
+    """
+    if not boards:
+        return
+    from factory.kanban.target_merge import _config_path  # lazy: same targets.yaml as the job
+    from factory import targets as _targets
+    try:
+        cfg = _targets._load(_config_path())
+    except Exception:  # noqa: BLE001 - unreadable targets.yaml: repo names still match board slugs
+        cfg = {"targets": {}}
+    targets, default = cfg.get("targets") or {}, cfg.get("default")
+    slugs = {b["slug"] for b in boards}
+    every = set(cards)
+    for b in boards:
+        every |= set(b.get("cards") or [])
+    attributed: dict[str, str] = {}
+    for card in every:
+        repo = card_repo(card, tasks_dir, jobs_dir)
+        slug = _repo_board(repo, targets, default, slugs, factory_slug) if repo else None
+        if slug:
+            attributed[card] = slug
+    for b in boards:
+        kanban_only = {c for c in b.get("cards") or [] if c not in attributed}
+        b["cards"] = sorted(kanban_only | {c for c, s in attributed.items() if s == b["slug"]})
+
+
 def all_boards_kanban(boards: list[dict[str, Any]]) -> dict[str, Any]:
     """Kanban status counts summed over every listed (non-archived) board."""
     total: Counter = Counter()
@@ -1365,6 +1437,10 @@ def refresh(sources: Optional[Sources] = None, runner: Optional[Runner] = None,
     queue = load_queue_cards(src.queue_path)
     superseded = superseded_cards(src.tasks_dir, (tasks.get("cards") or {}))
     membership = live_board_membership(src.boards_dir)
+    # factory-216: board filter membership from each card's target repo, kanban only as fallback
+    attribute_board_cards(boards, {r["card"] for r in rounds} | set(tasks.get("cards") or {}) | merged_cards
+                          | set(queue or []) | running, src.tasks_dir, src.jobs_dir,
+                          os.path.basename(os.path.dirname(src.kanban_db)))
     held_now = live_held_cards(tasks, merged_cards, superseded, membership)
     snap = compute(rounds, tasks, kanban, merges, serve, bench, health, requests, gh_prs, token,
                    authorship, repo_url, gaps, now, running=running, queue=queue,

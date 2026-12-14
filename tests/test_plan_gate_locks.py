@@ -89,7 +89,7 @@ def test_needs_locks_verdict_is_one_outcome_in_one_round(tmp_path):
     assert st["execution_allowed"] is False
     assert st["rounds"] == 1 and len(calls) == 1 and len(plans) == 1
     assert st["locks"] == ["Decide where the hub checkout lives.", "Decide who merges the hub PR."]
-    assert st["reason"].startswith("needs-locks: Decide where the hub checkout lives.; Decide who")
+    assert st["reason"] == "needs-locks: 2 open question(s)"
     row = _log(state)[-1]
     assert row["action"] == "plan_needs-locks" and row["locks"] == st["locks"]
 
@@ -116,7 +116,7 @@ def test_locks_still_open_at_the_cap_report_needs_locks(tmp_path):
     st, plans, _ = _run(
         tmp_path, lambda p: "VERDICT: CHANGES REQUESTED\n- still wrong\nNEEDS-LOCKS:\n- Decide Y.\n")
     assert st["rounds"] == 3 and st["action"] == "needs-locks"
-    assert "Decide Y." in st["reason"]
+    assert st["locks"] == ["Decide Y."] and st["reason"] == "needs-locks: 1 open question(s)"
 
 
 def test_plain_changes_requested_at_cap_is_still_held(tmp_path):

@@ -38,6 +38,18 @@ reservation_settle_s: 30
 # max_swap_mb (0 = ignore swap).
 min_free_pct: 5
 max_swap_mb: 16384
+# Pressure-aware swap rule (admission_swap_mode: pressure). macOS keeps swap allocated after the pressure
+# ends, so swap above max_swap_mb refuses only when the host is really short: headroom left < need +
+# swap_guard_mb, or vm_stat swap-outs above swap_out_pages_per_s_max over swap_rate_window_s (a rate that
+# cannot be read counts as no pressure). Otherwise the request is admitted (event note=stale-swap).
+# legacy = the old rule: any swap above max_swap_mb refuses.
+admission_swap_mode: pressure
+swap_guard_mb: 8192
+swap_out_pages_per_s_max: 200
+swap_rate_window_s: 60
+# Fail fast in a Hermes round (scope.run_hermes): after this many proxy refusals with 0 admitted requests,
+# 0 tool calls and no edit, the session is stopped (cause=admission-starved; empty-round fallback). 0 = off.
+admission_starved_after: 2
 
 # Factory pause (memory_degrade): pause new rounds after memory stays short for pause_after_s
 # with a refusal or OOM in the last event_window_s; resume once headroom >= resume_headroom_mb.

@@ -273,3 +273,36 @@ def test_apply_fails_closed_when_git_status_fails(home):
     rc, log = lm.apply(home.p, board=home.board, cron_runner=home.fake, agent_check_runner=home.fake,
                        stamp="20261116-120000", git_runner=run)
     assert rc == 2 and any("git status failed" in l for l in log)
+
+
+# --- factory-230: every factory board is backed up and restored ----------------------------------
+
+def _board_db(home, slug, status):
+    d = Path(home.h) / "kanban" / "boards" / slug
+    d.mkdir(parents=True)
+    con = sqlite3.connect(str(d / "kanban.db"))
+    con.execute("CREATE TABLE tasks (id TEXT, status TEXT)")
+    con.execute("INSERT INTO tasks VALUES ('t_9', ?)", (status,))
+    con.commit()
+    con.close()
+    return d / "kanban.db"
+
+
+def test_apply_and_rollback_cover_every_target_board(home):
+    target = _board_db(home, "plumerize", "ready")
+    _board_db(home, "lineage-x", "ready")
+    _board_db(home, "default", "ready")
+    assert home.apply()[0] == 0
+    bdir = Path(home.p.backup_root) / "kanban-lane-20261116-120000"
+    names = sorted(p.name for p in bdir.iterdir())
+    assert "kanban-plumerize.db.bak-before-factory-61" in names
+    assert not [n for n in names if "lineage" in n or "kanban-default" in n]
+    con = sqlite3.connect(str(target))
+    con.execute("UPDATE tasks SET status='blocked'")   # the lane wrote to the target board
+    con.commit()
+    con.close()
+    rc, log = lm.rollback(home.p, board=home.board, runner=home.fake)
+    assert rc == 0 and f"restored {target}" in log
+    con = sqlite3.connect(str(target))
+    assert con.execute("SELECT status FROM tasks").fetchall() == [("ready",)]
+    con.close()

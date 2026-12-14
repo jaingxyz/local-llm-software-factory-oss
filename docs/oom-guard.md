@@ -594,7 +594,8 @@ proxy estimates the request: prompt tokens (~chars/4 of messages, prompt and too
 
 - `vm_stat` free + inactive + speculative + purgeable pages (page size from the vm_stat header),
 - `memory_pressure` "System-wide memory free percentage" (below `min_free_pct` => no),
-- `sysctl vm.swapusage` (above `max_swap_mb` => no),
+- `sysctl vm.swapusage` (above `max_swap_mb` => no only under real pressure; see
+  "Admission gate and fail fast" below),
 - Metal working set: `iogpu.wired_limit_mb` (0 = 75 % of `hw.memsize`) minus wired pages.
 
 Headroom is the smaller of available RAM and Metal headroom, minus what requests in flight
@@ -634,16 +635,17 @@ refuses; `off` forwards at once. The proxy reads the flag from the installed che
 
 With `memory_degrade: on`:
 
-1. **In the round** (`scope.run_hermes`): a Hermes session whose last 30 lines show a model OOM or
-   the proxy's `busy: low memory` (rc != 0, or "Request was not processed") is classified
-   `degrade` before the factory-90 resume check (resuming would reload the same over-full context).
+1. **In the round** (`scope.run_hermes`): a Hermes session whose last 30 lines show a model OOM
+   (rc != 0, or "Request was not processed") is classified `degrade` before the factory-90 resume check (resuming would reload the same over-full context).
    The launcher commits the WIP (`<card> rN: WIP checkpoint before memory degrade (factory-91,
    auto-commit)`, plain `git add -A`, refused while backup files are tracked), waits up to
    `headroom_wait_s` for `resume_headroom_mb`, and starts a **fresh** session with the round prompt
    plus a handoff note (checkpoint sha, recent commits, "keep tool output small") in
    `<card>.rN.degradeK.prompt`, at most `max_degrades` times within the round's run budget.
    Log lines: `DEGRADE checkpoint`, `DEGRADE headroom=...`, `DEGRADE fresh-session`,
-   `DEGRADE GIVE-UP` (no more fresh sessions or memory stayed short).
+   `DEGRADE GIVE-UP` (no more fresh sessions or memory stayed short). The proxy's 503
+   `busy: low memory` is **not** a model OOM: a fresh session would be refused the same way, so it
+   spends no fresh-session attempt and is reported as `cause=admission-refused` (see below).
 2. **At the end of the round** (`factory-job.sh`, local engines): `memory_degrade classify-round`
    finds an engine section that still ends in OOM (or `DEGRADE GIVE-UP`); only the output after
    the last `DEGRADE fresh-session` line is read, so a session that recovered is never marked
@@ -690,7 +692,7 @@ race a round being added to it).
 ### Events and dashboard
 
 `state/memory-events.jsonl` (rotated at 4 MB to `.1`): one row per `queued`, `admitted` (after a
-wait), `refused`, `oom`, `degrade` (compaction, fresh session, give-up, continuation), `checkpoint`,
+wait, or `note=stale-swap`), `refused`, `oom`, `degrade` (compaction, fresh session, give-up, continuation), `checkpoint`,
 `pause`, `resume`, `deferred`, `probe-failed` and shadow rows, with engine/card/round tags and
 numbers only (never prompt text). `state/memory-admission.json` is the proxy's current view
 (headroom, in flight, queued, reserved MB, counters). The factory-metrics tab shows a
@@ -742,6 +744,58 @@ only) at a normal and a busy moment, or run a day with `memory_admission: shadow
 - Chat route: `bash ops/hermes/install-memory-admission.sh rollback-chat` (restores the newest
   `config.yaml.factory91-*` backup). Job script: copy the printed backup back.
 - A stuck pause: `python -m factory.runner.memory_degrade resume --reason manual`.
+
+### Admission gate and fail fast
+
+macOS keeps swap allocated after memory pressure ends. With the old rule (any swap above
+`max_swap_mb` refuses) the proxy refused every local request for days while the host had plenty of
+real headroom, and Hermes rounds burned their whole run budget making no model call. Four parts fix
+that; none of them restarts or reconfigures `:8000`, `:18000` or a VM.
+
+1. **Pressure-aware swap rule** (`memory_admission.fits`, `admission_swap_mode: pressure`, the
+   default). Swap above `max_swap_mb` (unchanged, 16384) refuses only when the host is really short:
+   headroom left (minus reservations) < need + `swap_guard_mb` (8192), **or** the vm_stat
+   `Swapouts` rate over `swap_rate_window_s` (60) is above `swap_out_pages_per_s_max` (200), and
+   free % below `min_free_pct` refuses as before. Otherwise swap is advisory: the request is sent
+   and an `admitted` event with `note=stale-swap` is logged. The rate needs an earlier sample from
+   the same process; when it cannot be read it counts as no pressure (headroom and free % still
+   apply). A probe failure still fails open. `admission_swap_mode: legacy` in
+   `config/memory-admission.yaml` restores the old rule exactly.
+2. **One predicate before the round.** `python -m factory.runner.memory_admission check
+   --prompt-file P` runs the same `fits()` for the round's first request (sized from the prompt),
+   waiting up to `gate_wait_s`; rc 0 admit, 7 refused. `factory-job.sh` runs it from the installed
+   checkout before a hermes/strands build round (after the memgate and the memory pause gate, before
+   the preflight headroom check), so it works even while the running proxy still has older code
+   loaded. Refused => no local session starts; the status is `failed empty round engine=E rc=0
+   cause=admission-refused reason=local-admission-refused` and the job's `coder_fallback` queues the
+   existing fallback (claude by the card's Engine line, or the one automatic empty-round cloud
+   fallback; the round cap still applies). The degrade headroom wait
+   (`memory_degrade.wait_for_headroom`, used before a fresh session and by the pause gate) also
+   requires this predicate, not only `resume_headroom_mb`. The 12 GB / 25 % memgate is unchanged.
+3. **Fail fast inside a round** (`scope.run_hermes`). The launcher watches the session every 30 s:
+   after `admission_starved_after` (2) proxy refusals for this card and round (`refused` events, or
+   `busy: low memory` lines in the session output) with no `admitted` event, no tool call and no
+   worktree change or commit, it stops the session through the same SIGINT path the watchdog uses
+   (SIGTERM after a 30 s grace) and logs `ADMISSION-STARVED session stopped: ...`. Each refusal
+   comes after the proxy's 300 s queue wait, so the round ends ~10-11 minutes in instead of 80. No
+   resume and no degrade fresh session follow; the job marks the round `failed empty round
+   engine=hermes rc=N cause=admission-starved` and the existing empty-round fallback runs (at most
+   one automatic cloud fallback per card, never past the round cap). `admission_starved_after: 0`
+   turns this off.
+4. **Causes.** Local round status lines carry `cause=`: `failed empty round ... cause=` one of
+   `admission-starved`, `admission-refused`, `budget-expired` (Hermes rc 254), `oom` or `no-edit`
+   (`memory_degrade round-cause --log L --rc N`); `aborted oom-resumable ... cause=oom`; a verified
+   no-change round on an already-built branch (routing unchanged) ends `done ... cause=noop-verified`.
+   `stall` stays the `aborted stalled` status. `scripts/factory-status.sh` prints
+   `local rounds 7d: productive N, empty N by cause (...)` (`memory_degrade local-rounds`, read from
+   the jobs directory's status files) and, while the running proxy's state file was written by code
+   older than this rule (no `swap_mode` key), `Needs manual install: :18000 proxy reload (the maintainer's
+   OK)`. The proxy is never restarted by the factory for this; until it is reloaded the proxy keeps
+   the old swap rule, and parts 2-4 keep rounds from starting or running starved.
+
+Not done here (follow-up): a first-edit checkpoint that ends a session still exploring with a clean
+worktree at min(25 min, 30 % of the run budget) and restarts it once with "implement now" notes.
+Host swap growth itself (fseventsd) is a manual host fix outside the factory.
 
 ## Memory pressure, guarded model-server restart and the Hermes maintenance pause
 

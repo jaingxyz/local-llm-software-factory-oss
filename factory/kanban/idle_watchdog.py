@@ -190,7 +190,7 @@ def _resolve_card(token: str, tasks_dir: str) -> Optional[str]:
     hits = sorted(
         os.path.basename(p)[:-3]
         for p in glob.glob(os.path.join(tasks_dir, f"{t}-*.md"))
-        if not p.endswith(".claude-review.md")
+        if not p.endswith((".claude-review.md", ".locks-needed.md"))
     )
     return hits[0] if hits else None
 

@@ -359,11 +359,15 @@ pub fn visible_file_names(dir: &Path) -> Vec<String> {
     }
 }
 
-/// The dispatcher's cards: `tasks/factory-*.md`, minus `*.claude-review.md`.
+/// The dispatcher's cards: `tasks/factory-*.md`, minus `*.claude-review.md` and the intake
+/// gate's `*.locks-needed.md` lists.
 pub fn load_specs(tasks_dir: &Path) -> BTreeMap<String, CardSpec> {
     let mut specs = BTreeMap::new();
     for name in visible_file_names(tasks_dir) {
-        if !name.starts_with("factory-") || name.ends_with(".claude-review.md") {
+        if !name.starts_with("factory-")
+            || name.ends_with(".claude-review.md")
+            || name.ends_with(".locks-needed.md")
+        {
             continue;
         }
         let Some(card) = name.strip_suffix(".md") else { continue };

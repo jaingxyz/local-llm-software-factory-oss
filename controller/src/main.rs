@@ -44,7 +44,7 @@ use clap::Parser;
 use factory_cell_controller::{
     append_shadow_record, compute_tick_result, git_merged_cards, load_specs, next_tick_id,
     parse_caps, parse_engine_health, parse_failed_markers, parse_flags, parse_hold_files,
-    parse_job_markers, parse_queue, parse_waiting, r1_wrappers, resolve_controller_mode,
+    parse_job_markers, parse_queue, parse_waiting, parse_waiting_on_locks, r1_wrappers, resolve_controller_mode,
     resolve_paths, suffix_markers, CardMarkers,
 };
 
@@ -189,6 +189,7 @@ fn main() {
         started,
         merged,
         wrappers,
+        waiting_on_locks: parse_waiting_on_locks(&tasks_dir),
     };
     let caps = parse_caps(&caps_path);
     let flags = parse_flags(&flags_path);

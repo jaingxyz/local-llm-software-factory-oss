@@ -73,6 +73,11 @@ pub struct CardMarkers {
     /// `scripts/fj-*-r1.sh` wrappers: a leftover `fj-<card>-*-r1.sh` means
     /// the card was already started (`is_card_eligible`).
     pub wrappers: std::collections::BTreeSet<String>,
+    /// Cards waiting on intake locks: a one-line `tasks/<card>.hold` written by
+    /// the intake plan gate plus an open `tasks/<card>.locks-needed.md`
+    /// (`factory/s0/intake_locks.py::waiting_on_locks`).  A queue card whose
+    /// `after` is one of these may pass it unless its `Depends` names it.
+    pub waiting_on_locks: std::collections::BTreeSet<String>,
 }
 
 /// Parsed queue.json content.

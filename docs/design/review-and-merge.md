@@ -51,9 +51,9 @@ After each round, Claude reviews the PR and returns a verdict:
 - **CHANGES REQUESTED** — Issues found; fix round queued
 - **NONE** — No verdict yet (provisional)
 
-The verdict line in the review file is `VERDICT: CHANGES REQUESTED` (with a space, not an underscore or hyphen). See `factory-job.sh:541` (VERDICT extraction) and `:615-623` (echo verdict reported to user).
+The verdict line in the review file is `VERDICT: CHANGES REQUESTED` (with a space, not an underscore or hyphen). See `factory-job.sh:573` (VERDICT extraction) and `:647-655` (echo verdict reported to user).
 
-Read-only review prompt is constructed in `factory-job.sh:482-488` with `ALLOW`/`DENY` tool lists. The review output (with `VERDICT:` line) is written to `<card>.r<N>.review.md` in `~/.hermes/handoffs/jobs/`. If the PR exists, the review is posted as a GitHub comment (`factory-job.sh:630`).
+Read-only review prompt is constructed in `factory-job.sh:514-520` with `ALLOW`/`DENY` tool lists. The review output (with `VERDICT:` line) is written to `<card>.r<N>.review.md` in `~/.hermes/handoffs/jobs/`. If the PR exists, the review is posted as a GitHub comment (`factory-job.sh:662`).
 
 Review findings are written to `<card>.r<N>.review.md` in `~/.hermes/handoffs/jobs/`. Findings are categorized as:
 
@@ -67,7 +67,7 @@ Claude's verdict is extracted from the review file (`VERDICT:` line) and the sta
 
 ## Code review (read-only Claude)
 
-The review prompt is constructed in `factory-job.sh:482-488` and includes:
+The review prompt is constructed in `factory-job.sh:514-520` and includes:
 
 - A list of allowed tools (read-only) — the prompt specifies `ALLOW` and `DENY` tool lists to constrain Claude to read-only review operations
 - The PR diff and the job's test results: the test step's mode (`affected` or `full`), rc and seconds, its log `<card>.r<N>.tests.log` and the affected-file list `<card>.r<N>.tests.affected`. The reviewer does not rerun the full suite; it may run targeted test files through the sandboxed `review-tests` step (factory-81, see `docs/batched-testing.md`). The merge gate still runs the full suite.
@@ -77,7 +77,7 @@ The review prompt is constructed in `factory-job.sh:482-488` and includes:
 - Findings must be real and evidenced (each points at a `file:line` or a concrete failing behavior). Style nitpicks and speculative suggestions do not block approval; list them as optional notes at most, never as BLOCKING or MAJOR. Only BLOCKING or MAJOR findings yield `VERDICT: CHANGES REQUESTED`
 - The factory-97 design-impact rule: no `docs/design/` change and no `Design impact: none — <reason>` line is BLOCKING (see [Design-impact gate](#design-impact-gate-factory-97))
 
-The review output is written to `<card>.r<N>.review.md` in `~/.hermes/handoffs/jobs/`. If the PR exists on GitHub, the review is posted as a GitHub comment (`factory-job.sh:630`).
+The review output is written to `<card>.r<N>.review.md` in `~/.hermes/handoffs/jobs/`. If the PR exists on GitHub, the review is posted as a GitHub comment (`factory-job.sh:662`).
 
 ## Frontier CLIs are optional; Claude stays the merge reviewer (factory-106)
 
@@ -180,7 +180,7 @@ Checker: `ops/hermes/design-impact-check.sh` (wraps `python -m factory.docs.cli 
 Where it is enforced:
 
 - **Builder prompt** (`factory-job.sh`, build mode): states the rule, so the engine updates `docs/design/` or writes the exemption line in a commit message. Factory-opened PR bodies are generated, so for factory cards the exemption normally lives in a commit message.
-- **Claude review prompt** (`factory-job.sh:482-488`): the reviewer checks `git diff --name-only` and `git log` for the branch and must report a missing design touch plus missing exemption line as BLOCKING (so the verdict cannot be APPROVE), and a design-doc change that leaves the Current plan section untouched without a `Plan update: none — <reason>` line as BLOCKING, and a design doc left stale by the change as MAJOR.
+- **Claude review prompt** (`factory-job.sh:514-520`): the reviewer checks `git diff --name-only` and `git log` for the branch and must report a missing design touch plus missing exemption line as BLOCKING (so the verdict cannot be APPROVE), and a design-doc change that leaves the Current plan section untouched without a `Plan update: none — <reason>` line as BLOCKING, and a design doc left stale by the change as MAJOR.
 - **`factory-merge-pr.sh`** (step 10 above): reads the PR body with `gh pr view --json body` and runs the checker on the fetched PR head. Any non-zero rc, or a PR body that cannot be read, refuses the merge before pytest and before `gh pr merge`.
 
 This gate is separate from the factory-55b docs↔code drift gate (`ops/hermes/docs-drift-check.sh`, [docs-code-drift.md](../docs-code-drift.md)), which checks that specific doc claims still match the code. The drift gate runs on every round; the design-impact gate runs per PR.
@@ -202,6 +202,17 @@ On a trigger it reads `merge_commit=` from `jobs/<card>.merged` (written by `fac
 ### Stale installed artifacts (factory-143)
 
 After every merge, `factory-merge-pr.sh` runs `python -m factory.stale_artifacts`. The installed `~/.hermes/bin/factory-cell-controller` carries a `<binary>.build-stamp` with the last `origin/main` commit that touched `controller/` (`git log -1 --format=%H origin/main -- controller/`). If the stamp is missing or differs, the binary is rebuilt with `cargo build --release` in a clean detached worktree of `origin/main`, the old binary is backed up to `~/.hermes/backups/factory-cell-controller.bak-before-stale-rebuild-<ts>`, and the new one is installed atomically with a new stamp. If the rebuild fails, the merged card is held through the inbox hold path with the reason and the helper sends `needs-action`. That card has already merged, so this hold is a marker and alert, not a queue stop; the `needs-action` report is what asks for a person. Exit codes: 0 fresh or rebuilt, 1 rebuild failed (hold written), 2 `origin/main` could not be resolved (nothing changed). This is the check that would have caught the 2026-12-02 stall (a Nov 24 binary missing the Dec 1 eligibility fix). Tests: `tests/test_stale_artifacts.py`.
+
+### Post-merge self-install
+
+The install-drift check above only reports. `python -m factory.self_install run` installs. It runs after every factory-repo merge (`factory-merge-pr.sh`, after the install-drift check) and on every `factory-status-reaper.sh` tick. That tick catches drift and retries installs that were waiting.
+
+- **One map.** `ops/hermes/installed-components.json` lists each installed component: its repo source, its installed path under `HERMES_HOME` and its installer argv. A new component is added there and nowhere else. The request processor uses `install-factory-requests.sh`. The `ops/install.sh` FILES-table scripts use `install-factory-script.sh <src> <dest>`, which has the same busy guard, syntax check, backup and md5 verify. A test keeps the map in step with the FILES table.
+- **Drift.** Each installed copy is compared with the blob on `origin/main`. A component that differs is installed only when the checkout file equals that blob. A component that is not installed at all is skipped; the first install is by hand.
+- **Only when idle.** One shared busy guard decides: `factory/busy_guard.py` (`python -m factory.busy_guard`). Both installers run it, and `self_install` checks it once before running any installer. Only the factory's own work counts as busy: `factory-job.sh`, `factory-merge-pr.sh`, `strands_session.py`, or a runner under `factory-runners/` (`fj-`, `req-`, `unstall-chain`). A process counts only when that script is the program it runs, so an editor or `tail` naming the script does not count. A person's own agy, claude or codex session never counts. An agent CLI counts only as a child of a factory runner. The caller's own ancestors are skipped, so the post-merge run inside `factory-merge-pr.sh` is not blocked by its own merge. A refusal names each busy process (pid, start time, command head). If `ps` cannot be read, the guard fails closed. Exit 3 marks the component pending, and a later tick retries it. `--force-busy` is never passed, so a running round is never interrupted.
+- **Health and rollback.** After an install, a health check runs. The default is a syntax check of the installed copy. For the request processor it processes one sample `release` request in a scratch home. On failure, the installer's backup is restored (a first install is moved aside to `backups/`), and one check-in alert goes out through the existing check-in ping. That component is not retried until main changes.
+- **Manual only.** Entries marked `manual` are never installed: LaunchAgent plists, `config.yaml`, model servers. Any destination that looks like a plist, config, flags, secret or env file is also manual, as is anything outside `bin/`, `scripts/` or `lib/`. A change to the source of a manual entry on main is listed as "Needs manual install" until `python -m factory.self_install ack` records it.
+- **Status and log.** `scripts/factory-status.sh` prints `Installed vs main:` followed by `in sync`, `pending (waiting for idle)` or `drift` with the component names. Every install attempt is appended to `$HERMES_HOME/state/self-install.log.jsonl` with the old and new md5 and the main commit. Tests: `tests/test_self_install.py`.
 
 ### Fresh-install gate for the OSS export (factory-137)
 

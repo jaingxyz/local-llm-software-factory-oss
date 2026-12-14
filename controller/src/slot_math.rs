@@ -113,9 +113,35 @@ pub fn order_by_queue(eligible: Vec<String>, queue_cards: &[QueueCard], markers:
         markers.specs.get(c).is_some_and(|s| s.superseded) || is_dep_merged(c, &markers.merged)
     };
     let live: Vec<&QueueCard> = queue_cards.iter().filter(|e| !done(&e.card)).collect();
+    let blocked = |a: Option<&str>| a.is_some_and(|a| !a.is_empty() && !done(a));
+    // Stall guard (`order_eligible`'s `pass_through`): a card waiting on intake
+    // locks does not stop the queue; a card that does not `Depends` on it waits
+    // on that card's own `after` instead.
+    let after_of: HashMap<&str, Option<&str>> =
+        live.iter().map(|e| (e.card.as_str(), e.after.as_deref())).collect();
+    let passes = |card: &str, after: &str| {
+        markers.waiting_on_locks.contains(after)
+            && !markers.specs.get(card).is_some_and(|s| {
+                let target: BTreeSet<String> = [after.to_string()].into();
+                s.depends.iter().any(|d| is_dep_merged(d, &target))
+            })
+    };
     let waiting: HashSet<&str> = live
         .iter()
-        .filter(|e| e.after.as_deref().is_some_and(|a| !a.is_empty() && !done(a)))
+        .filter(|e| {
+            let mut a = e.after.as_deref();
+            if blocked(a) {
+                let mut seen: HashSet<&str> = HashSet::new();
+                while let Some(cur) = a.filter(|c| !c.is_empty() && !seen.contains(c)) {
+                    if !passes(&e.card, cur) {
+                        break;
+                    }
+                    seen.insert(cur);
+                    a = after_of.get(cur).copied().flatten();
+                }
+            }
+            blocked(a)
+        })
         .map(|e| e.card.as_str())
         .collect();
     // `{e["card"]: i ...}`: a duplicate entry keeps its last position.
@@ -665,6 +691,42 @@ mod tests {
         let q = [card("factory-56a"), card_after("factory-56b", "factory-56a")];
         let r = tick(&q, &[], &[hold("factory-56a")], &FlagsData::default(), None, false, None);
         assert_eq!(r.next_card, None);
+    }
+
+    fn locks_markers(queue: &[QueueCard], waiting: &[&str]) -> CardMarkers {
+        let mut m = with_specs(queue, CardMarkers::default());
+        m.waiting_on_locks = waiting.iter().map(|s| s.to_string()).collect();
+        m
+    }
+
+    #[test]
+    fn card_after_one_waiting_on_locks_passes_it() {
+        // The intake stall guard: A waits on locks, B is queued after A but does not depend on it.
+        let q = [card("factory-a"), card_after("factory-b", "factory-a")];
+        let m = locks_markers(&q, &["factory-a"]);
+        let ready = order_by_queue(eligible_cards(&[hold("factory-a")], &m, None), &q, &m);
+        assert_eq!(ready, ["factory-b"]);
+    }
+
+    #[test]
+    fn card_depending_on_a_locks_card_still_waits() {
+        let q = [card("factory-a"), card_after("factory-b", "factory-a")];
+        let mut m = locks_markers(&q, &["factory-a"]);
+        m.specs.get_mut("factory-b").unwrap().depends = vec!["factory-a".into()];
+        let ready = order_by_queue(eligible_cards(&[hold("factory-a")], &m, None), &q, &m);
+        assert!(ready.is_empty());
+    }
+
+    #[test]
+    fn locks_pass_through_waits_on_the_locks_cards_own_after() {
+        // C after B after A; B waits on locks, A is still live: C now waits on A.
+        let q = [card("factory-a"), card_after("factory-b", "factory-a"), card_after("factory-c", "factory-b")];
+        let m = locks_markers(&q, &["factory-b"]);
+        let ready = order_by_queue(eligible_cards(&[hold("factory-b")], &m, None), &q, &m);
+        assert_eq!(ready, ["factory-a"]);
+        // An ordinary (non-gate) hold on A still blocks B.
+        let m = locks_markers(&q, &[]);
+        assert!(order_by_queue(eligible_cards(&[hold("factory-a")], &m, None), &q, &m).is_empty());
     }
 
     fn marked(failed: &[&str], started: &[&str], merged: &[&str]) -> CardMarkers {

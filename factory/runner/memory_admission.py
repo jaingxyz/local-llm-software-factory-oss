@@ -26,7 +26,9 @@ OOM / degrade / pause / resume) and the current view to ``<state>/memory-admissi
 ``<state>`` = ``$FACTORY_METRICS_STATE_DIR`` or ``<repo>/state``. The factory-metrics tab shows
 both (factory/metrics/collector.py ``memory_view``).
 
-CLI: ``python -m factory.runner.memory_admission probe`` prints the current snapshot as JSON.
+CLI: ``python -m factory.runner.memory_admission probe`` prints the current snapshot as JSON;
+``check [--need-mb N | --prompt-file P] [--wait-s S]`` runs the same fits() decision once more
+outside the proxy (rc 0 admit, 7 refused after the wait); factory-job.sh calls it before a local round.
 """
 from __future__ import annotations
 
@@ -62,6 +64,13 @@ DEFAULTS: Dict[str, Any] = {
     "reservation_settle_s": 30,
     "min_free_pct": 5,
     "max_swap_mb": 16384,
+    # Swap above max_swap_mb refuses only under real pressure (admission_swap_mode pressure); see fits().
+    "admission_swap_mode": "pressure",   # pressure | legacy (legacy = any swap above max_swap_mb refuses)
+    "swap_guard_mb": 8192,
+    "swap_out_pages_per_s_max": 200,
+    "swap_rate_window_s": 60,
+    # scope.run_hermes: stop a session after this many proxy refusals with 0 admitted and 0 tool calls.
+    "admission_starved_after": 2,
     "pause_after_s": 600,
     "event_window_s": 900,
     "resume_headroom_mb": 8192,
@@ -113,6 +122,7 @@ class MemorySnapshot:
     wired_mb: Optional[int] = None
     wired_limit_mb: Optional[int] = None    # Metal working-set ceiling
     ts: float = 0.0
+    swap_out_rate: Optional[float] = None   # vm_stat Swapouts pages/s over swap_rate_window_s (None = unknown)
 
     @property
     def metal_headroom_mb(self) -> Optional[int]:
@@ -156,6 +166,40 @@ def parse_vm_stat(text: str) -> Tuple[Optional[int], Optional[int]]:
     return avail, (wired * page // MiB if wired is not None else None)
 
 
+_SWAPOUTS_RE = re.compile(r"^\s*Swapouts:\s+(\d+)\.?\s*$", re.MULTILINE)
+
+
+def parse_swapouts(text: str) -> Optional[int]:
+    """vm_stat cumulative ``Swapouts`` pages (None when absent)."""
+    m = _SWAPOUTS_RE.search(text or "")
+    return int(m.group(1)) if m else None
+
+
+# (ts, cumulative swap-out pages) samples taken by this process, for the swap-out rate.
+_SWAPOUT_HISTORY: Deque[Tuple[float, int]] = deque(maxlen=512)
+
+
+def swap_out_rate(history: Deque[Tuple[float, int]], ts: float, pages: Optional[int],
+                  window_s: float) -> Optional[float]:
+    """Record a sample; return swap-out pages/s over about *window_s* (None without an earlier
+    sample at least 1 s old). The base is the newest sample at least *window_s* old, else the
+    oldest one inside the window."""
+    if pages is None:
+        return None
+    while history and history[0][0] < ts - 2 * window_s:
+        history.popleft()
+    base = None
+    for t, n in history:
+        if base is None or t <= ts - window_s:
+            base = (t, n)
+        else:
+            break
+    history.append((ts, pages))
+    if base is None or ts - base[0] < 1.0:
+        return None
+    return max(0, pages - base[1]) / (ts - base[0])
+
+
 def parse_memory_pressure(text: str) -> Optional[int]:
     m = re.search(r"free percentage:\s*(\d+)%", text or "")
     return int(m.group(1)) if m else None
@@ -182,9 +226,18 @@ def _out(runner: Runner, argv: List[str]) -> str:
         return ""
 
 
-def probe(runner: Runner = subprocess.run, now: Callable[[], float] = time.time) -> MemorySnapshot:
-    """Read-only host memory probe (vm_stat, memory_pressure, sysctl). Never raises."""
-    avail, wired = parse_vm_stat(_out(runner, ["vm_stat"]))
+def probe(runner: Runner = subprocess.run, now: Callable[[], float] = time.time,
+          rate_window_s: float = DEFAULTS["swap_rate_window_s"],
+          history: Optional[Deque[Tuple[float, int]]] = None) -> MemorySnapshot:
+    """Read-only host memory probe (vm_stat, memory_pressure, sysctl). Never raises.
+
+    The swap-out rate needs an earlier sample taken by this process (*history*); without one it is
+    None, which fits() treats as "no pressure"."""
+    vm = _out(runner, ["vm_stat"])
+    avail, wired = parse_vm_stat(vm)
+    ts = now()
+    rate = swap_out_rate(_SWAPOUT_HISTORY if history is None else history, ts, parse_swapouts(vm),
+                         float(rate_window_s))
     free_pct = parse_memory_pressure(_out(runner, ["memory_pressure"]))
     sysctl = _out(runner, ["sysctl", "vm.swapusage", "iogpu.wired_limit_mb", "hw.memsize"])
     swap = parse_swapusage(sysctl)
@@ -193,7 +246,7 @@ def probe(runner: Runner = subprocess.run, now: Callable[[], float] = time.time)
         ram = parse_sysctl_int(sysctl, "hw.memsize")
         limit = int(0.75 * ram / MiB) if ram else 0
     return MemorySnapshot(available_mb=avail, free_pct=free_pct, swap_used_mb=swap, wired_mb=wired,
-                          wired_limit_mb=limit or None, ts=now())
+                          wired_limit_mb=limit or None, ts=ts, swap_out_rate=rate)
 
 
 # --- estimate ------------------------------------------------------------------------------
@@ -277,10 +330,17 @@ class Decision:
     headroom_mb: Optional[int]
     never: bool = False   # can never fit (refuse at once, do not queue)
     probe_failed: bool = False
+    note: Optional[str] = None   # "stale-swap": admitted although swap is above max_swap_mb
 
 
 def fits(est: Estimate, snap: MemorySnapshot, cfg: Dict[str, Any], reserved_mb: int = 0) -> Decision:
-    """Pure: does *est* fit in *snap* given *reserved_mb* already promised to in-flight requests?"""
+    """Pure: does *est* fit in *snap* given *reserved_mb* already promised to in-flight requests?
+
+    Swap above ``max_swap_mb`` (admission_swap_mode ``pressure``, the default) refuses only when
+    the host is under real pressure: headroom left < need + ``swap_guard_mb``, or the swap-out rate
+    is above ``swap_out_pages_per_s_max`` (an unknown rate counts as no pressure); free% below
+    ``min_free_pct`` refuses as before. Otherwise swap that stayed allocated after the pressure
+    ended is advisory: admitted with ``note="stale-swap"``. ``legacy`` keeps the old rule."""
     head = snap.headroom_mb
     if head is None:
         return Decision(True, "probe unavailable (fail open)", None, probe_failed=True)
@@ -289,13 +349,33 @@ def fits(est: Estimate, snap: MemorySnapshot, cfg: Dict[str, Any], reserved_mb: 
         return Decision(False, f"request needs ~{need}MB > Metal ceiling {snap.wired_limit_mb}MB", head, never=True)
     if snap.free_pct is not None and snap.free_pct < int(cfg["min_free_pct"]):
         return Decision(False, f"memory free {snap.free_pct}% < {cfg['min_free_pct']}%", head)
+    left = head - reserved_mb
+    note = None
     max_swap = int(cfg["max_swap_mb"] or 0)
     if max_swap and snap.swap_used_mb is not None and snap.swap_used_mb > max_swap:
-        return Decision(False, f"swap used {snap.swap_used_mb}MB > {max_swap}MB", head)
-    left = head - reserved_mb
+        swap = f"swap used {snap.swap_used_mb}MB > {max_swap}MB"
+        if str(cfg.get("admission_swap_mode") or "pressure").strip().lower() == "legacy":
+            return Decision(False, swap, head)
+        guard = int(cfg.get("swap_guard_mb", DEFAULTS["swap_guard_mb"]))
+        if left < need + guard:
+            return Decision(False, f"{swap} and headroom {left}MB < need {need}MB + swap guard {guard}MB", head)
+        rate_max = float(cfg.get("swap_out_pages_per_s_max", DEFAULTS["swap_out_pages_per_s_max"]))
+        if snap.swap_out_rate is not None and snap.swap_out_rate > rate_max:
+            return Decision(False, f"{swap} and swap-out {snap.swap_out_rate:.0f} pages/s > {rate_max:.0f}", head)
+        note = "stale-swap"
     if left < need:
         return Decision(False, f"headroom {left}MB (probe {head}MB - reserved {reserved_mb}MB) < need {need}MB", head)
-    return Decision(True, f"headroom {left}MB >= need {need}MB", head)
+    return Decision(True, f"headroom {left}MB >= need {need}MB" + (" (stale swap, no pressure)" if note else ""),
+                    head, note=note)
+
+
+def check(need_mb: int, cfg: Dict[str, Any], probe_fn: Callable[[], MemorySnapshot]) -> Tuple[Decision, MemorySnapshot]:
+    """The one admission predicate outside the proxy: fits() for a request of *need_mb* (plus
+    margin_mb) on a fresh probe, nothing reserved. factory-job.sh (``check`` CLI) and
+    memory_degrade.wait_for_headroom both use it, so a round never starts when the proxy would
+    refuse its requests, even while the running proxy still has older code loaded."""
+    snap = probe_fn()
+    return fits(Estimate(0, 0, max(0, int(need_mb))), snap, cfg), snap
 
 
 # --- events --------------------------------------------------------------------------------
@@ -401,6 +481,9 @@ class AdmissionController:
                  clock: Callable[[], float] = time.monotonic,
                  state_directory: Optional[str] = None):
         self.cfg = cfg or load_config()
+        if probe_fn is probe:
+            window = float(self.cfg.get("swap_rate_window_s", DEFAULTS["swap_rate_window_s"]))
+            probe_fn = lambda: probe(rate_window_s=window)  # noqa: E731
         self.probe_fn, self.events, self.mode_fn, self.clock = probe_fn, events, mode_fn, clock
         self.state_directory = state_directory
         self._cv = threading.Condition()
@@ -471,6 +554,7 @@ class AdmissionController:
             "in_flight": len(self._in_flight), "big_in_flight": self._big_in_flight is not None,
             "queued": self._waiting, "big_queued": len(self._big_fifo),
             "reserved_mb": self.reserved_mb(), "counters": dict(self.counters),
+            "swap_mode": str(self.cfg.get("admission_swap_mode") or "pressure"),
         })
 
     def _event(self, kind: str, est: Estimate, tags: Dict[str, Any], **kw: Any) -> None:
@@ -565,8 +649,9 @@ class AdmissionController:
             if big:
                 self._big_in_flight = tid
             self.counters["admitted"] += 1
-            if queued:
-                self._event("admitted", est, tags, waited_s=round(waited, 1), headroom_mb=dec.headroom_mb, big=big)
+            if queued or dec.note:
+                self._event("admitted", est, tags, waited_s=round(waited, 1), headroom_mb=dec.headroom_mb, big=big,
+                            note=dec.note)
             self._publish(current)
             return t
 
@@ -640,11 +725,81 @@ def compact_body(body: Dict[str, Any], keep_last: int = 6,
     return dict(body, messages=out), removed
 
 
+CHECK_REFUSED_RC = 7
+PROXY_RELOAD_LINE = ("Needs manual install: :18000 proxy reload (the maintainer's OK) to load the pressure-aware swap "
+                     "rule; until then the pre-round admission check and the in-round fail-fast cover it.")
+
+
+def proxy_reload_line(state: Optional[Dict[str, Any]]) -> str:
+    """factory-status: the running proxy publishes ``swap_mode`` since the pressure-aware swap
+    rule; a state file without it was written by older code still loaded in the :18000 process.
+    Never restarts anything; empty when nothing is needed (or no state yet)."""
+    if not state or "swap_mode" in state:
+        return ""
+    return PROXY_RELOAD_LINE
+
+
+def check_cli(need_mb: Optional[int], prompt_file: Optional[str], wait_s: Optional[float],
+              cfg: Optional[Dict[str, Any]] = None, probe_fn: Optional[Callable[[], MemorySnapshot]] = None,
+              sleep: Callable[[float], None] = time.sleep, clock: Callable[[], float] = time.monotonic,
+              current_mode: Optional[str] = None, out=None) -> int:
+    """``check``: 0 = a request of this size would be admitted now (or within *wait_s*, default
+    gate_wait_s), CHECK_REFUSED_RC = still refused. Mode off / shadow and probe failures say 0.
+    The size is *need_mb*, else the estimate of *prompt_file* as one request, else an empty one."""
+    cfg = cfg or load_config()
+    out = out or sys.stdout
+    current_mode = current_mode or mode()
+    if need_mb is None:
+        text = ""
+        if prompt_file:
+            try:
+                with open(prompt_file, encoding="utf-8", errors="replace") as fh:
+                    text = fh.read()
+            except OSError:
+                text = ""
+        need_mb = estimate({"prompt": text}, cfg).need_mb
+    if current_mode == "off":
+        print(f"admission-check: fits=1 mode=off need_mb={need_mb}", file=out)
+        return 0
+    if probe_fn is None:
+        window = float(cfg["swap_rate_window_s"])
+        probe_fn = lambda: probe(rate_window_s=window)  # noqa: E731
+        probe_fn()          # a first sample, so the swap-out rate is known on the first decision
+        sleep(2.0)
+    deadline = clock() + max(0.0, float(cfg["gate_wait_s"] if wait_s is None else wait_s))
+    while True:
+        dec, snap = check(need_mb, cfg, probe_fn)
+        line = (f"admission-check: fits={int(dec.fits)} mode={current_mode} need_mb={need_mb} "
+                f"headroom_mb={snap.headroom_mb} free_pct={snap.free_pct} swap_used_mb={snap.swap_used_mb} "
+                f"swap_out_rate={'-' if snap.swap_out_rate is None else round(snap.swap_out_rate, 1)} "
+                f"swap_mode={cfg.get('admission_swap_mode')} reason={dec.reason}"
+                + (f" note={dec.note}" if dec.note else ""))
+        left = deadline - clock()
+        if dec.fits or current_mode == "shadow" or left <= 0:
+            print(line, file=out)
+            return 0 if dec.fits or current_mode == "shadow" else CHECK_REFUSED_RC
+        print(line + f" (waiting, {int(left)}s left)", file=out)
+        out.flush()
+        sleep(min(float(cfg["gate_interval_s"]), left))
+
+
 def main(argv: Optional[List[str]] = None) -> int:
     import argparse
     ap = argparse.ArgumentParser(description="factory-91 memory admission probe")
-    ap.add_argument("cmd", choices=("probe", "state"))
+    ap.add_argument("cmd", choices=("probe", "state", "check", "status-line"))
+    ap.add_argument("--need-mb", type=int, default=None, help="check: request size in MB (before margin_mb)")
+    ap.add_argument("--prompt-file", default=None, help="check: estimate the request size from this prompt")
+    ap.add_argument("--wait-s", type=float, default=None, help="check: wait this long (default gate_wait_s)")
     a = ap.parse_args(argv)
+    if a.need_mb is not None and a.need_mb < 0:
+        ap.error("--need-mb must be >= 0")
+    if a.cmd == "check":
+        return check_cli(a.need_mb, a.prompt_file, a.wait_s)
+    if a.cmd == "status-line":
+        line = proxy_reload_line(read_state())
+        if line:
+            print(line)
+        return 0
     if a.cmd == "probe":
         cfg = load_config()
         snap = probe()

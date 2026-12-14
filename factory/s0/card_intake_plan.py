@@ -195,7 +195,12 @@ Rules:
 - Your response MUST start with exactly one line: VERDICT: APPROVE, VERDICT: CHANGES REQUESTED or VERDICT: NEEDS-LOCKS
 - Follow the verdict line with your challenges (bullet list).
 - The card's "Design decisions" section (repeated as LOCKED DECISIONS below when present) is authoritative. Do not re-open, weaken or re-litigate it. Challenge the plan only where it contradicts a locked decision or the card text, or is unsafe, unbounded or untestable within them.
-- A point that is only an open decision the task file should lock (the plan cannot settle it alone) must not be sent back to the plan writer. List each one as a bullet under a final line `NEEDS-LOCKS:`.
+- A point that is only an open decision the task file should lock (the plan cannot settle it alone) must not be sent back to the plan writer. List it under a final line `NEEDS-LOCKS:`.
+- The NEEDS-LOCKS list must be complete in this one reply: list every open decision at once (never only the first few), merge duplicates, and number them. Give each one as:
+    1. <question>
+       Default: <the answer you recommend>
+       Reason: <why that default>
+- Do not ask what you can answer yourself from the card text, the repo, the design docs, the lessons or the knowledge base: answer it in your challenges instead. Never ask again about anything already answered in a locked section; ask only about genuinely new ambiguities.
 - Use VERDICT: NEEDS-LOCKS when that list is all that blocks approval. Use VERDICT: CHANGES REQUESTED only for problems the plan itself must fix. Use VERDICT: APPROVE when the plan can be built safely and only minor points remain (list them as minor).
 
 Card text:
@@ -203,32 +208,40 @@ Card text:
 """
 
 
-_DESIGN_HEADING_RE = re.compile(r"^##\s+Design decisions\s*$", re.M | re.I)
+# "## Design decisions" plus any "## ... locked" section (e.g. "## Decisions (locked)" written by
+# the answer_locks request) is authoritative for the grill.
+_DESIGN_HEADING_RE = re.compile(r"^##\s+(?:Design decisions\s*|[^\n]*\blocked\b[^\n]*)$", re.M | re.I)
 _NEEDS_LOCKS_RE = re.compile(r"^\W*NEEDS-LOCKS:?\W*$", re.M | re.I)
 
 
 def locked_decisions(card_text: str) -> str:
-    """Return the body of the card's ``## Design decisions`` section, or ``""``."""
-    m = _DESIGN_HEADING_RE.search(card_text or "")
-    if not m:
-        return ""
-    rest = card_text[m.end():]
-    nxt = re.search(r"^##\s", rest, re.M)
-    return (rest[:nxt.start()] if nxt else rest).strip()
+    """Return the bodies of the card's locked sections (``## Design decisions`` and any
+    ``## ... locked`` heading), joined, or ``""``."""
+    text = card_text or ""
+    parts = []
+    for m in _DESIGN_HEADING_RE.finditer(text):
+        rest = text[m.end():]
+        nxt = re.search(r"^##\s", rest, re.M)
+        body = (rest[:nxt.start()] if nxt else rest).strip()
+        if body:
+            parts.append(body)
+    return "\n\n".join(parts)
 
 
-def split_needs_locks(challenges: str) -> Tuple[str, List[str]]:
-    """Split a grill reply into (challenges for the plan writer, needs-locks bullets)."""
+def split_needs_locks_items(challenges: str) -> Tuple[str, List[Dict[str, str]]]:
+    """Split a grill reply into (challenges for the plan writer, ``[{question, default, reason}]``)."""
+    from factory.s0.intake_locks import parse_lock_items
     text = challenges or ""
     m = _NEEDS_LOCKS_RE.search(text)
     if not m:
         return text.strip(), []
-    locks = []
-    for line in text[m.end():].splitlines():
-        s = re.sub(r"^\s*(?:[-*]|\d+[.)])\s*", "", line).strip()
-        if s:
-            locks.append(s)
-    return text[:m.start()].strip(), locks
+    return text[:m.start()].strip(), parse_lock_items(text[m.end():])
+
+
+def split_needs_locks(challenges: str) -> Tuple[str, List[str]]:
+    """Split a grill reply into (challenges for the plan writer, needs-locks questions)."""
+    rest, items = split_needs_locks_items(challenges)
+    return rest, [i["question"] for i in items]
 
 
 def _claude_token_file() -> str:

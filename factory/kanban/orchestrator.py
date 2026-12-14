@@ -29,7 +29,7 @@ from factory.kanban.cards import (
 from factory.kanban.engine_choice import choose_engine, is_strands_broken
 from factory.kanban import parallel_slots, rust_slot, start_pick
 from factory.kanban import overlap
-from factory.kanban import claim_lane
+from factory.kanban import board_order, claim_lane
 from factory.kanban import target_merge
 from factory.kanban import held_dep_eligibility
 from factory.queue import dep_audit
@@ -42,6 +42,7 @@ from factory.publish import github as gh_status, markers as publish_markers
 from factory.runner import auto_recovery
 from factory.s0 import card_sizing_review
 from factory.s0 import intake_plan_apply as intake_plan_apply_mod
+from factory.s0 import intake_locks
 
 FLAG_NAME = "kanban_orchestrator"
 
@@ -453,6 +454,20 @@ def tick(
     except Exception:
         pass
 
+    # factory-230: every factory board steers the one global line (holds, releases, priority,
+    # hand-made cards).  Board down => queue.json order, no board writes, logged hourly.
+    board_up = True
+    board_sync: Dict[str, Any] = {"board_up": True, "boards": None, "priorities": {}}
+    board_factory = board_order.make_board_factory(board, runner=runner)
+    if lane_on:
+        try:
+            board_sync = board_order.sync_tick(
+                tasks_dir, jobs_dir, inbox_dir, board_factory, runner=runner,
+                report=lambda msg: inbox_hook.send_ack(msg, runner=report_runner or runner))
+            board_up = bool(board_sync.get("board_up"))
+        except Exception as e:  # the board must never stop the queue
+            print(f"board order sync: {type(e).__name__}: {e}", file=sys.stderr)
+
     # Discover active crons with fail-closed semantics
     active_crons = get_active_cron_names(runner=cron_runner or runner)
     if active_crons is None:
@@ -502,7 +517,7 @@ def tick(
     cards = [
         os.path.basename(p)[:-3]
         for p in card_files
-        if not p.endswith(".claude-review.md")
+        if not p.endswith((".claude-review.md", ".locks-needed.md"))
     ]
 
     card_states: Dict[str, Tuple[str, str, int, str]] = {}
@@ -994,7 +1009,7 @@ def tick(
         cards, {c: card_states[c][0] for c in cards}, metadata_map, active_crons,
         tasks_dir, jobs_dir, scripts_dir, merged_cards,
         board_status={c: (existing_tasks.get(c) or {}).get("status") for c in cards},
-        require_ready=lane_on,
+        require_ready=lane_on and board_up,
     )
 
     # Card 29: inbox queue order first; order: sequential waits for the previous card's merge
@@ -1002,13 +1017,18 @@ def tick(
         eligible_cards = inbox_hook.order_eligible(
             eligible_cards, {c: card_states[c][0] for c in cards}, merged_cards, inbox_dir,
             report_runner=report_runner or runner,
+            # Stall guard: a card waiting on intake locks does not stop the queue; the next
+            # card that does not depend on it may start (as for any held card).
+            pass_through=lambda c, after: (
+                intake_locks.waiting_on_locks(after, tasks_dir)
+                and not held_dep_eligibility._depends_on(c, after, tasks_dir)),
         )
     except Exception:
         pass
 
     # (round, engine) to start per candidate; engine None => choose_engine below.
     start_plan: Dict[str, Tuple[int, Optional[str]]] = {c: (1, None) for c in eligible_cards}
-    if lane_on:
+    if lane_on and board_up:
         # factory-61: a round factory-job.sh deferred for a board hold resumes once a human
         # moves the card back to Ready.  Then the board's Ready order (priority, ties in the
         # factory order above) picks the card.
@@ -1019,7 +1039,22 @@ def tick(
                     and not any(cron.startswith(f"fj-{c}-") for cron in active_crons)):
                 eligible_cards.append(c)
                 start_plan[c] = (max(rn_c, 1), eng_c if eng_c not in ("", "?") else None)
-        eligible_cards = claim_lane.ready_order(eligible_cards, existing_tasks)
+        eligible_cards = claim_lane.ready_order(eligible_cards, existing_tasks,
+                                                priorities=board_sync.get("priorities"))
+    if lane_on:
+        # factory-230: the real run order on every board card face and in `status`.
+        try:
+            rows = board_order.run_order(
+                inbox_hook.load_queue(inbox_dir), board_sync.get("priorities") or {}, card_states,
+                ACTIVE_CARD_STATES,
+                {c: str(t.get("title") or c) for c, t in existing_tasks.items() if isinstance(t, dict)},
+                tasks_dir,
+                done=lambda c: c in merged_cards or card_states.get(c, ("",))[0] in ("merged", "superseded"),
+                eligible=eligible_cards,
+            )
+            board_order.publish_order(rows, board_sync.get("boards"), inbox_dir, board_factory)
+        except Exception as e:  # display only: never break the tick
+            print(f"board order publish: {type(e).__name__}: {e}", file=sys.stderr)
 
     if not eligible_cards:
         # Check if batch finished: no eligible cards left and no rounds currently active
@@ -1281,11 +1316,32 @@ def tick(
             grill_fn=claude_fn,
         )
         if intake_flag == "on":
+            locks_out = None
+            if approval is not None and approval.get("action") == "needs-locks":
+                # One complete list per pass: tasks/<card>.locks-needed.md plus one check-in.
+                # Past the intake pass cap the defaults are applied and the card proceeds.
+                try:
+                    locks_out = intake_locks.handle_needs_locks(
+                        next_card,
+                        approval.get("lock_items") or [{"question": q, "default": "", "reason": ""}
+                                                       for q in approval.get("locks") or []],
+                        tasks_dir=tasks_dir, state_dir=state_dir,
+                        board=getattr(board, "board", None) or "software-factory")
+                except Exception as e:  # noqa: BLE001 - fall back to the plain hold below
+                    print(f"intake plan gate: locks list failed: {type(e).__name__}: {e}", file=sys.stderr)
+                if locks_out is not None and not locks_out.get("notified"):
+                    print(f"intake plan gate: {next_card}: check-in not sent "
+                          f"({locks_out.get('notify_error') or 'post failed'}); next pass sends again",
+                          file=sys.stderr)
+                if locks_out is not None and locks_out.get("action") == "proceed":
+                    approval = dict(approval, action="approved", execution_allowed=True,
+                                    reason=locks_out.get("reason", ""))
             if approval is not None and approval.get("action") in ("held", "needs-locks"):
                 # Round cap reached, or the grill listed open decisions the task file must lock:
                 # the plan was really not approved — hold the card.
                 overlap_pick = None
-                hold_reason = f"intake plan gate: {approval.get('reason') or 'not approved'}"
+                hold_reason = (locks_out or {}).get("reason") if (locks_out or {}).get("action") == "hold" \
+                    else f"intake plan gate: {approval.get('reason') or 'not approved'}"
                 hold_path = os.path.join(tasks_dir, f"{next_card}.hold")
                 if not os.path.exists(hold_path):
                     try:
@@ -1351,7 +1407,7 @@ def tick(
         )
         return {"status": "running", "action": "deferred", "reason": reason}
 
-    if lane_state is not None:
+    if lane_state is not None and board_up:
         # factory-61 pull lane: atomic claim (long TTL) -> factory-job.sh -> worker_pid.
         tid = (existing_tasks.get(next_card) or {}).get("id")
         if not tid or not board.claim(tid, claim_lane.claim_ttl()):

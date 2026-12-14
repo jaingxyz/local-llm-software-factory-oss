@@ -31,11 +31,12 @@ from factory.kanban.cards import CardMetadata, derive_card_state, is_card_eligib
 
 
 def discover_cards(tasks_dir: str) -> List[str]:
-    """The dispatcher's cards: ``tasks/factory-*.md`` minus ``*.claude-review.md``, sorted."""
+    """The dispatcher's cards: ``tasks/factory-*.md`` minus ``*.claude-review.md`` and the
+    intake gate's ``*.locks-needed.md`` lists, sorted."""
     return [
         os.path.basename(p)[:-3]
         for p in sorted(glob.glob(os.path.join(tasks_dir, "factory-*.md")))
-        if not p.endswith(".claude-review.md")
+        if not p.endswith((".claude-review.md", ".locks-needed.md"))
     ]
 
 

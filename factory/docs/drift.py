@@ -79,6 +79,7 @@ FLAG_ALLOWED: dict[str, tuple[str, ...]] = {
     "agy_skip_permissions": ("off", "vm"),
     "stall_escalation": ("off", "on"),
     "stall_escalation_minutes": ("5", "10", "15", "20", "30", "45", "60"),
+    "hung_engine_minutes": ("0", "5", "10", "15", "20", "30"),
     "hermes_builder_proxy": ("off", "on"),
     "memory_admission": ("off", "shadow", "on"),
     "memory_degrade": ("off", "on"),
@@ -96,10 +97,10 @@ FLAG_ALLOWED: dict[str, tuple[str, ...]] = {
 # Every anchor must appear within the cited line range.
 # ---------------------------------------------------------------------------
 JOB_LINE_PINS: dict[str, tuple[str, tuple[str, ...]]] = {
-    "541": ("VERDICT extraction", ("grep -iE '^[*_ #]*VERDICT",)),
-    "615-623": ("verdict echoed to log/status", ('REVIEW route=$route', 'verdict=${v:-none}')),
-    "482-488": ("ALLOW/DENY + read-only review prompt", ("ALLOW=", "DENY=", "READ-ONLY code review")),
-    "630": ("review posted as PR comment", ('gh pr comment "$PRURL"',)),
+    "573": ("VERDICT extraction", ("grep -iE '^[*_ #]*VERDICT",)),
+    "647-655": ("verdict echoed to log/status", ('REVIEW route=$route', 'verdict=${v:-none}')),
+    "514-520": ("ALLOW/DENY + read-only review prompt", ("ALLOW=", "DENY=", "READ-ONLY code review")),
+    "662": ("review posted as PR comment", ('gh pr comment "$PRURL"',)),
 }
 
 

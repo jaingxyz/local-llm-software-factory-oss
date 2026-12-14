@@ -2,9 +2,10 @@
 
 Flag ``memory_degrade`` (config/factory-flags.yaml, installed checkout; off | on, default on).
 
-1. OOM is resumable. A local builder session that ends in "ran out of memory" (or in the token
-   proxy's 503 "busy: low memory") is not an empty round and not a reason to escalate to a cloud
-   coder. ``session_oom`` classifies it; ``scope.run_hermes`` then
+1. OOM is resumable. A local builder session that ends in "ran out of memory" is not an empty
+   round and not a reason to escalate to a cloud coder. (The token proxy's 503 "busy: low memory"
+   is an admission refusal, not a model OOM: a fresh session would be refused the same way; see
+   ``admission_starved`` / ``round_cause``, docs/oom-guard.md "Admission gate and fail fast".) ``session_oom`` classifies it; ``scope.run_hermes`` then
    checkpoints (WIP commit in the worktree), waits for headroom (bounded) and continues in a fresh,
    smaller Hermes session with a handoff note (``handoff_prompt``) instead of resuming the
    over-full one. Every step prints a ``DEGRADE`` line in the round log.
@@ -69,11 +70,18 @@ EXIT_OFF = 3  # round-oom with memory_degrade off: factory-job.sh keeps the old 
 TAIL_LINES = 30
 GIVE_UP_MARK = "DEGRADE GIVE-UP"
 REPORT_CARD = "factory-memory"
-# A model OOM as Hermes / Strands / the proxy print it. Only the last TAIL_LINES lines of a session
-# are looked at, and (see session_oom) only when the session did not end cleanly.
+# A model OOM as Hermes / Strands print it. Only the last TAIL_LINES lines of a session are looked
+# at, and (see session_oom) only when the session did not end cleanly. The proxy's 503 "busy: low
+# memory" is an admission refusal, not a model OOM: a fresh session would be refused the same way,
+# so it is reported as cause=admission-refused (ADMISSION_REFUSED_RE) instead.
 OOM_SESSION_RE = re.compile(
-    r"ran out of memory|kIOGPUCommandBufferCallbackErrorOutOfMemory|busy: low memory|"
+    r"ran out of memory|kIOGPUCommandBufferCallbackErrorOutOfMemory|"
     r"EventLoopException\([^\n]{0,300}?(?:out[ _-]?of[ _-]?memory|\bOOM\b)", re.IGNORECASE)
+ADMISSION_REFUSED_RE = re.compile(r"busy: low memory", re.IGNORECASE)
+STARVED_MARK = "ADMISSION-STARVED"
+# Round causes (status line cause=, factory-status "local rounds 7d").
+CAUSES = ("admission-starved", "admission-refused", "budget-expired", "no-edit", "noop-verified", "oom", "stall")
+BUDGET_EXPIRED_RC = 254   # Hermes --run-budget ran out
 NOT_PROCESSED = "Request was not processed"
 BAK_RE = re.compile(r"(\.bak([^a-zA-Z0-9][^/]*)?$|\.orig$|\.moved-[^/]*$)")
 
@@ -119,6 +127,89 @@ def classify_round(log_text: str, rc: Optional[int] = None) -> bool:
     # further back, still only near the end.
     lines = [l for l in section.splitlines() if not l.startswith(("ENGINE EXIT", "SCOPE DONE", "RESUME", "DEGRADE"))]
     return session_oom(1 if rc is None else rc, "\n".join(lines))
+
+
+def admission_starved(rows: List[Dict[str, Any]], card: str, rnd: int, tool_calls: int, after: int,
+                      text: str = "") -> Optional[str]:
+    """Why a running local session is starved by memory admission, or None.
+
+    Starved = at least *after* proxy refusals (``refused`` events tagged with this card and round,
+    or ``busy: low memory`` lines in the session output, whichever is more) with no ``admitted``
+    event and no tool call. *rows* are memory events since the session started."""
+    refused = admitted = 0
+    for r in rows:
+        if str(r.get("card") or "") != card or str(r.get("round") or "") != str(rnd):
+            continue
+        if r.get("kind") == "refused":
+            refused += 1
+        elif r.get("kind") == "admitted":
+            admitted += 1
+    refused = max(refused, len(ADMISSION_REFUSED_RE.findall(text or "")))
+    if after > 0 and refused >= after and admitted == 0 and int(tool_calls or 0) == 0:
+        return f"refused={refused} admitted=0 tool_calls=0"
+    return None
+
+
+_STATUS_NAME_RE = re.compile(r".+\.r\d+\.status$")
+_LOCAL_ENGINE_RE = re.compile(r"\bengine=(hermes|strands)\b")
+_CAUSE_RE = re.compile(r"\bcause=([a-z-]+)")
+
+
+def local_rounds(jobs_dir: str, days: int = 7, now: Callable[[], float] = time.time) -> Tuple[int, Dict[str, int]]:
+    """(productive, {cause: n}) for finished local (hermes/strands) rounds whose status file
+    changed in the last *days*. Productive = ``done`` without cause=noop-verified; empty = an
+    ``failed empty round``, ``aborted oom-resumable`` or ``done ... cause=noop-verified`` round
+    (cause from the line; ``no-edit`` when an older line has none)."""
+    since = now() - days * 86400
+    productive, empty = 0, {}
+    try:
+        names = os.listdir(jobs_dir)
+    except OSError:
+        return 0, {}
+    for name in names:
+        if not _STATUS_NAME_RE.fullmatch(name):
+            continue
+        path = os.path.join(jobs_dir, name)
+        try:
+            if os.path.getmtime(path) < since:
+                continue
+            with open(path, encoding="utf-8", errors="ignore") as fh:
+                st = fh.read().strip().lower()
+        except OSError:
+            continue
+        if not _LOCAL_ENGINE_RE.search(st):
+            continue
+        m = _CAUSE_RE.search(st)
+        cause = m.group(1) if m else None
+        if st.startswith("done") and cause != "noop-verified":
+            productive += 1
+        elif st.startswith(("done", "failed empty round", OOM_RESUMABLE_STATUS)):
+            cause = cause or ("oom" if st.startswith(OOM_RESUMABLE_STATUS) else "no-edit")
+            empty[cause] = empty.get(cause, 0) + 1
+    return productive, empty
+
+
+def local_rounds_line(jobs_dir: str, days: int = 7, now: Callable[[], float] = time.time) -> str:
+    """factory-status line: ``local rounds 7d: productive N, empty N by cause (...)``."""
+    productive, empty = local_rounds(jobs_dir, days, now)
+    by = ", ".join(f"{k} {v}" for k, v in sorted(empty.items(), key=lambda kv: (-kv[1], kv[0])))
+    return f"local rounds {days}d: productive {productive}, empty {sum(empty.values())} by cause" + (
+        f" ({by})" if by else "")
+
+
+def round_cause(log_text: str, rc: Optional[int] = None) -> str:
+    """cause= for a local round that ended without a change (status line and metrics)."""
+    from factory.runner import oom_health
+    section = oom_health.engine_section(log_text, tail=400)
+    if STARVED_MARK in section:
+        return "admission-starved"
+    if classify_round(log_text, rc):
+        return "oom"
+    if ADMISSION_REFUSED_RE.search(section):
+        return "admission-refused"
+    if rc == BUDGET_EXPIRED_RC:
+        return "budget-expired"
+    return "no-edit"
 
 
 # --- checkpoint and handoff ----------------------------------------------------------------
@@ -195,12 +286,14 @@ def wait_for_headroom(cfg: Dict[str, Any], max_wait_s: float,
                       probe_fn: Callable[[], ma.MemorySnapshot] = ma.probe,
                       sleep: Callable[[float], None] = time.sleep,
                       clock: Callable[[], float] = time.monotonic) -> Tuple[bool, ma.MemorySnapshot]:
-    """Poll until headroom >= resume_headroom_mb (or probe unavailable: fail open) or *max_wait_s*."""
+    """Poll until headroom >= resume_headroom_mb and the admission predicate (ma.check, the same
+    fits() the proxy and factory-job.sh use) admits a request, or *max_wait_s* passes. A probe
+    that cannot be read fails open."""
     want = int(cfg["resume_headroom_mb"])
     deadline = clock() + max(0.0, max_wait_s)
     while True:
-        snap = probe_fn()
-        if snap.headroom_mb is None or snap.headroom_mb >= want:
+        dec, snap = ma.check(0, cfg, probe_fn)
+        if snap.headroom_mb is None or (snap.headroom_mb >= want and dec.fits):
             return True, snap
         left = deadline - clock()
         if left <= 0:
@@ -558,6 +651,12 @@ def main(argv: Optional[List[str]] = None) -> int:
     c = sub.add_parser("classify-round")
     c.add_argument("--log", required=True)
     c.add_argument("--rc", type=int, default=None)
+    rcz = sub.add_parser("round-cause")
+    rcz.add_argument("--log", required=True)
+    rcz.add_argument("--rc", type=int, default=None)
+    lr = sub.add_parser("local-rounds")
+    lr.add_argument("--jobs-dir", default=None)
+    lr.add_argument("--days", type=int, default=7)
     r = sub.add_parser("round-oom")
     r.add_argument("--card", required=True)
     r.add_argument("--round", type=int, required=True)
@@ -584,6 +683,17 @@ def main(argv: Optional[List[str]] = None) -> int:
         return 0
     if a.cmd in ("tick", "gate") and _lora_training_hold(a, reviewer):
         return EXIT_PAUSED
+    if a.cmd == "round-cause":
+        try:
+            with open(a.log, encoding="utf-8", errors="replace") as fh:
+                text = fh.read()
+        except OSError:
+            text = ""
+        print(round_cause(text, a.rc))
+        return 0
+    if a.cmd == "local-rounds":
+        print(local_rounds_line(a.jobs_dir or os.path.join(_hh(), "handoffs", "jobs"), days=a.days))
+        return 0
     if a.cmd == "classify-round":
         try:
             with open(a.log, encoding="utf-8", errors="replace") as fh:

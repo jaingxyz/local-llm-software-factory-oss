@@ -19,6 +19,19 @@ nothing in them is executed as code.  Actions:
                 request whose to_cap is already in force is a no-op).  Backs up the task file
                 first. Optional note is appended to the task body.  Runs even when the factory
                 is busy (task-file only).
+  answer_locks — answer the intake plan gate's open questions (tasks/<card>.locks-needed.md).
+                answers: numbered lines ("2. use X"). Backs up the task file (~/factory-backups/),
+                appends a "## Decisions (locked)" section (unanswered questions take the
+                recommended default, marked "(default)"), and removes only the single-line
+                .hold the gate wrote (never an inbox or human hold), so the gate runs once more.
+                Task-file only; runs even when the factory is busy.
+  deps_install — add a card's approved new dependency on the host, outside the engine sandbox
+                (factory/runner/deps_install.py): card, ecosystem (npm|pip|uv|cargo), packages
+                (name or name@version; latest stable pinned exactly), approved_by (required).
+                Installs with scripts off in the card worktree on card/<card>, verifies only the
+                manifest/lockfile changed with exactly the requested new top-level entries,
+                commits, pushes the card branch and records jobs/<card>.deps.json.  Waits while
+                the kill switch is on or the card has a round running; never starts a round.
 
 Order in every pass (factory-80 race fix): raise_cap first, then create_card / release /
 unhold, then fix_round.  The round-cap check of a fix_round is made when it is processed, so a
@@ -78,9 +91,14 @@ KEYS = {
     "release": COMMON | {"card", "cards"},
     "unhold": COMMON | {"card", "cards"},
     "raise_cap": COMMON | {"card", "from_cap", "to_cap"},
+    "answer_locks": COMMON | {"card", "answers"},
+    "deps_install": COMMON | {"card", "ecosystem", "packages"},
 }
-# factory-80: raise_cap before everything, fix_round last (race fix).
-ORDER = {"raise_cap": 0, "create_card": 1, "release": 1, "unhold": 1, "fix_round": 2}
+# factory-80: raise_cap before everything, fix_round last (race fix).  A deps_install runs before
+# fix_round so a round filed together with it builds on the new dependency commit.
+ORDER = {"raise_cap": 0, "create_card": 1, "release": 1, "unhold": 1, "answer_locks": 1,
+         "deps_install": 1, "fix_round": 2}
+MAX_ANSWERS = 16 * 1024
 AFTER_KEYS = {"pid_file_gone", "resolved"}
 CARD_RE = re.compile(r"factory-[A-Za-z0-9._-]+$")
 MAX_BYTES = 64 * 1024
@@ -275,7 +293,80 @@ def validate(r):
         return validate_create_card(r)
     if action == "raise_cap":
         return validate_raise_cap(r)
+    if action == "answer_locks":
+        return validate_answer_locks(r)
+    if action == "deps_install":
+        return validate_deps_install(r)
     return validate_release(r)
+
+def _deps_install():
+    """factory/runner/deps_install.py from the deployed checkout."""
+    if REPO not in sys.path:
+        sys.path.insert(0, REPO)
+    from factory.runner import deps_install
+    return deps_install
+
+def validate_deps_install(r):
+    card = str(r.get("card", ""))
+    if not CARD_RE.fullmatch(card) or not os.path.isfile(os.path.join(T, f"{card}.md")):
+        return f"unknown card {card!r}"
+    return _deps_install().validate(r)
+
+def deps_install_blocked(r):
+    """Why a deps_install must wait ('' = run now): kill switch, or the card's round is running."""
+    card = r["card"]
+    if kill_switch_on():
+        return "kill switch on"
+    rs = rounds(card)
+    if rs and status(card, rs[-1]).startswith("running"):
+        return f"{card} r{rs[-1]} is running"
+    if any(f"/factory-job.sh {card} " in l for l in ps()):
+        return f"{card} job is running"
+    return ""
+
+def apply_deps_install(r):
+    di = _deps_install()
+    ctx = di.Ctx(tasks_dir=T, jobs_dir=J,
+                 targets_config=os.environ.get("FACTORY_TARGETS_CONFIG") or os.path.join(REPO, "config", "targets.yaml"),
+                 python=sys.executable, report=lambda c, e, m: report(c, e, m))
+    return di.apply(r, ctx)
+
+def _intake_locks():
+    """factory/s0/intake_locks.py from the deployed checkout (one owner of the file formats)."""
+    if REPO not in sys.path:
+        sys.path.insert(0, REPO)
+    from factory.s0 import intake_locks
+    return intake_locks
+
+def validate_answer_locks(r):
+    card = str(r.get("card", ""))
+    if not CARD_RE.fullmatch(card) or not os.path.isfile(os.path.join(T, f"{card}.md")):
+        return f"unknown card {card!r}"
+    ans = r.get("answers")
+    if not isinstance(ans, str) or not ans.strip():
+        return "answers must be a non-empty block of numbered answers"
+    if "\x00" in ans or len(ans) > MAX_ANSWERS:
+        return "answers must not contain NUL or exceed 16 KB"
+    note = r.get("note")
+    if note is not None and (not isinstance(note, str) or "\x00" in note):
+        return "note must be a string"
+    il = _intake_locks()
+    path = il.locks_path(T, card)
+    if os.path.islink(path) or not os.path.isfile(path):
+        return f"no open locks list for {card} ({card}.locks-needed.md)"
+    items = il.parse_locks_needed(open(path, encoding="utf-8").read())
+    if not items:
+        return f"no open locks list for {card} ({card}.locks-needed.md)"
+    _, err = il.parse_answers(ans, len(items))
+    return err
+
+def apply_answer_locks(r):
+    src = f"answer_locks from {r.get('from') or 'request'}"
+    if r.get("approved_by"):
+        src += f", approved by {r['approved_by']}"
+    return _intake_locks().apply_answers(r["card"], T, r["answers"], source=src,
+                                         note=r.get("note") or "",
+                                         hold_backup_dir=os.path.join(T, "hold-backup"))
 
 def validate_fix_round(r):
     """Static checks only.  The round-cap check runs when the request is processed
@@ -711,6 +802,8 @@ def auto_scan(pending_cards, now=None):
     new, changed = [], False
     for p in sorted(glob.glob(os.path.join(T, "factory-*.md"))):
         card = os.path.basename(p)[:-3]
+        if card.endswith((".claude-review", ".locks-needed")):
+            continue  # not cards
         if not CARD_RE.fullmatch(card) or card in pending_cards or merged(card):
             continue
         if os.path.exists(os.path.join(T, f"{card}.hold")):
@@ -899,6 +992,37 @@ def main():
             finish(path, "processed", msg); log(f"accepted {name}: {msg}"); print(msg)
             cards = card_list(r)
             report(cards[0] if cards else "factory-requests", "queued", f"Hermes request {name}: {msg}")
+            continue
+        if action == "answer_locks":
+            try:
+                msg = apply_answer_locks(r)
+            except Exception as e:
+                finish(path, "rejected", f"answer_locks failed: {type(e).__name__}: {e}"[:300])
+                log(f"rejected {name}: answer_locks failed {type(e).__name__}")
+                print(f"rejected {name}: answer_locks failed")
+                continue
+            finish(path, "processed", msg); log(f"accepted {name}: {msg}"); print(msg)
+            report(r["card"], "queued", f"Hermes request {name}: {msg}")
+            continue
+        if action == "deps_install":
+            if merged(r["card"]):
+                msg = "card is merged; nothing to do"
+                finish(path, "rejected", msg); log(f"rejected {name}: {msg}"); print(f"rejected {name}: {msg}")
+                continue
+            why = deps_install_blocked(r)
+            if why:
+                waiting[name] = why
+                continue
+            try:
+                msg = apply_deps_install(r)
+            except Exception as e:
+                why = str(e) if type(e).__name__ == "Rejected" else f"deps_install failed: {type(e).__name__}"
+                why = why[:300]
+                finish(path, "rejected", why); log(f"rejected {name}: {why}"); print(f"rejected {name}: {why}")
+                report(r["card"], "needs-action", f"Hermes request {name} rejected: {why}")
+                continue
+            finish(path, "processed", msg); log(f"accepted {name}: {msg}"); print(msg)
+            report(r["card"], "queued", f"Hermes request {name}: {msg}")
             continue
         if action == "raise_cap":
             try:

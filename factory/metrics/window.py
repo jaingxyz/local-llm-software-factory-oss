@@ -23,8 +23,9 @@ mtime; start if it never ended), a merge at its commit time, a token row at its
 ``ts``.  Card states (in progress / held / queued) are "as of now".  Bad input
 raises :class:`WindowError` (HTTP 400 in the API).
 
-Board filter (factory-157): ``board=<slug>`` narrows every job-derived figure to the cards
-that board's Kanban DB carries, and takes Kanban counts from that board alone.  No value
+Board filter (factory-157): ``board=<slug>`` narrows every job-derived figure to the board's
+cards (factory-216: by target repo, kanban membership only as fallback; see
+:func:`factory.metrics.collector.attribute_board_cards`), and takes Kanban counts from that board alone.  No value
 or ``board=all`` is All boards.  An unknown or archived slug raises :class:`WindowError`.
 A board with no window gives the all-time view of that board (``window`` is ``None``).
 
