@@ -49,8 +49,10 @@ if ! mkdir "$LOCK.d" 2>/dev/null; then
   [ -n "$(find "$LOCK.d" -maxdepth 0 -mmin +10 2>/dev/null)" ] && rmdir "$LOCK.d" 2>/dev/null && mkdir "$LOCK.d" 2>/dev/null || exit 0
 fi
 trap 'rmdir "$LOCK.d" 2>/dev/null' EXIT
+# factory-223: the installed script's own path; its sha256 arms the first write (see mirror_boards).
+export FACTORY_KANBAN_SYNC_SELF="${BASH_SOURCE[0]}"
 "$PY" - "$@" <<'PY'
-import json, os, re, subprocess, glob, time, sqlite3, sys, traceback, shutil
+import json, os, re, subprocess, glob, time, sqlite3, sys, traceback
 GIT=os.environ.get("FACTORY_GIT") or "git"
 H=os.path.expanduser("~"); T=f"{H}/.hermes/handoffs/tasks"; J=f"{H}/.hermes/handoffs/jobs"
 R=os.environ.get("FACTORY_REPO") or f"{H}/code/local-llm-software-factory"
@@ -61,12 +63,30 @@ for _root in (os.environ.get("FACTORY_REPO"), R, *(os.environ.get("PYTHONPATH") 
         sys.path.insert(0, _root)
         break
 from factory.kanban.card_text import (
-    card_body, card_id_from_task, display_title, heading_and_summary,
-    index_by_card_id, is_lineage_board, plain_status, pr_url, repo_url_from_task,
+    card_body, display_title, heading_and_summary,
+    index_by_card_id, plain_status, pr_url, repo_url_from_task,
 )
+from factory.kanban import mirror_boards as MB
 DB=os.environ.get("FACTORY_KANBAN_DB") or f"{H}/.hermes/kanban/boards/{BOARD}/kanban.db"
 BK=f"{H}/factory-backups/kanban-sync"; KEEP=48; _backed=[]
-LOGFILE=f"{J}/kanban-sync.log"
+MP=MB.resolve_paths()
+LOGFILE=MP.log
+# factory-223: --dry-run prints planned writes and writes nothing.  Until the armed marker holds
+# this script's sha256 every pass is a dry run; MB.run() then writes only the report and arms.
+SELF=os.environ.get("FACTORY_KANBAN_SYNC_SELF") or ""
+EXPLICIT_DRY="--dry-run" in sys.argv[1:]
+DRY=EXPLICIT_DRY or not MB.is_armed(MP.armed_marker, SELF)
+# An unarmed pass (not an explicit --dry-run) prints nothing: factory-report.sh appends this
+# script's stdout to kanban-sync.log, which that pass must leave unchanged.
+QUIET=DRY and not EXPLICIT_DRY
+def say(*a):
+    if not QUIET: print(*a)
+# Rotation renames the log while factory-report.sh still holds it open through >>, so the rest
+# of this pass's stdout lands in kanban-sync.log.1; the next pass writes the fresh file. Harmless.
+if not DRY:  # rotate kanban-sync.log by size (numbered copies; only the oldest copy drops)
+    MB.rotate_log(LOGFILE, int(os.environ.get("FACTORY_KANBAN_SYNC_LOG_MAX") or MB.LOG_MAX_BYTES))
+class _Dry:
+    returncode=0; stdout=""; stderr=""
 def _log(msg):
     """Append a line to kanban-sync.log (non-blocking, best-effort)."""
     try:
@@ -153,6 +173,8 @@ def backup():
     _log(f"kanban db backup failed after {BACKUP_ATTEMPTS} attempts; not writing")
     sys.exit(0)
 def hk(*a):
+    if DRY and a[0] not in ("show","list"):
+        say("dry-run:",BOARD,*a[:2]); return _Dry()
     if a[0] not in ("show","list"): backup()
     return subprocess.run(["hermes","kanban","--board",BOARD,*a],capture_output=True,text=True,timeout=60)
 def render(c,key,desc):
@@ -164,47 +186,9 @@ def render(c,key,desc):
     title=display_title(c, md)
     body=card_body(c, status_line=plain_status(key, desc), summary=summary, pr=url)
     return title, body
-def list_board_slugs():
-    r=subprocess.run(["hermes","kanban","boards","list","--json"],capture_output=True,text=True,timeout=60)
-    try:
-        data=json.loads(r.stdout or "null")
-        slugs=[]
-        if isinstance(data, list):
-            for item in data:
-                if isinstance(item, str): slugs.append(item)
-                elif isinstance(item, dict):
-                    slugs.append(item.get("slug") or item.get("id") or item.get("name"))
-        elif isinstance(data, dict):
-            for item in data.get("boards") or data.get("items") or []:
-                if isinstance(item, dict):
-                    slugs.append(item.get("slug") or item.get("id") or item.get("name"))
-        slugs=[s for s in slugs if s]
-        if slugs: return slugs
-    except Exception:
-        pass
-    r=subprocess.run(["hermes","kanban","boards","list"],capture_output=True,text=True,timeout=60)
-    slugs=[]
-    for line in (r.stdout or "").splitlines():
-        raw=line.strip().lstrip("●").strip()
-        if not raw or raw.upper().startswith("SLUG") or raw.lower().startswith(("current board","switch ")):
-            continue
-        slug=raw.split()[0]
-        if slug and slug not in ("NAME","COUNTS"): slugs.append(slug)
-    return slugs
-def backup_foreign(board):
-    db=f"{H}/.hermes/kanban/boards/{board}/kanban.db"
-    if not os.path.exists(db): return True
-    try:
-        os.makedirs(BK, exist_ok=True)
-        dst=f"{BK}/kanban-{board}.db.{time.strftime('%Y%m%d-%H%M%S')}.{os.getpid()}.bak"
-        shutil.copy2(db, dst)
-        return os.path.getsize(dst)>0
-    except Exception as e:
-        _log(f"foreign board backup failed {board}: {type(e).__name__}: {e}")
-        return False
 def sql(stmt,args):
     """Narrow write on our own mirror task; returns rows changed (0 when the DB or a column is missing)."""
-    if not os.path.exists(DB): return 0
+    if DRY or not os.path.exists(DB): return 0
     backup()
     try:
         con=sqlite3.connect(DB,timeout=30)
@@ -224,19 +208,22 @@ def triage_to_done(tid,desc):
             (tid,json.dumps({"by":"factory-kanban-sync","from":"triage","result":desc}),now))
         hk("comment",tid,f"status -> {desc} (merged; moved out of triage by factory-kanban-sync)")
     return n==1
-if BOARD not in subprocess.run(["hermes","kanban","boards","list"],capture_output=True,text=True,timeout=60).stdout:
+if not DRY and BOARD not in subprocess.run(["hermes","kanban","boards","list"],capture_output=True,text=True,timeout=60).stdout:
     subprocess.run(["hermes","kanban","boards","create",BOARD,"--name","Software factory","--description","Read-only mirror of local-llm-software-factory cards (synced by ~/.hermes/bin/factory-kanban-sync.sh; never dispatched)"],capture_output=True,text=True,timeout=60)
 merged={}
 for ref in ("origin/main","main","origin/factory/s0-guardrails","factory/s0-guardrails"):
     out=subprocess.run([GIT,"-C",R,"log","--merges","--format=%s",ref],capture_output=True,text=True).stdout
     for m in re.finditer(r"Merge pull request #(\d+) from \S+/card/(\S+)",out): merged.setdefault(m.group(2),int(m.group(1)))
-cards=sorted(os.path.basename(p)[:-3] for p in glob.glob(f"{T}/factory-*.md") if re.fullmatch(r"factory-[^.]+\.md",os.path.basename(p)))
+# factory-223: this loop mirrors only the factory board's cards (newest version per family,
+# no repo or the factory repo); MB.run() below mirrors every other project board.
+cards=MB.factory_board_cards(MP, BOARD)
 COL={"merged":"done","superseded":"done","held":"scheduled","queued":"ready","building":"ready",
      "in-review":"review","approved":"review","changes-requested":"review","blocked":"blocked","stuck":"blocked"}
 def cur(tid):
     try: return json.loads(hk("show",tid,"--json").stdout)["task"]["status"]
     except Exception: return None
 def move(tid,target,desc):
+    if DRY: say("dry-run: move",tid,"->",target); return target
     for _ in range(5):
         st=cur(tid)
         if st==target or st is None: return st
@@ -382,60 +369,42 @@ for c in cards:
         r=hk("create",title,"--body",body,"--assignee",ASSIGNEE,"--initial-status","blocked","--idempotency-key",f"factory-card:{c}","--created-by","factory-kanban-sync","--json")
         try: tid=json.loads(r.stdout).get("id")
         except Exception: m=re.search(r"\bt_[0-9a-f]+\b",r.stdout); tid=m.group(0) if m else None
-        if not tid: print("create failed",c,r.stderr[:200]); continue
+        if not tid:
+            if not DRY: print("create failed",c,r.stderr[:200])  # a dry run never gets an id back
+            continue
     col=COL.get(key,"blocked"); actual=(existing.get(c) or {}).get("status")
     if actual=="done" and col!="done": state[c]={**s,"id":tid}; continue  # never reopen; stay quiet
+    changed=False
     if s.get("key")!=key or s.get("desc")!=desc or s.get("title")!=title or s.get("body")!=body:
+        changed=True
         hk("edit",tid,"--title",title,"--body",body)
         if s.get("key")!=key or s.get("desc")!=desc:
             hk("comment",tid,f"status -> {desc}")
     warned=False
     if s.get("col")!=col or actual!=col:
+        changed=True
         got=move(tid,col,desc)
         if got=="done" and col!="done": state[c]={**s,"id":tid}; continue
         if got=="triage":
             warned=True
-            if not s.get("triage_warned"): print("cannot leave triage:",c)
-        elif got!=col: print("move incomplete",c,got,"->",col)
+            if not s.get("triage_warned"): say("cannot leave triage:",c)
+        elif got!=col: say("move incomplete",c,got,"->",col)
     state[c]={"id":tid,"key":key,"desc":desc,"col":col,"title":title,"body":body,**({"triage_warned":True} if warned else {})}
-    print(f"{c:45s} [{col}] {desc}")
+    if changed: say(f"{c:45s} [{col}] {desc}")  # factory-223: log only changes
 # factory-140: plan-backlog holder is not a factory-*.md card; handle it directly.
 for _title,_task in existing.items():
     if isinstance(_task,dict) and is_plan_backlog(_task):
         _tid=_task.get("id"); _st=_task.get("status")
         # blocked (stuck_in_blocked) or ready (left by an interrupted run) -> scheduled.
         # move() with target "scheduled" never calls complete; other states are left alone.
+        # print only when a move ran, so a quiet pass adds nothing to kanban-sync.log
         if _tid and _st in ("blocked","ready"):
             _st=move(_tid,"scheduled","plan backlog (stays unfinished)")
-        if _st=="scheduled":
-            print(f"PLAN BACKLOG {_tid} [scheduled] plan backlog (stays unfinished)")
-# Other factory boards (not lineage): refresh status/summary/PR on cards that
-# already reference a factory card id. Do not create cards or change a title
-# that is already plain language.
-for board in list_board_slugs():
-    if board==BOARD or is_lineage_board(board) or board=="default":
-        continue
-    if not backup_foreign(board):
-        print("skip board, no backup:",board); continue
-    r=subprocess.run(["hermes","kanban","--board",board,"list","--archived","--json"],capture_output=True,text=True,timeout=60)
-    try:
-        ftasks=[t for t in json.loads(r.stdout or "[]") if isinstance(t,dict) and t.get("status")!="archived"]
-    except Exception:
-        continue
-    for task in ftasks:
-        cid=card_id_from_task(task)
-        if not cid or not os.path.exists(f"{T}/{cid}.md"):
-            continue
-        key,desc=status(cid)
-        if key=="queued":
-            wait_on=waiting_on_after(cid) or earlier_slot_holder(cid)
-            if wait_on:
-                key="held"; desc=f"queued, waiting on {wait_on}"
-        _title,body=render(cid,key,desc)
-        tid=task.get("id")
-        if not tid or (task.get("body") or "")==body:
-            continue
-        subprocess.run(["hermes","kanban","--board",board,"edit",tid,"--body",body],capture_output=True,text=True,timeout=60)
-        print(f"{board:20s} {cid:45s} body updated")
-json.dump(state,open(STATE+".tmp","w"),indent=1); os.replace(STATE+".tmp",STATE)
+            if _st=="scheduled":
+                say(f"PLAN BACKLOG {_tid} [scheduled] plan backlog (stays unfinished)")
+# factory-223: every other project board (not lineage, not default): cards mapped by target
+# repo, state from factory records, backup per board before writing; never creates boards.
+MB.run(MP, factory_slug=BOARD, script_path=SELF or None, dry_run=EXPLICIT_DRY)
+if not DRY:
+    json.dump(state,open(STATE+".tmp","w"),indent=1); os.replace(STATE+".tmp",STATE)
 PY

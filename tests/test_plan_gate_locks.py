@@ -115,13 +115,13 @@ def test_only_locks_in_changes_requested_stops_without_burning_rounds(tmp_path):
 def test_locks_still_open_at_the_cap_report_needs_locks(tmp_path):
     st, plans, _ = _run(
         tmp_path, lambda p: "VERDICT: CHANGES REQUESTED\n- still wrong\nNEEDS-LOCKS:\n- Decide Y.\n")
-    assert st["rounds"] == 3 and st["action"] == "needs-locks"
+    assert st["rounds"] == 6 and st["action"] == "needs-locks"  # plan round cap default
     assert st["locks"] == ["Decide Y."] and st["reason"] == "needs-locks: 1 open question(s)"
 
 
 def test_plain_changes_requested_at_cap_is_still_held(tmp_path):
     st, _, _ = _run(tmp_path, lambda p: "VERDICT: CHANGES REQUESTED\n- nope\n")
-    assert st["action"] == "held" and st["reason"] == "round cap (3) reached; not approved"
+    assert st["action"] == "held" and st["reason"] == "round cap (6) reached; not approved"
 
 
 def test_parse_grill_accepts_needs_locks_only_as_first_line():
@@ -150,7 +150,7 @@ def test_skip_line_only_counts_in_the_header(tmp_path):
 
     body = "## Scope\nExample: `Plan gate: skip (x)` is how to skip.\nPlan gate: skip (in prose)\n"
     st, _, _ = _run(tmp_path, grill, body=body)
-    assert st["action"] == "held" and len(calls) == 3
+    assert st["action"] == "held" and len(calls) == 6
     assert ipa.plan_gate_skip_line("# c\nPlan gate: skip (ok)\n## S\n") == "Plan gate: skip (ok)"
     assert ipa.plan_gate_skip_line("# c\n## S\nPlan gate: skip (ok)\n") is None
     assert ipa.plan_gate_skip_line("# c\nPlan gate: run (ok)\n") is None

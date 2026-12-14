@@ -95,6 +95,12 @@ fi
 if [ -x "${RPY:-}" ] && [ -f "${RR:-}/factory/self_install.py" ]; then
   (cd "$RR" && "$RPY" -m factory.self_install run --repo "$RR") >>"$J/self-install-run.log" 2>&1 </dev/null || true
 fi
+# Merge check-in retry: a merged card whose check-in ping failed is retried here (3 attempts total,
+# then "giving up" is logged once). Never pings old merges that were never tried. Silent; best-effort.
+if [ -x "${RPY:-}" ] && [ -f "${RR:-}/factory/kanban/merge_checkin.py" ] && ls "$J"/*.merged.ping-attempts >/dev/null 2>&1; then
+  (cd "$RR" && "$RPY" -m factory.kanban.merge_checkin sweep --jobs-dir "$J" \
+    --tasks-dir "${FACTORY_TASKS_DIR:-$HOME/.hermes/handoffs/tasks}") >/dev/null 2>>"$J/merge-checkin.log" </dev/null || true
+fi
 # Finished-card branch cleanup: leftover wip/timeout-split snapshots and the
 # merged card branch of any card that is .done. Never deletes a branch for a
 # queued, running, or held-unfinished card. SHA logged first. Best-effort.

@@ -17,6 +17,14 @@ base_model: null
 # (eval / promote gates are separate and unchanged.)
 min_pairs: 30
 
+# Available host memory (GB) needed before training starts (free + inactive + speculative + purgeable,
+# as vm_stat reports it). Below it the run is skipped and the measured and required figures recorded.
+# The run also needs the factory idle and no other client connected to :8000 (two samples).
+# If memory is the only shortfall and :8000 serves the base, the run may free :8000 only through
+# guarded_stop / guarded_start (factory/model/server_restart.py, same guards and 3 h limit as the
+# automatic restart) and always restores it before eval; a busy server or the limit means a skip.
+min_free_mem_gb: 16
+
 # Interpreter used for mlx_lm (lora / fuse / generate, and the model_type support check).
 # This is a dedicated venv — not the Rapid-MLX :8000 env and not ~/.venvs/factory.
 # mlx_lm is installed from ml-explore/mlx-lm#2086 at de9a97b (inkling2_loop support);

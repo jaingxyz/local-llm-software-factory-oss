@@ -1,6 +1,7 @@
 """Card 28: factory-kanban-sync.sh stops block/unblock churn into triage, moves merged triage cards to done,
 and backs up the board DB before any write. Fake `hermes kanban` is SQLite-backed and mirrors the real
 hermes_cli/kanban_db.py rules (same-kind re-block after unblock at BLOCK_RECURRENCE_LIMIT=2 -> triage)."""
+import hashlib
 import json
 import os
 import sqlite3
@@ -79,6 +80,8 @@ def _setup(tmp_path, tasks=()):
     log = tmp_path / "calls.log"
     env = dict(os.environ, HOME=str(home), FAKE_DB=str(db), FAKE_LOG=str(log))
     env.pop("FACTORY_KANBAN_DB", None)
+    # factory-223: arm the first-write lock so these runs write (the marker holds the script hash)
+    (jdir / "kanban-mirror.armed").write_text(hashlib.sha256(open(SYNC_SH, "rb").read()).hexdigest())
     return home, tdir, jdir, db, log, env
 
 

@@ -846,9 +846,10 @@ lines: the current memory note, the last automatic restart, and a maintenance pa
 
 ### Guarded automatic restart of the :8000 model server
 
-`factory/model/server_restart.py` `guarded_restart` is the only code path in the factory that
-restarts the model server (a test checks that `launchctl` appears only in its helper and that the
-helper is reached only from `guarded_restart`). The detector asks for it when wired memory stayed
+`factory/model/server_restart.py` `guarded_restart`, `guarded_stop` and `guarded_start` are the only
+code paths in the factory that restart, stop or start the model server (a test checks that
+`launchctl` appears only in its helper, that the helper is reached only from these three functions,
+and that only `factory/memory_pressure.py` and the LoRA job import the module). The detector asks for it when wired memory stayed
 high for 10 minutes or a card had two memory stops in a row, and only for a trigger newer than the
 last restart. It refuses unless every guard passes:
 
@@ -868,6 +869,17 @@ plist is backed up under `~/.hermes/backups/` (`.bak-before-rollback-<ts>`), the
 "model server restart failed" escalation is posted. Each restart (reason, wired memory before and
 after) appears once in the check-in and in `factory-status`. Nothing here co-hosts a second model or
 deletes config or models.
+
+**Freeing :8000 for LoRA training.** When the weekly LoRA job finds too little available memory and
+`:8000` serves the base it trains, it may free `:8000` only through `guarded_stop` and bring it back
+only through `guarded_start` ([qwen-lora-tuning.md](qwen-lora-tuning.md)). `guarded_stop` runs the
+same guards as above (off switch, maintenance lock, the 3 h limit, idle :8000 / :18000, no local
+round), records the attempt first (kind `stop`), boots out only the :8000 label (never :18000, never
+edits the plist) and confirms the port closed. A busy server or the 3 h limit makes the LoRA run skip
+cleanly with `:8000` left running. `guarded_start` is never refused (restoring must always be
+possible, even with `FACTORY_MODEL_RESTART=off`): it bootstraps the same plist and verifies, rolls
+back and escalates exactly like `guarded_restart` (shared code). The start updates the stop's record,
+so a stop plus its start counts as one automatic restart for the 3 h limit.
 
 ### Hermes maintenance pause
 

@@ -297,6 +297,15 @@ It never deletes a branch for a queued, running, or held card. A leftover `.hold
 
 The merge gate calls this for the card it just marked `.done`. The status reaper sweeps all finished cards on each tick (best-effort; a failure does not fail the tick). This is separate from weekly maintenance (`factory/maintenance/weekly.py`), which only reports unless `--apply` is passed and only deletes a remote branch when a merged PR exists at the exact recorded tip.
 
+### Merge check-in ping
+
+Right after the merge gate writes `jobs/<card>.merged`, it runs `python -m factory.kanban.merge_checkin ping` for that card. This sends one short check-in through the existing webhook sender in `factory/kanban/idle_watchdog.py`, with status `merged`, the card's board (`board_order.board_for_card`, the same rule the kanban mirror uses), the card id as the feature, and a summary of at most 500 characters. The summary holds the card title, PR URL, merge time and rounds used (`unknown` when not recorded), plus the number of live queued cards left (merged, done and held cards are excluded) and the next card id.
+
+- Once only: `jobs/<card>.merged.pinged` is written only after an HTTP 2xx. An fcntl lock (`.merged.ping-lock`) stops the gate and the reaper from sending at the same moment.
+- Bounded retry: each attempt is counted in `jobs/<card>.merged.ping-attempts`. Each tick, the status reaper runs `merge_checkin sweep`, which retries cards that have an attempts file and no `.pinged` marker, up to 3 attempts in total. Then it logs "giving up" once and stops. Merges that never had an attempt are never swept, so old merges are not pinged.
+- Never blocks a merge: the POST has a 5 s inner timeout and an 8 s hard outer limit. A hang or an error counts as a failed attempt, and the CLI always exits 0. Results go to `jobs/merge-checkin.log`. Webhook values and payload bodies are never logged.
+- No webhook env file: the ping is skipped quietly and no attempt is counted.
+
 ## Post-pr checklists
 
 After a successful merge, the following post-merge tasks are performed:

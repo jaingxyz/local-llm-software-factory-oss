@@ -47,6 +47,7 @@ mlx-lm; $0, no cloud.
 """
 from __future__ import annotations
 
+import contextlib
 import difflib
 import hashlib
 import json
@@ -56,9 +57,11 @@ import plistlib
 import re
 import shlex
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
@@ -599,6 +602,112 @@ def _get_active_cron_names_real(
         return names
     except Exception:
         return None
+
+
+# ---------------------------------------------------------------------------
+# Host gates checked once before training starts: :8000 clients, free memory.
+# Read-only (lsof, ps, vm_stat). Freeing :8000 for memory goes only through the guarded
+# stop/start in factory/model/server_restart.py (LoRATrainingJob._train_freeing_8000).
+# ---------------------------------------------------------------------------
+
+INFLIGHT_SAMPLES = 2
+INFLIGHT_SAMPLE_GAP_S = 3.0
+
+
+def parse_lsof_clients(text: str, port: int) -> List[Tuple[int, str]]:
+    """``lsof -nP -iTCP:<port> -sTCP:ESTABLISHED -Fpcn`` -> [(pid, command)] of the clients:
+    processes whose connection's remote end is *port*. The server's own accepted sockets
+    (local end *port*) are not clients."""
+    out: List[Tuple[int, str]] = []
+    pid: Optional[int] = None
+    cmd = ""
+    for line in (text or "").splitlines():
+        if not line:
+            continue
+        tag, val = line[0], line[1:].strip()
+        if tag == "p":
+            pid, cmd = (int(val) if val.isdigit() else None), ""
+        elif tag == "c":
+            cmd = val
+        elif tag == "n" and pid is not None and "->" in val:
+            if val.split("->", 1)[1].rsplit(":", 1)[-1] == str(port) and (pid, cmd) not in out:
+                out.append((pid, cmd))
+    return out
+
+
+def own_process_tree(root_pid: int, ps_text: str) -> Set[int]:
+    """*root_pid* and all its descendants, from ``ps -axo pid=,ppid=`` text."""
+    children: Dict[int, List[int]] = {}
+    for line in (ps_text or "").splitlines():
+        parts = line.split()
+        if len(parts) == 2 and parts[0].isdigit() and parts[1].isdigit():
+            children.setdefault(int(parts[1]), []).append(int(parts[0]))
+    tree, todo = {root_pid}, [root_pid]
+    while todo:
+        for c in children.get(todo.pop(), []):
+            if c not in tree:
+                tree.add(c)
+                todo.append(c)
+    return tree
+
+
+def port_clients(port: int, self_pid: int,
+                 runner: Optional[Callable[[List[str]], Any]] = None) -> Optional[List[Tuple[int, str]]]:
+    """One sample: established clients of *port* outside this run's process tree (None = unknown)."""
+    run = runner or _default_subprocess_runner
+    try:
+        res = run(["lsof", "-nP", f"-iTCP:{int(port)}", "-sTCP:ESTABLISHED", "-Fpcn"])
+    except Exception:  # noqa: BLE001 -- lsof missing: cannot tell, fail closed
+        return None
+    rc = getattr(res, "returncode", 1)
+    out = str(getattr(res, "stdout", "") or "")
+    if rc != 0:
+        # lsof exits 1 with no output when nothing matched; anything else is a failed probe.
+        quiet = not out.strip() and not str(getattr(res, "stderr", "") or "").strip()
+        return [] if rc == 1 and quiet else None
+    clients = parse_lsof_clients(out, port)
+    if not clients:
+        return []
+    try:
+        ps = run(["ps", "-axo", "pid=,ppid="])
+    except Exception:  # noqa: BLE001
+        return None
+    if getattr(ps, "returncode", 1) != 0:
+        return None
+    own = own_process_tree(self_pid, str(getattr(ps, "stdout", "") or ""))
+    return [c for c in clients if c[0] not in own]
+
+
+def port_busy_reason(port: int, self_pid: int, runner: Optional[Callable[[List[str]], Any]] = None,
+                     samples: int = INFLIGHT_SAMPLES, gap_s: float = INFLIGHT_SAMPLE_GAP_S,
+                     sleep: Callable[[float], None] = time.sleep) -> Optional[str]:
+    """Why *port* counts as busy, else None. Any established client connection from outside this
+    run's process tree counts (lsof cannot tell an idle keep-alive from a request in flight); idle
+    needs *samples* clean samples in a row. Starts with "factory is not idle" (retry later)."""
+    for i in range(max(1, samples)):
+        if i:
+            sleep(gap_s)
+        clients = port_clients(port, self_pid, runner)
+        if clients is None:
+            return f"factory is not idle: cannot list :{port} connections (lsof/ps failed), so not training"
+        if clients:
+            who = ", ".join(f"{c or '?'} (pid {p})" for p, c in clients[:5])
+            more = f" and {len(clients) - 5} more" if len(clients) > 5 else ""
+            return f"factory is not idle: :{port} has established client connection(s) from {who}{more}"
+    return None
+
+
+def available_mem_gb(runner: Optional[Callable[[List[str]], Any]] = None) -> Optional[float]:
+    """Available memory (free + inactive + speculative + purgeable, from vm_stat) in GB; None = unknown."""
+    from factory.runner import memory_admission
+
+    try:
+        res = runner(["vm_stat"]) if runner else subprocess.run(
+            ["vm_stat"], capture_output=True, text=True, timeout=10, check=False)
+    except Exception:  # noqa: BLE001
+        return None
+    avail_mb, _ = memory_admission.parse_vm_stat(str(getattr(res, "stdout", "") or ""))
+    return None if avail_mb is None else avail_mb / 1024.0
 
 
 # ---------------------------------------------------------------------------
@@ -1418,6 +1527,71 @@ def remove_fused_model(adapter_id: str, fused_root: Optional[Path] = None) -> No
             shutil.rmtree(path, ignore_errors=True)
 
 
+# --- freeing :8000 for training (only through factory/model/server_restart.py) -----------------
+
+FREE_8000_REASON = "LoRA training needs memory"
+# Skip reasons from _train_freeing_8000 that are clean skips (nothing trained).
+FREE_SKIP_PREFIXES = (f"could not free :{PORT}", f"not enough free memory even with :{PORT} stopped")
+
+
+def _restart_deps() -> Any:
+    from factory import memory_pressure
+    from factory.model import server_restart
+    return server_restart.Deps(escalate=memory_pressure._escalate)
+
+
+def free_model_server(reason: str, jobs_dir: Path) -> Any:
+    """guarded_stop of :8000 under the same guards and rate limit as the memory-pressure restart."""
+    from factory import memory_pressure
+    from factory.model import server_restart
+    cfg = memory_pressure.config()
+    return server_restart.guarded_stop(reason, str(jobs_dir), _restart_deps(),
+                                       min_gap_s=float(cfg["restart_gap_s"]))
+
+
+def restore_model_server(reason: str, jobs_dir: Path) -> Any:
+    """guarded_start of :8000: never refused; verifies, rolls back and escalates on failure."""
+    from factory import memory_pressure
+    from factory.model import server_restart
+    cfg = memory_pressure.config()
+    return server_restart.guarded_start(reason, str(jobs_dir), _restart_deps(),
+                                        verify_s=float(cfg["verify_s"]))
+
+
+def _escalate_restore_failure(msg: str) -> None:
+    try:
+        from factory import memory_pressure
+        memory_pressure._escalate(msg)
+    except Exception as e:  # noqa: BLE001 -- best effort; the report line already says it
+        logger.error("could not escalate: %s", e)
+
+
+@contextlib.contextmanager
+def _signals_raise() -> Any:
+    """While :8000 is stopped for training, SIGTERM raises SystemExit (SIGINT already raises
+    KeyboardInterrupt) so the restore in ``finally`` runs. Yields ``shield()``, which ignores both
+    while the restore itself runs. Outside the main thread signals cannot be set: no-op."""
+    if threading.current_thread() is not threading.main_thread():
+        yield lambda: None
+        return
+    sigs = (signal.SIGTERM, signal.SIGINT)
+    prev = {s: signal.getsignal(s) for s in sigs}
+
+    def _exit(signum: int, frame: Any) -> None:
+        raise SystemExit(128 + signum)
+
+    def shield() -> None:
+        for s in sigs:
+            signal.signal(s, signal.SIG_IGN)
+
+    signal.signal(signal.SIGTERM, _exit)
+    try:
+        yield shield
+    finally:
+        for s, h in prev.items():
+            signal.signal(s, h if h is not None else signal.SIG_DFL)
+
+
 def _run_cmd(cmd: List[str], runner: Optional[Callable[[List[str]], Any]] = None) -> Any:
     if runner:
         return runner(cmd)
@@ -1871,7 +2045,20 @@ class LoRATrainingJob:
         requeue: Optional[Callable[[Dict[str, Any]], bool]] = None,
         cron_jobs_path: Optional[str] = None,
         self_pid: Optional[int] = None,
+        mem_probe: Optional[Callable[[], Optional[float]]] = None,
+        port_probe: Optional[Callable[[], Optional[str]]] = None,
+        server_stop: Optional[Callable[[str], Any]] = None,
+        server_start: Optional[Callable[[str], Any]] = None,
     ) -> None:
+        # mem_probe: available GB (None = unknown); port_probe: why :8000 is busy (None = idle).
+        # Defaults are available_mem_gb / port_busy_reason; tests pass fakes.
+        self._mem_probe = mem_probe
+        self._port_probe = port_probe
+        # server_stop / server_start: reason -> server_restart.Result; defaults are the guarded
+        # stop/start of :8000 (free_model_server / restore_model_server); tests pass fakes.
+        self._server_stop = server_stop
+        self._server_start = server_start
+        self._server_stopped = False
         # factory-100: the idle gates ignore this run (self_pid, default this
         # process) and read cron_jobs_path (default <HERMES_HOME>/cron/jobs.json,
         # derived from jobs_dir when given) if a nested `hermes cron list` fails.
@@ -1913,10 +2100,113 @@ class LoRATrainingJob:
         self._sleep = sleep
 
     def run(self) -> TrainingReport:
-        """Execute one training cycle.
+        """Execute one training cycle and record its outcome.
 
-        Returns a TrainingReport with the results.
+        Every outcome, a skip included, is written to the training report and to
+        ``last_run`` in lora-serving-state.json so the dashboard shows the reason.
         """
+        report = self._run_cycle()
+        if report.skipped and not report.adapter_id:  # a gate skip; a failed train already wrote one
+            try:
+                self._write_report(report)
+            except OSError as e:
+                logger.warning("could not write the LoRA skip report: %s", e)
+        try:
+            from factory.tuning import promotion_gate as gate
+
+            result = "skipped" if report.skipped else ("promoted" if report.promoted else "trained")
+            gate.record_last_run(self._kb_root, result, report.skipped_reason or report.summary(),
+                                 report.adapter_id or None)
+        except OSError as e:
+            logger.warning("could not record the last LoRA run: %s", e)
+        return report
+
+    def _available_gb(self) -> Optional[float]:
+        return self._mem_probe() if self._mem_probe else available_mem_gb(self._runner)
+
+    def _host_blocker(self, need_gb: float, base: Optional["lora_config.BaseModel"] = None,
+                      ) -> Tuple[Optional[str], bool]:
+        """(why training must not start on this host now, free_8000). Checked once, at start:
+        no other client on :8000 (two samples), and at least *need_gb* GB available. When memory
+        is the only shortfall and :8000 serves *base*, free_8000 is True: the run may free :8000
+        through the guarded stop instead of skipping."""
+        busy = self._port_probe() if self._port_probe else port_busy_reason(
+            PORT, self._self_pid, self._runner, sleep=self._sleep)
+        if busy:
+            return busy, False
+        have = self._available_gb()
+        if have is None:
+            return (f"available memory unknown (vm_stat unreadable); need >= {need_gb:g} GB "
+                    "(min_free_mem_gb), so not training"), False
+        if have < need_gb:
+            short = (f"not enough free memory: {have:.1f} GB available, need >= {need_gb:g} GB "
+                     f"(min_free_mem_gb)")
+            if base is not None and self._serves_base(base):
+                logger.info("%s; :%s serves the base, so trying the guarded stop", short, PORT)
+                return None, True
+            return f"{short}; :{PORT} left running", False
+        return None, False
+
+    def _serves_base(self, base: "lora_config.BaseModel") -> bool:
+        """True when :8000 answers and serves *base* (so stopping it frees that model's memory)."""
+        return bool(self._live_served_ids()) and self._live_mismatch(base) is None
+
+    def _restore_8000(self, notes: List[str]) -> Tuple[str, str]:
+        """Always bring :8000 back (guarded_start); returns (action, report line)."""
+        try:
+            start = self._server_start or (lambda r: restore_model_server(r, self._jobs_dir))
+            res = start(FREE_8000_REASON)
+            action = str(getattr(res, "action", "failed"))
+        except Exception as e:  # noqa: BLE001 -- a restore error must not hide; say so plainly
+            logger.error("restoring :%s failed: %s", PORT, e)
+            action = "failed"
+            _escalate_restore_failure(f"model server restart failed: restoring :{PORT} after LoRA "
+                                      f"training raised {type(e).__name__}; it needs the owner")
+        self._server_stopped = False
+        if action == "restarted":
+            line = f"Restored :{PORT} after training (restarted, verified)"
+        elif action == "rolled-back":
+            line = f"Restored :{PORT} after training from the last known-good settings (rolled-back, verified)"
+        else:
+            line = f"Restoring :{PORT} after training failed; :{PORT} is down and needs the owner (escalated)"
+        notes.append(line)
+        logger.info("%s", line)
+        return action, line
+
+    def _train_freeing_8000(self, config: TrainingConfig, notes: List[str], need_gb: float,
+                            ) -> Tuple[Optional[Tuple[float, float]], str]:
+        """Stop :8000 through the guarded path, train, and ALWAYS restore it before returning
+        (also when training raises or the job gets SIGTERM/SIGINT). Returns ((losses), "") or
+        (None, reason); a reason starting with FREE_SKIP_PREFIXES is a clean skip."""
+        with _signals_raise() as shield:
+            stop = self._server_stop or (lambda r: free_model_server(r, self._jobs_dir))
+            res = stop(FREE_8000_REASON)
+            action = str(getattr(res, "action", "failed"))
+            if action != "stopped":
+                why = f"could not free :{PORT} ({getattr(res, 'reason', '') or action})"
+                if action == "refused":
+                    return None, f"{why}; :{PORT} left running"
+                self._server_stopped = True  # the stop got half way: bring :8000 back
+                shield()
+                _, line = self._restore_8000(notes)
+                return None, f"{why}; {line}"
+            self._server_stopped = True
+            notes.append(f"Stopped :{PORT} through the guarded stop so training has memory")
+            try:
+                have = self._available_gb()
+                if have is None or have < need_gb:
+                    got = "unknown" if have is None else f"{have:.1f} GB"
+                    return None, (f"not enough free memory even with :{PORT} stopped: {got} available, "
+                                  f"need >= {need_gb:g} GB (min_free_mem_gb); :{PORT} restored")
+                losses, why = self._train_ladder(config, notes)
+            finally:
+                shield()
+                action, line = self._restore_8000(notes)
+            if action not in ("restarted", "rolled-back"):
+                return None, f"training ran but {line[0].lower()}{line[1:]}"
+            return losses, why
+
+    def _run_cycle(self) -> TrainingReport:
         # 1. Check flag
         if not is_lora_enabled(self._flags_path):
             return self._skip("qwen_lora flag is off")
@@ -1926,6 +2216,7 @@ class LoRATrainingJob:
         try:
             base = lora_config.resolve_base_model()
             need_pairs = min_pairs()
+            need_mem_gb = lora_config.min_free_mem_gb()
         except LoraConfigError as e:
             return self._skip(f"LoRA config error: {e}")
 
@@ -1943,6 +2234,12 @@ class LoRATrainingJob:
 
         # 3b. Train only a base that :8000 serves and mlx_lm can load.
         why = self._base_blocker(base)
+        if why:
+            return self._skip(why)
+
+        # 3c. Host: no other :8000 client, enough free memory (start only; no mid-run abort).
+        # Memory short but :8000 serves the base: free it through the guarded stop (step 6).
+        why, free_8000 = self._host_blocker(need_mem_gb, base)
         if why:
             return self._skip(why)
 
@@ -2004,7 +2301,8 @@ class LoRATrainingJob:
 
         # 6. Train (factory-99): pause the collector and factory jobs, then
         # walk the ladder -- GPU pre-flight per rung, retry the next smaller
-        # rung after a Metal OOM.  :8000 is never stopped or unloaded.
+        # rung after a Metal OOM.  :8000 is stopped only when step 3c chose to free it, through
+        # the guarded stop, and it is always restored before the candidate is served or scored.
         train_notes: List[str] = []
 
         def failed(reason: str, detail: str) -> TrainingReport:
@@ -2026,7 +2324,10 @@ class LoRATrainingJob:
         eval_notes: List[str] = []
 
         def train_then_eval() -> Tuple[Optional[Tuple[float, float]], str, Any]:
-            losses, why = self._train_ladder(config, train_notes)
+            if free_8000:  # returns only after :8000 is restored: never two models at once
+                losses, why = self._train_freeing_8000(config, train_notes, need_mem_gb)
+            else:
+                losses, why = self._train_ladder(config, train_notes)
             if losses is None:
                 return None, why, None
             return losses, "", self._score_candidate(config, heldout_path, eval_notes)
@@ -2042,6 +2343,11 @@ class LoRATrainingJob:
         if losses is None:
             if skip_reason.startswith("factory is not idle"):
                 return self._skip(skip_reason)
+            if skip_reason.startswith(FREE_SKIP_PREFIXES):
+                logger.warning("LoRA training skipped: %s", skip_reason)
+                rep = self._skip(skip_reason)
+                rep.details.extend(train_notes)
+                return rep
             return failed(skip_reason, f"Skipped: {skip_reason}")
         training_loss, valid_loss = losses
         (benchmark_score_base, benchmark_score_adapter,
@@ -2591,11 +2897,14 @@ class LoRATrainingJob:
     def _gpu_snapshot(self) -> gpu_fit.GpuSnapshot:
         """Measure the GPU now; a probe that raises counts as unavailable (fail closed)."""
         try:
-            if self._gpu_probe is not None:
-                return self._gpu_probe()
-            return gpu_fit.probe_gpu(self._runner, port=PORT)
+            snap =self._gpu_probe() if self._gpu_probe is not None else gpu_fit.probe_gpu(self._runner, port=PORT)
         except Exception as e:  # noqa: BLE001
             return gpu_fit.GpuSnapshot(port=PORT, errors=[f"GPU probe failed: {type(e).__name__}: {e}"])
+        if self._server_stopped and not snap.server_pids:
+            # :8000 was stopped on purpose for this run (guarded_stop): it uses no GPU memory now.
+            snap.errors = [e for e in snap.errors if not e.startswith("no process listening")]
+            snap.server_gpu_mb = snap.server_footprint_mb = 0
+        return snap
 
     def _wait_for_collector(self, timeout_s: float = 60.0) -> None:
         """Let an in-flight collector refresh (started before the pause) finish."""
@@ -2998,6 +3307,9 @@ def main(argv: Optional[List[str]] = None) -> int:
       --dry-run           gates + endpoints + promotion state + GPU fit;
                           changes nothing; report to
                           $HERMES_HOME/handoffs/reports/.  Exit 0.
+      --write-state-only  (alias record-base) write lora-serving-state.json:
+                          the served base and the active adapter (or none).
+                          No training.  Exit 0 written, 1 not written.
       fit-check           GPU fit only (:8000 footprint, ceiling, per-rung
                           estimate).  Exit 0 fit, 1 no fit / not measurable.
       guard [--health-only]
@@ -3113,8 +3425,8 @@ def main(argv: Optional[List[str]] = None) -> int:
             return 1
         print(f"adapter {args[1]} base {recorded} matches the live base {live}")
         return 0
-    if args[:1] == ["record-base"]:
-        # Write the real base id into lora-serving-state.json (key base_model_id).
+    if args[:1] in (["record-base"], ["--write-state-only"]):
+        # Write lora-serving-state.json (base_model_id, active_adapter) and nothing else.
         try:
             base = lora_config.resolve_base_model()
         except LoraConfigError as e:

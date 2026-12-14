@@ -1,4 +1,5 @@
 """Tests for ops/hermes/factory-kanban-sync.sh: .done markers, triage, quiet done cards; card 26 flags."""
+import hashlib
 import json
 import os
 import subprocess
@@ -78,6 +79,8 @@ def _setup(tmp_path, tasks=None, state=None):
         (jdir / "kanban-sync-state.json").write_text(json.dumps(state))
     py_path = REPO_ROOT + (os.pathsep + os.environ["PYTHONPATH"] if os.environ.get("PYTHONPATH") else "")
     env = dict(os.environ, HOME=str(home), FAKE_DB=str(db), FAKE_LOG=str(log), PYTHONPATH=py_path)
+    # factory-223: arm the first-write lock so these runs write (the marker holds the script hash)
+    (jdir / "kanban-mirror.armed").write_text(hashlib.sha256(open(SYNC_SH, "rb").read()).hexdigest())
     return tdir, jdir, db, log, env
 
 
@@ -237,7 +240,7 @@ def test_queue_stalled_nothing_runnable_nothing_building_keeps_ready_signal(tmp_
     assert "queue stalled" in out
     assert tasks[tid]["status"] == "ready"
     out2 = _run(env)
-    assert "queue stalled" in out2
+    assert "queue stalled" not in out2  # factory-223: unchanged cards are not re-logged
     assert json.loads(db.read_text())[tid]["status"] == "ready"
     # no blocked<->ready flip: reopen/block is not used to shuttle the card
     verbs = [c[3] for c in _moves(log)]
@@ -379,4 +382,73 @@ def test_readable_title_and_body_from_task_file(tmp_path):
     assert "Resolve the card's target slug" in task["body"]
     assert f"Card: {card}" in task["body"]
     assert "Card spec:" not in task["body"]
+
+
+WRITE_VERBS = MOVES | {"create", "edit", "comment"}
+
+
+def test_unarmed_first_pass_is_a_dry_run_then_arms(tmp_path):
+    """factory-223: no armed marker (or a stale one) -> no kanban writes, report + marker only."""
+    tdir, jdir, db, log, env = _setup(tmp_path)
+    marker = jdir / "kanban-mirror.armed"
+    marker.write_text("stale\n")
+    (tdir / "factory-03-foo.md").write_text("# card\n")
+    (tdir / "factory-03-foo.done").write_text("merged via PR #15\n")
+    sync_log = jdir / "kanban-sync.log"
+    sync_log.write_text("old\n")
+    out = _run(env)
+    assert out == ""  # silent: the planned changes go to the report only
+    assert not [c for c in _calls(log) if len(c) > 3 and c[3] in WRITE_VERBS]
+    assert not db.exists() or json.loads(db.read_text()) == {}
+    assert sync_log.read_text() == "old\n"
+    assert not (tmp_path / "home" / "factory-backups").exists()
+    assert not (jdir / "kanban-sync-state.json").exists()
+    assert (jdir / "kanban-mirror.report.md").exists()
+    assert marker.read_text().strip() == hashlib.sha256(open(SYNC_SH, "rb").read()).hexdigest()
+    _run(env)  # armed now: the second pass writes
+    assert next(iter(json.loads(db.read_text()).values()))["status"] == "done"
+
+
+def test_unarmed_pass_run_like_the_report_leaves_the_log_unchanged(tmp_path):
+    """factory-223: factory-report.sh appends stdout+stderr to kanban-sync.log; unarmed adds nothing."""
+    tdir, jdir, db, log, env = _setup(tmp_path, tasks={"t_9001": {"id": "t_9001", "title": "PLAN BACKLOG — do not complete", "status": "blocked"}})
+    (jdir / "kanban-mirror.armed").unlink()
+    (tdir / "factory-03-foo.md").write_text("# card\n")
+    (tdir / "factory-03-foo.done").write_text("merged via PR #15\n")
+    (tdir / "factory-04-bar.md").write_text("# card\n")
+    sync_log = jdir / "kanban-sync.log"
+    sync_log.write_text("old\n")
+    with open(sync_log, "a") as fh:
+        res = subprocess.run(["bash", SYNC_SH], env=env, stdout=fh, stderr=subprocess.STDOUT, timeout=120)
+    assert res.returncode == 0
+    assert sync_log.read_text() == "old\n"
+    assert (jdir / "kanban-mirror.report.md").exists()
+
+
+def test_plan_backlog_line_only_when_moved(tmp_path):
+    tasks = {"t_9001": {"id": "t_9001", "title": "PLAN BACKLOG — do not complete", "status": "blocked"}}
+    tdir, jdir, db, log, env = _setup(tmp_path, tasks=tasks)
+    assert "PLAN BACKLOG" in _run(env)
+    assert json.loads(db.read_text())["t_9001"]["status"] == "scheduled"
+    assert "PLAN BACKLOG" not in _run(env)
+
+
+def test_explicit_dry_run_makes_no_writes(tmp_path):
+    tdir, jdir, db, log, env = _setup(tmp_path)
+    (tdir / "factory-03-foo.md").write_text("# card\n")
+    res = subprocess.run(["bash", SYNC_SH, "--dry-run"], env=env, capture_output=True, text=True, timeout=120)
+    assert res.returncode == 0, res.stderr
+    assert "dry-run:" in res.stdout and "create" in res.stdout
+    assert not [c for c in _calls(log) if len(c) > 3 and c[3] in WRITE_VERBS]
+    assert not db.exists() or json.loads(db.read_text()) == {}
+    assert not (jdir / "kanban-sync-state.json").exists()
+
+
+def test_unchanged_cards_are_not_reprinted(tmp_path):
+    """factory-223: a second pass with nothing new prints (logs) nothing for merged cards."""
+    tdir, jdir, db, log, env = _setup(tmp_path)
+    (tdir / "factory-03-foo.md").write_text("# card\n")
+    (tdir / "factory-03-foo.done").write_text("merged via PR #15\n")
+    assert "factory-03-foo" in _run(env)
+    assert "factory-03-foo" not in _run(env)
 

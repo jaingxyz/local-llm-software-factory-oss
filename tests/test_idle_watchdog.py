@@ -452,3 +452,28 @@ def test_send_idle_checkin_never_posts_to_live_webhook_under_pytest(monkeypatch,
     assert wd.send_idle_checkin("factory queue idle for 180 min; queue head factory-90-a") is False
     assert wd.send_idle_checkin("x", env_file=wd.WEBHOOK_ENV) is False
     assert called == []
+
+
+def test_send_idle_checkin_names_board_feature_and_timeout(tmp_path, monkeypatch):
+    """Merge check-ins pass the card's board and id; the defaults stay the watchdog's."""
+    envf = tmp_path / "webhook.env"
+    envf.write_text("GROKBOT_WEBHOOK_URL=https://example.invalid/hook\nGROKBOT_WEBHOOK_KEY=k\n")
+    seen = {}
+
+    class Resp:
+        status = 204
+        def __enter__(self): return self
+        def __exit__(self, *a): return False
+
+    def fake_urlopen(req, timeout=20):
+        seen["body"] = json.loads(req.data.decode())
+        seen["timeout"] = timeout
+        return Resp()
+
+    import urllib.request
+    monkeypatch.setattr(urllib.request, "urlopen", fake_urlopen)
+    assert wd.send_idle_checkin("s", status="merged", env_file=str(envf), board="plumerize",
+                                feature="plumerize-3", timeout=5) is True
+    assert seen["body"]["board"] == "plumerize"
+    assert seen["body"]["feature"] == "plumerize-3"
+    assert seen["timeout"] == 5

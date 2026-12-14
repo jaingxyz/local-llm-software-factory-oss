@@ -164,6 +164,12 @@ if [ -f "$T/$CARD.failed" ]; then cp -p "$T/$CARD.failed" "$T/$CARD.failed.clear
 # held-unfinished cards. SHA is logged before each delete. Best-effort: a
 # cleanup failure must not change the merge result.
 _PY="${FACTORY_PY:-$HOME/.venvs/factory/bin/python}"; [ -x "$_PY" ] || _PY="python3"
+# Merge check-in: one ping on the card's board (once only, at most 3 attempts, the reaper retries).
+# Bounded by a hard time limit inside the module; a failure is logged to jobs/merge-checkin.log only.
+if [ -f "$R/factory/kanban/merge_checkin.py" ]; then
+  (cd "$R" && PYTHONPATH="$R" "$_PY" -m factory.kanban.merge_checkin ping --card "$CARD" \
+    --jobs-dir "$J" --tasks-dir "$T") >/dev/null 2>>"$J/merge-checkin.log" </dev/null || true
+fi
 if [ -d "$R/factory/runner" ]; then
   (cd "$R" && PYTHONPATH="$R" "$_PY" -m factory.runner.branch_cleanup --repo "$R" --card "$CARD" \
     --jobs-dir "$J" --tasks-dir "$T" --inbox-dir "$(dirname "$T")/inbox") || \

@@ -1,8 +1,10 @@
 """Guarded automatic restart of the local model server on :8000 (docs/oom-guard.md).
 
-``guarded_restart`` is the ONLY code path in the factory that restarts the model server
-(tests/test_memory_pressure.py checks this). It is called by ``factory.memory_pressure.tick`` when
-memory pressure stays high, and it refuses unless every guard passes:
+``guarded_restart``, ``guarded_stop`` and ``guarded_start`` are the ONLY code paths in the factory
+that restart, stop or start the model server (tests/test_memory_pressure.py checks this).
+``guarded_restart`` is called by ``factory.memory_pressure.tick`` when memory pressure stays high;
+the LoRA job (factory/tuning/job.py) frees :8000 for training with ``guarded_stop`` and always
+brings it back with ``guarded_start``. A restart and a stop refuse unless every guard passes:
 
 * not disabled (``FACTORY_MODEL_RESTART=off``);
 * no Hermes maintenance lock is held (factory/maintenance/lock.py);
@@ -19,6 +21,13 @@ alone would reuse the old job). The plist is never edited on this path. Verify: 
 current plist is backed up, the last-known-good plist is copied in, the job is reloaded and
 re-verified, and an escalation ("model server restart failed") is posted.
 
+``guarded_stop`` runs the same guards (rate limit included), records the attempt first (kind
+"stop"), boots out the :8000 LaunchAgent only (never :18000, never edits the plist) and confirms
+the port is closed. ``guarded_start`` is the restore half: it is never refused (not by the rate
+limit, the idle check or ``FACTORY_MODEL_RESTART=off``) so :8000 can always come back; it
+bootstraps the same plist and verifies and rolls back exactly like ``guarded_restart``. A stop and
+its start update one record, so together they count as ONE automatic restart for the rate limit.
+
 Settings (env): ``FACTORY_MODEL_SERVER_LABEL``, ``FACTORY_MODEL_SERVER_PLIST``,
 ``FACTORY_MODEL_SERVER_ROLLBACK_PLIST``, ``FACTORY_MODEL_RESTART`` (off disables).
 """
@@ -28,6 +37,7 @@ import glob
 import json
 import os
 import shutil
+import socket
 import subprocess
 import time
 import urllib.error
@@ -127,6 +137,15 @@ def verify(http: Callable[..., tuple] = _http, deadline_s: float = 180, sleep: C
         sleep(10)
 
 
+def port_open(port: int) -> bool:
+    """True when something accepts TCP connections on 127.0.0.1:*port*."""
+    try:
+        with socket.create_connection(("127.0.0.1", port), timeout=2):
+            return True
+    except OSError:
+        return False
+
+
 # --- the guarded path ---------------------------------------------------------------------------
 
 @dataclass
@@ -142,11 +161,12 @@ class Deps:
     clock: Callable[[], float] = time.monotonic
     now: Callable[[], float] = time.time
     uid: int = field(default_factory=os.getuid)
+    port_open: Callable[[int], bool] = port_open
 
 
 @dataclass
 class Result:
-    action: str      # refused | restarted | rolled-back | failed
+    action: str      # refused | restarted | rolled-back | failed | stopped (guarded_stop)
     reason: str
     record: Optional[Dict[str, Any]] = None
 
@@ -179,10 +199,17 @@ def _launchctl(deps: Deps, *args: str) -> int:
 
 def _reload(deps: Deps, plist: str) -> None:
     """bootout then bootstrap the same plist (bootout fails harmlessly when the job is not loaded)."""
-    domain = f"gui/{deps.uid}"
-    _launchctl(deps, "bootout", f"{domain}/{label()}")
+    _bootout(deps)
     deps.sleep(3)
-    _launchctl(deps, "bootstrap", domain, plist)
+    _bootstrap(deps, plist)
+
+
+def _bootout(deps: Deps) -> None:
+    _launchctl(deps, "bootout", f"gui/{deps.uid}/{label()}")
+
+
+def _bootstrap(deps: Deps, plist: str) -> None:
+    _launchctl(deps, "bootstrap", f"gui/{deps.uid}", plist)
 
 
 def refusal(jobs_dir: str, deps: Deps, min_gap_s: float) -> str:
@@ -212,6 +239,45 @@ def _maintenance_held() -> Optional[Dict[str, Any]]:
     return lock.held()
 
 
+def _record_attempt(jobs_dir: str, deps: Deps, reason: str, **extra: Any) -> tuple:
+    """Append a record and save it before anything is touched (the rate limit holds even if we
+    crash). Returns (state, record)."""
+    rec: Dict[str, Any] = {"ts": deps.now(), "reason": reason, "wired_before_mb": deps.wired_mb(), **extra}
+    state = load_state(jobs_dir)
+    state["restarts"].append(rec)
+    _save_state(jobs_dir, state)
+    return state, rec
+
+
+def _verify_or_roll_back(rec: Dict[str, Any], deps: Deps, plist: str, rollback: str, verify_s: float,
+                         backup_dir: Optional[str]) -> str:
+    """Verify the freshly loaded server; on failure back up the plist, copy the last-known-good one
+    in, reload, re-verify and escalate. Returns restarted | rolled-back | failed."""
+    if verify(deps.http, verify_s, deps.sleep, deps.clock):
+        return "restarted"
+    outcome = "failed"
+    rec["rolled_back"] = False
+    if os.path.isfile(rollback):
+        bdir = backup_dir or os.path.join(os.path.expanduser("~/.hermes"), "backups")
+        stamp = time.strftime("%Y%m%d-%H%M%S", time.localtime(deps.now()))
+        try:
+            os.makedirs(bdir, exist_ok=True)
+            if os.path.isfile(plist):
+                shutil.copy2(plist, os.path.join(bdir, f"{os.path.basename(plist)}.bak-before-rollback-{stamp}"))
+            shutil.copy2(rollback, plist)
+            _reload(deps, plist)
+            rec["rolled_back"] = True
+            outcome = "rolled-back" if verify(deps.http, verify_s, deps.sleep, deps.clock) else "failed"
+        except OSError as e:
+            rec["rollback_error"] = f"{type(e).__name__}"
+    deps.escalate("model server restart failed: it did not answer within "
+                  f"{int(verify_s)} s after an automatic restart; "
+                  + ("the last known-good settings were restored and it answers again"
+                     if outcome == "rolled-back" else
+                     "restoring the last known-good settings did not bring it back; it needs the owner"))
+    return outcome
+
+
 def guarded_restart(reason: str, jobs_dir: str, deps: Optional[Deps] = None, min_gap_s: float = 3 * 3600,
                     verify_s: float = 180, plist: Optional[str] = None, rollback: Optional[str] = None,
                     backup_dir: Optional[str] = None) -> Result:
@@ -222,33 +288,56 @@ def guarded_restart(reason: str, jobs_dir: str, deps: Optional[Deps] = None, min
         return Result("refused", why)
     plist = plist or plist_path()
     rollback = rollback or rollback_plist()
-    rec: Dict[str, Any] = {"ts": deps.now(), "reason": reason, "wired_before_mb": deps.wired_mb()}
-    state = load_state(jobs_dir)
-    state["restarts"].append(rec)
-    _save_state(jobs_dir, state)  # record the attempt first: the rate limit holds even if we crash
+    state, rec = _record_attempt(jobs_dir, deps, reason)
     _reload(deps, plist)
-    ok = verify(deps.http, verify_s, deps.sleep, deps.clock)
-    rec["outcome"] = "restarted" if ok else "failed"
-    if not ok:
-        rec["rolled_back"] = False
-        if os.path.isfile(rollback):
-            bdir = backup_dir or os.path.join(os.path.expanduser("~/.hermes"), "backups")
-            stamp = time.strftime("%Y%m%d-%H%M%S", time.localtime(deps.now()))
-            try:
-                os.makedirs(bdir, exist_ok=True)
-                if os.path.isfile(plist):
-                    shutil.copy2(plist, os.path.join(bdir, f"{os.path.basename(plist)}.bak-before-rollback-{stamp}"))
-                shutil.copy2(rollback, plist)
-                _reload(deps, plist)
-                rec["rolled_back"] = True
-                rec["outcome"] = "rolled-back" if verify(deps.http, verify_s, deps.sleep, deps.clock) else "failed"
-            except OSError as e:
-                rec["rollback_error"] = f"{type(e).__name__}"
-        deps.escalate("model server restart failed: it did not answer within "
-                      f"{int(verify_s)} s after an automatic restart; "
-                      + ("the last known-good settings were restored and it answers again"
-                         if rec["outcome"] == "rolled-back" else
-                         "restoring the last known-good settings did not bring it back; it needs the owner"))
+    rec["outcome"] = _verify_or_roll_back(rec, deps, plist, rollback, verify_s, backup_dir)
+    rec["wired_after_mb"] = deps.wired_mb()
+    state["restarts"][-1] = rec
+    _save_state(jobs_dir, state)
+    return Result(rec["outcome"], reason, rec)
+
+
+def guarded_stop(reason: str, jobs_dir: str, deps: Optional[Deps] = None, min_gap_s: float = 3 * 3600,
+                 stop_s: float = 60) -> Result:
+    """Stop the :8000 model server (bootout only) if every guard passes; confirm the port closed.
+
+    Returns refused (nothing touched), stopped, or failed (the bootout ran but :8000 still accepts
+    connections after *stop_s*; the caller must still call ``guarded_start``)."""
+    deps = deps or Deps()
+    why = refusal(jobs_dir, deps, min_gap_s)
+    if why:
+        return Result("refused", why)
+    state, rec = _record_attempt(jobs_dir, deps, reason, kind="stop")
+    _bootout(deps)
+    end = deps.clock() + stop_s
+    while deps.port_open(SERVER_PORT) and deps.clock() < end:
+        deps.sleep(2)
+    closed = not deps.port_open(SERVER_PORT)
+    rec["outcome"] = "stopped" if closed else "failed"
+    state["restarts"][-1] = rec
+    _save_state(jobs_dir, state)
+    return Result(rec["outcome"],
+                  reason if closed else f":{SERVER_PORT} still open {int(stop_s)} s after the stop", rec)
+
+
+def guarded_start(reason: str, jobs_dir: str, deps: Optional[Deps] = None, verify_s: float = 180,
+                  plist: Optional[str] = None, rollback: Optional[str] = None,
+                  backup_dir: Optional[str] = None) -> Result:
+    """Bring :8000 back after ``guarded_stop``. Never refused; verify, roll back on failure.
+
+    Updates the stop's record (a stop plus its start is ONE automatic restart); a start with no
+    open stop record gets a record of its own."""
+    deps = deps or Deps()
+    plist = plist or plist_path()
+    rollback = rollback or rollback_plist()
+    state = load_state(jobs_dir)
+    last = state["restarts"][-1] if state["restarts"] else {}
+    if last.get("kind") == "stop" and "restore" not in last:
+        rec = last
+    else:
+        state, rec = _record_attempt(jobs_dir, deps, reason, kind="start")
+    _bootstrap(deps, plist)
+    rec["restore"] = rec["outcome"] = _verify_or_roll_back(rec, deps, plist, rollback, verify_s, backup_dir)
     rec["wired_after_mb"] = deps.wired_mb()
     state["restarts"][-1] = rec
     _save_state(jobs_dir, state)
@@ -262,6 +351,8 @@ def describe(rec: Dict[str, Any]) -> str:
     when = time.strftime("%Y-%m-%d %H:%M", time.localtime(float(rec.get("ts") or 0)))
     wired = f"wired memory {gb(rec.get('wired_before_mb'))} before, {gb(rec.get('wired_after_mb'))} after"
     out = rec.get("outcome")
+    if out == "stopped":
+        return f"The model server was stopped automatically at {when} because {rec.get('reason')} ({wired})."
     if out == "restarted":
         return f"The model server was restarted automatically at {when} because {rec.get('reason')} ({wired})."
     if out == "rolled-back":

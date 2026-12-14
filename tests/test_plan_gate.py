@@ -64,9 +64,9 @@ def test_plan_written_and_blocked_until_approved(env):
     assert out[0]["action"] == "held"
     assert out[0]["gate"] is True
     assert out[0]["execution_allowed"] is False
-    assert out[0]["rounds"] == 3  # round cap
+    assert out[0]["rounds"] == 6  # plan round cap default; build "Round cap: 3" is ignored
     assert out[0]["plan"].startswith("Plan:")
-    assert len(calls) == 3
+    assert len(calls) == 6
     # Shadow logs only; no files written, queue untouched (nothing to write).
     assert os.listdir(env["tasks"]) == [f"{PARENT}.md"]
     assert _log_lines(env)[-1]["action"] == "plan_held"
@@ -264,3 +264,50 @@ def test_orchestrator_lock_outlasts_plan_writer_budget():
     m = re.search(r"mmin \+(\d+)", text)
     assert m, "stale-lock mmin window missing from orchestrator script"
     assert int(m.group(1)) * 60 >= 3 * ipa.PLAN_WRITER_TIMEOUT_S
+
+
+# --- plan-gate round cap (separate from the build round cap) -----------------------------
+
+
+def _held_rounds(env, text, **kw):
+    path = os.path.join(env["tasks"], f"{PARENT}.md")
+    with open(path, "w", encoding="utf-8") as f:
+        f.write(text)
+    out = ipa.plan_gate([PARENT], tasks_dir=env["tasks"], state_dir=env["state"],
+                        flag="on", plan_fn=_plan_writer, grill_fn=_changes, **kw)
+    return out[0]
+
+
+def test_plan_cap_default_is_six_and_ignores_build_round_cap(env):
+    assert ipa.DEFAULT_PLAN_ROUND_CAP == 6
+    st = _held_rounds(env, PARENT_TEXT)  # header says "Round cap: 3"
+    assert st["action"] == "held"
+    assert st["rounds"] == 6
+    assert st["reason"] == "round cap (6) reached; not approved"
+
+
+def test_plan_round_cap_line_overrides_default(env):
+    text = PARENT_TEXT.replace("Round cap: 3.", "Round cap: 3. Plan round cap: 2.")
+    st = _held_rounds(env, text)
+    assert st["rounds"] == 2
+    assert st["reason"] == "round cap (2) reached; not approved"
+
+
+def test_plan_round_cap_only_counts_in_header(env):
+    text = PARENT_TEXT + "\n## Notes\nPlan round cap: 2\n"
+    assert _held_rounds(env, text)["rounds"] == 6
+
+
+def test_explicit_round_cap_argument_still_wins(env):
+    text = PARENT_TEXT.replace("Round cap: 3.", "Round cap: 3.\nPlan round cap: 5")
+    assert _held_rounds(env, text, round_cap=1)["rounds"] == 1
+
+
+def test_orchestrator_stale_lock_covers_six_plan_rounds():
+    src = (REPO / "scripts" / "factory-kanban-orchestrator.sh").read_text(encoding="utf-8")
+    m = re.search(r'find "\$LOCK\.d" -maxdepth 0 -mmin \+(\d+)', src)
+    assert m, "stale-lock find line not found"
+    window_s = int(m.group(1)) * 60
+    from factory.s0.card_intake_plan import CLAUDE_TIMEOUT_S
+    need = ipa.DEFAULT_PLAN_ROUND_CAP * (ipa.PLAN_WRITER_TIMEOUT_S + CLAUDE_TIMEOUT_S)
+    assert window_s >= need

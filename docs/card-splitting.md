@@ -38,8 +38,19 @@ Order per card:
 1. A frontier model (Claude, or agy as the alternative) breaks down oversized cards. The
    local model never breaks cards down.
 2. Hermes (the local model) writes the plan for each resulting task.
-3. Claude grills that plan until it approves (bounded by the card's round cap).
+3. Claude grills that plan until it approves (bounded by the plan round cap, below).
 4. Only then does execution start.
+
+**Plan round cap.** Plan rounds have their own cap, separate from the build `Round cap: N`
+line (which limits build rounds only). The default is `DEFAULT_PLAN_ROUND_CAP = 6` in
+`factory/s0/intake_plan_apply.py`, the same for every board and project. A card may set its
+own with a `Plan round cap: N` line in its header (before the first `## ` heading). Rounds
+still stop early on approval; at the cap the card is held with "round cap (N) reached; not
+approved", N being the plan cap. A `raise_cap` request also raises the plan cap: an existing
+`Plan round cap:` line goes up by one, and a raise above 6 on a card without one writes
+`Plan round cap: <to_cap>`. The orchestrator stale-lock window
+(`scripts/factory-kanban-orchestrator.sh`, 60 minutes) covers 6 rounds of a local plan write
+(`PLAN_WRITER_TIMEOUT_S`, 300 s) plus a Claude grill (120 s), 42 minutes in all.
 
 **What it does.** On `shadow` or `on`, the intake helper loads the card text, gathers
 approved lessons used today, KB recall when `worker_kb` is on, and the Hermes
@@ -61,7 +72,7 @@ coding-learnings section, runs the size estimate, and appends one JSON line to
   one inbox `apply_decision` (release children, hold parent) to the inbox helper — the only
   queue write. A parent `.hold` marker is copied to each child.
 - Orchestrator hook (factory-135-c): on `on`, launch only when the plan gate returns
-  `execution_allowed: true`; hold the card when the plan reaches the round cap; defer (no
+  `execution_allowed: true`; hold the card when the plan reaches the plan round cap; defer (no
   hold) on infrastructure or availability reasons. On `shadow`, never gates, but still
   skips the older card sizing review gate. On `off`, the older sizing-review gate still runs.
 - The Hermes kanban auto-decomposer stays `false` (`kanban.auto_decompose: false` in

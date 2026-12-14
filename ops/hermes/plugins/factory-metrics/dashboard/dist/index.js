@@ -383,7 +383,13 @@
     const evals = l.evals || [];
     const latest = evals[0];
     const fail = l.last_training_failed;
+    const lr = l.last_run;
     return h(Section, { title },
+      h("p", { className: "fm-muted" },
+        "Base model: " + (l.base_model || "unknown (see gaps)")
+        + (l.base_model_source ? " (" + l.base_model_source + ")" : "")
+        + " · Last run: " + (lr ? (lr.result || "unknown") + (lr.at ? " " + fmtTime(lr.at) + " PT" : "")
+          + (lr.reason ? " — " + lr.reason : "") : "none recorded yet")),
       h("p", { className: sv.agree === false ? "fm-headline" : "fm-muted" },
         "Serving on :8000 — recorded (lora-serving-state.json): " + servingLine(sv.state)
         + " · live (" + ((sv.live || {}).source || "probe") + "): " + servingLine(sv.live)

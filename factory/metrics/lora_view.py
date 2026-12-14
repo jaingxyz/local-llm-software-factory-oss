@@ -50,6 +50,8 @@ PORT = 8000
 TZ = ZoneInfo("America/Los_Angeles")
 MAX_RUNS = 40
 MAX_DETAIL = 300
+WRITE_STATE_HINT = ("Write it with: python -m factory.tuning.job --write-state-only "
+                    "(the weekly loop also writes it when it starts)")
 
 _ADAPTER_RE = re.compile(r"adapter-\d{8}-\d+")
 # The wrapper can exit 0 while training itself failed: these lines decide it.
@@ -255,16 +257,23 @@ def serving_view(kb: str, probe: Optional[Probe], runner: Optional[Runner], prob
     path = os.path.join(kb, "reports", "lora-serving-state.json")
     data, err = _read_json(path)
     state: Optional[dict[str, Any]] = None
+    data = data if isinstance(data, dict) else {}
     if err:
-        gap("lora_serving_state", f"lora-serving-state.json {err}: recorded serving model unknown "
-                                  "(the file appears after the first promote/rollback)")
-    elif not isinstance(data, dict) or not data.get("current_model"):
-        gap("lora_serving_state", "lora-serving-state.json has no current_model")
-    else:
+        gap("lora_serving_state", f"lora-serving-state.json {err}: recorded serving model unknown. "
+                                  f"{WRITE_STATE_HINT}")
+    elif data.get("current_model"):
         state = _model_kind(str(data["current_model"]))
         state.update(base_model=data.get("base_model"), previous_model=data.get("previous_model"))
+    elif data.get("base_model_id"):
+        # Written by the loop at startup (base model, active adapter or none) before any promote.
+        active = data.get("active_adapter")
+        state = {"kind": "adapter" if active else "base", "adapter_id": active or None,
+                 "model": str(active or data["base_model_id"]), "base_model": None, "previous_model": None}
+    else:
+        gap("lora_serving_state", f"lora-serving-state.json has no current_model or base_model_id. {WRITE_STATE_HINT}")
     if state:
-        for k in ("model", "base_model", "previous_model"):
+        state["base_model_id"] = data.get("base_model_id")
+        for k in ("model", "base_model", "previous_model", "base_model_id"):
             state[k] = redact(state.get(k)) if state.get(k) else state.get(k)
 
     live: Optional[dict[str, Any]] = None
@@ -306,7 +315,15 @@ def serving_view(kb: str, probe: Optional[Probe], runner: Optional[Runner], prob
                 f"DISAGREE: /v1/models reports {live['kind']} but the running serve args show "
                 f"{a['kind']} {a['adapter_id'] or a['model']}")
             agree = False
-    return {"state": state, "live": live, "agree": agree, "note": note, "probe_url": probe_url}
+    last = data.get("last_run") if isinstance(data.get("last_run"), dict) else None
+    last_run = None
+    if last:
+        last_run = {"at": _fmt_ts(_parse_time(last.get("at"))), "result": str(last.get("result") or "") or None,
+                    "reason": redact(str(last.get("reason") or "")[:MAX_DETAIL]) or None,
+                    "adapter_id": last.get("adapter_id") or None}
+    return {"state": state, "live": live, "agree": agree, "note": note, "probe_url": probe_url,
+            "base_model_id": redact(str(data["base_model_id"])) if data.get("base_model_id") else None,
+            "last_run": last_run}
 
 
 # --------------------------------------------------------------------------- 2. pairs
@@ -602,6 +619,16 @@ def lora_view(runner: Optional[Runner] = None, probe: Optional[Probe] = default_
             r.pop("_ts", None)
         if view.get(key) is not None:
             view[key] = rows[:MAX_RUNS]
+    serving = view.get("serving") or {}
+    view["last_run"] = serving.get("last_run")
+    view["base_model"] = serving.get("base_model_id")
+    view["base_model_source"] = "lora-serving-state.json" if view["base_model"] else None
+    if not view["base_model"]:
+        try:  # config files only; no network
+            view["base_model"] = redact(job.lora_config.resolve_base_model().id)
+            view["base_model_source"] = "config (not yet recorded by the loop)"
+        except Exception as e:  # noqa: BLE001 - a broken config is a gap, not a crash
+            gap("lora_base_model", f"base model unknown: {type(e).__name__}: {e}")
     runs = view.get("runs") or []
     view["last_training_failed"] = next(
         ({"started_at": r["started_at"], "detail": r["detail"], "oom": r["oom"]} for r in runs

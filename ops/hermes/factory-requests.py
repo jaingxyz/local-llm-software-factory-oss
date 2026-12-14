@@ -18,7 +18,9 @@ nothing in them is executed as code.  Actions:
   raise_cap  — bump a card's "Round cap: N" by exactly +1 (from_cap must match the file; a
                 request whose to_cap is already in force is a no-op).  Backs up the task file
                 first. Optional note is appended to the task body.  Runs even when the factory
-                is busy (task-file only).
+                is busy (task-file only).  Also raises the plan-gate cap: a "Plan round cap: N"
+                header line goes up by +1; without one, a raise above the plan default (6)
+                writes "Plan round cap: <to_cap>" under the Round cap line.
   answer_locks — answer the intake plan gate's open questions (tasks/<card>.locks-needed.md).
                 answers: numbered lines ("2. use X"). Backs up the task file (~/factory-backups/),
                 appends a "## Decisions (locked)" section (unanswered questions take the
@@ -278,6 +280,33 @@ def card_cap(card):
     m = re.search(r"Round cap:\s*(\d+)", body or "")
     return int(m.group(1)) if m else None
 
+# Plan-gate round cap; keep in step with factory/s0/intake_plan_apply.py (a test checks it).
+DEFAULT_PLAN_ROUND_CAP = 6
+_PLAN_CAP_RE = re.compile(r"\bPlan round cap:[ \t]*(\d+)")
+
+def _header_end(body):
+    m = re.search(r"^##\s", body, re.M)
+    return m.start() if m else len(body)
+
+def plan_card_cap(body):
+    """The header's "Plan round cap: N", else the plan default (same read as the plan gate)."""
+    body = body or ""
+    hit = _PLAN_CAP_RE.search(body, 0, _header_end(body))
+    return int(hit.group(1)) if hit and int(hit.group(1)) >= 1 else DEFAULT_PLAN_ROUND_CAP
+
+def _raise_plan_cap(body, to_cap):
+    """Raise the plan-gate cap with a build cap raise (see raise_cap in the docstring)."""
+    hit = _PLAN_CAP_RE.search(body, 0, _header_end(body))
+    if hit:
+        new = int(hit.group(1)) + 1
+        return body[:hit.start(1)] + str(new) + body[hit.end(1):]
+    if to_cap <= DEFAULT_PLAN_ROUND_CAP:
+        return body
+    cap_line = re.search(r"^[^\n]*Round cap:\s*\d+[^\n]*$", body, re.M)
+    if not cap_line:
+        return body
+    return body[:cap_line.end()] + f"\nPlan round cap: {to_cap}." + body[cap_line.end():]
+
 def validate(r):
     if not isinstance(r, dict):
         return "not a mapping"
@@ -500,6 +529,7 @@ def apply_raise_cap(r, heading="Cap raise"):
     new_body, n = re.subn(r"Round cap:\s*\d+", f"Round cap: {r['to_cap']}", body, count=1)
     if n != 1:
         raise RuntimeError("failed to rewrite Round cap")
+    new_body = _raise_plan_cap(new_body, r["to_cap"])
     note = r.get("note")
     if isinstance(note, str) and note.strip():
         stamp = time.strftime("%F %T %Z")

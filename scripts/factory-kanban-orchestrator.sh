@@ -24,9 +24,11 @@ inbox_only() {
 
 # Atomic lock acquisition using mkdir
 if ! mkdir "$LOCK.d" 2>/dev/null; then
-  # Check for stale lock. The window must outlast one intake plan_gate tick
-  # (up to three local plan writes at PLAN_WRITER_TIMEOUT_S plus Claude grills).
-  if [ -n "$(find "$LOCK.d" -maxdepth 0 -mmin +25 2>/dev/null)" ]; then
+  # Check for stale lock. The window must outlast one intake plan_gate tick: up to
+  # DEFAULT_PLAN_ROUND_CAP (6) rounds, each one local plan write (PLAN_WRITER_TIMEOUT_S, 300s)
+  # plus one Claude grill (CLAUDE_TIMEOUT_S, 120s) = 6 x 420s = 42 min. 60 min leaves margin.
+  # tests/test_plan_gate.py checks this window against those constants.
+  if [ -n "$(find "$LOCK.d" -maxdepth 0 -mmin +60 2>/dev/null)" ]; then
     rmdir "$LOCK.d" 2>/dev/null && mkdir "$LOCK.d" 2>/dev/null || inbox_only
   else
     inbox_only

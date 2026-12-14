@@ -314,6 +314,43 @@ def test_raise_cap_after_auto_raise_is_a_noop_not_a_rejection(env):
     assert "already 3" in (env.rq / "processed" / "b-raise.yaml.result").read_text()
 
 
+# --- raise_cap and the plan-gate round cap ----------------------------------------------------
+
+def _plan_cap(env, card):
+    return env.m.plan_card_cap(env.m.task_body(card))
+
+
+def test_plan_default_matches_intake_plan_apply(env):
+    from factory.s0.intake_plan_apply import DEFAULT_PLAN_ROUND_CAP
+    assert env.m.DEFAULT_PLAN_ROUND_CAP == DEFAULT_PLAN_ROUND_CAP
+
+
+def test_raise_cap_raises_plan_round_cap_line(env):
+    env.card(C, 3, extra_header="Plan round cap: 2.")
+    env.m.apply_raise_cap({"card": C, "from_cap": 3, "to_cap": 4})
+    assert env.cap(C) == 4
+    assert _plan_cap(env, C) == 3
+
+
+def test_raise_cap_below_plan_default_writes_no_plan_line(env):
+    env.card(C, 3)
+    env.m.apply_raise_cap({"card": C, "from_cap": 3, "to_cap": 4})
+    assert env.cap(C) == 4
+    assert "Plan round cap:" not in env.m.task_body(C)
+    assert _plan_cap(env, C) == 6
+
+
+def test_raise_cap_above_plan_default_writes_plan_line(env):
+    env.card(C, 6)
+    env.m.apply_raise_cap({"card": C, "from_cap": 6, "to_cap": 7})
+    body = env.m.task_body(C)
+    assert env.cap(C) == 7
+    assert body.count("Plan round cap:") == 1
+    assert _plan_cap(env, C) == 7
+    # The new line sits in the header, before the first section heading.
+    assert body.index("Plan round cap:") < body.index("## Scope")
+
+
 def test_fix_round_waits_while_previous_round_runs(env):
     env.card(C, 2)
     env.rnd(C, 2, RUNNING)

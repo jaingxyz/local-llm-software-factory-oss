@@ -52,7 +52,8 @@ LOG_NAME = "intake-plan-apply.jsonl"
 # Revision prompts include the previous plan and Claude's challenges, which can
 # take the local model more than two minutes. 120s timed out mid-revision and
 # deferred the queue head. The orchestrator stale-lock window must stay longer
-# than cap * this timeout plus grill time (see scripts/factory-kanban-orchestrator.sh).
+# than DEFAULT_PLAN_ROUND_CAP * (this timeout + the grill timeout CLAUDE_TIMEOUT_S)
+# (see scripts/factory-kanban-orchestrator.sh; tests/test_plan_gate.py checks it).
 PLAN_WRITER_TIMEOUT_S = 300.0
 MAX_CHILDREN = 5
 SOURCE = "intake-plan-apply"
@@ -386,9 +387,19 @@ def plan_gate_skip_line(card_text: str) -> Optional[str]:
     return hit.group(0).strip() if hit else None
 
 
-def _round_cap_from_text(card_text: str, default: int = 3) -> int:
-    m = re.search(r"Round cap:\s*(\d+)", card_text or "")
-    return int(m.group(1)) if m else default
+# Plan-gate round cap: separate from the build "Round cap: N" line, which does not limit
+# plan rounds. A card may set its own with a "Plan round cap: N" header line.
+DEFAULT_PLAN_ROUND_CAP = 6
+_PLAN_CAP_RE = re.compile(r"\bPlan round cap:[ \t]*(\d+)")
+
+
+def _plan_round_cap_from_text(card_text: str, default: int = DEFAULT_PLAN_ROUND_CAP) -> int:
+    """Return the header's ``Plan round cap: N`` (before the first ``## `` heading), else default."""
+    text = card_text or ""
+    m = re.search(r"^##\s", text, re.M)
+    header = text[:m.start()] if m else text
+    hit = _PLAN_CAP_RE.search(header)
+    return int(hit.group(1)) if hit and int(hit.group(1)) >= 1 else default
 
 
 def _plan_write_prompt(card_text: str, lessons: List[Dict[str, Any]], estimate: Dict[str, Any],
@@ -415,7 +426,10 @@ def plan_gate(
     plan_fn: Optional[Callable[[str], Optional[str]]] = None,
     grill_fn: Optional[Callable[[str], Optional[str]]] = None,
 ) -> Optional[List[Dict[str, Any]]]:
-    """Write a plan per card (Hermes) and grill it (Claude), bounded by the round cap.
+    """Write a plan per card (Hermes) and grill it (Claude), bounded by the plan round cap.
+
+    The cap is ``round_cap`` when given, else the card's ``Plan round cap: N`` header line,
+    else DEFAULT_PLAN_ROUND_CAP; the build ``Round cap: N`` line does not limit plan rounds.
 
     Returns a list of approval-state dicts, one per card, or None when the flag is off.
     This gate never executes anything and never writes the queue; it only returns the
@@ -443,7 +457,7 @@ def plan_gate(
         raw_text = _read(os.path.join(tasks_dir, f"{card_id}.md"))
         card_text = raw_text or ""
         estimate = cardsize.estimate(card_text).as_dict()
-        cap = round_cap if round_cap is not None else _round_cap_from_text(card_text)
+        cap = round_cap if round_cap is not None else _plan_round_cap_from_text(card_text)
 
         state: Dict[str, Any] = {
             "card": card_id,

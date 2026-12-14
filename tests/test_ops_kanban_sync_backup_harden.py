@@ -11,12 +11,13 @@ Covers:
 Faults are injected with a sitecustomize.py on PYTHONPATH that wraps sqlite3.connect (and
 time.sleep) only inside the sync script's own interpreter (sys.argv[0] == "-").
 """
+import glob
+import hashlib
 import json
 import os
 import sqlite3
 import subprocess
 import sys
-import glob
 from pathlib import Path
 
 import pytest
@@ -120,6 +121,8 @@ def _setup(tmp_path, tasks=None):
     env = dict(os.environ, HOME=str(home),
                FACTORY_KANBAN_DB=str(db))
     env.pop("FACTORY_FLAGS", None)
+    # factory-223: arm the first-write lock so these runs write (the marker holds the script hash)
+    (jdir / "kanban-mirror.armed").write_text(hashlib.sha256(open(SYNC_SH, "rb").read()).hexdigest())
     return home, tdir, jdir, db, env
 
 

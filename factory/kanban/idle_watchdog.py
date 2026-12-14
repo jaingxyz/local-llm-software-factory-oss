@@ -104,8 +104,11 @@ def _webhook_target_is_live(env_file: Optional[str]) -> bool:
         return False
 
 
-def send_idle_checkin(summary: str, status: str = WATCHDOG_EVENT, env_file: Optional[str] = None) -> bool:
+def send_idle_checkin(summary: str, status: str = WATCHDOG_EVENT, env_file: Optional[str] = None,
+                      board: str = CHECKIN_BOARD, feature: str = WATCHDOG_CARD, timeout: float = 20) -> bool:
     """POST one check-in to the Grok Bot webhook. Returns True if HTTP 2xx. Never prints secrets.
+
+    ``board`` and ``feature`` default to the watchdog's own; the merge check-in passes the card's.
 
     Under pytest this never posts to the live webhook; tests must mock or pass a temp env_file.
     """
@@ -117,8 +120,8 @@ def send_idle_checkin(summary: str, status: str = WATCHDOG_EVENT, env_file: Opti
     if not creds:
         return False
     body = json.dumps({
-        "board": CHECKIN_BOARD,
-        "feature": WATCHDOG_CARD,
+        "board": board,
+        "feature": feature,
         "status": status,
         "summary": (summary or "")[:900],
         "host": socket.gethostname(),
@@ -133,7 +136,7 @@ def send_idle_checkin(summary: str, status: str = WATCHDOG_EVENT, env_file: Opti
     )
     try:
         # nosemgrep: python.lang.security.audit.dynamic-urllib-use-detected.dynamic-urllib-use-detected -- URL comes from local config or env, not request input
-        with urllib.request.urlopen(req, timeout=20) as resp:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
             return 200 <= getattr(resp, "status", 0) < 300
     except (urllib.error.URLError, TimeoutError, OSError, ValueError):
         return False

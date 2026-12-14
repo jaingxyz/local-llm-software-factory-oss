@@ -202,11 +202,28 @@ def record_serving_base(kb_root: Path, base_model: str, source: str = "") -> Dic
     live server was last confirmed to serve it. The gate that keeps a wrong-base adapter from
     being served compares the adapter's own recorded base with the configured one (``base-ok``,
     ``fuse``, ``--eval-only``). ``base_model`` (the model argument rollback serves) is left
-    alone. Rewrites only when the id changed."""
+    alone. Also records ``active_adapter`` (the served adapter id, or None for the plain base).
+    Rewrites only when one of them changed."""
     data = serving_state(kb_root)
-    if data.get("base_model_id") == base_model:
+    active = serving_adapter_id(kb_root)
+    if data.get("base_model_id") == base_model and "active_adapter" in data and data["active_adapter"] == active:
         return data
-    data.update(base_model_id=base_model, base_model_source=source or None, base_recorded_at=_now_iso())
+    data.update(base_model_id=base_model, base_model_source=source or None, base_recorded_at=_now_iso(),
+                active_adapter=active)
+    _write_json(_reports(kb_root) / SERVING_STATE_FILE, data)
+    return data
+
+
+LAST_RUN_RESULTS = ("skipped", "trained", "promoted")
+
+
+def record_last_run(kb_root: Path, result: str, reason: str, adapter_id: Optional[str] = None) -> Dict[str, Any]:
+    """Record the weekly run's outcome as ``last_run`` in lora-serving-state.json (dashboard)."""
+    if result not in LAST_RUN_RESULTS:
+        raise ValueError(f"unknown LoRA run result {result!r}")
+    data = serving_state(kb_root)
+    data["last_run"] = {"at": _now_iso(), "result": result, "reason": str(reason)[:500],
+                        "adapter_id": adapter_id}
     _write_json(_reports(kb_root) / SERVING_STATE_FILE, data)
     return data
 

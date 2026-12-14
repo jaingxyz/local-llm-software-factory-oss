@@ -54,6 +54,9 @@ DEFAULTS: Dict[str, Any] = {
     "serve_context_length": 262144,
     # Interpreter for mlx_lm. None => the job's own interpreter. Never the :8000 Rapid-MLX venv.
     "trainer_python": None,
+    # Available host memory (GB: free + inactive + speculative + purgeable) required before training
+    # starts; below it the run is skipped with the measured and required figures.
+    "min_free_mem_gb": 16,
 }
 
 
@@ -98,6 +101,13 @@ def min_pairs(cfg: Optional[Mapping[str, Any]] = None) -> int:
     if isinstance(value, bool) or not isinstance(value, int) or value < 1:
         raise LoraConfigError(f"min_pairs must be a positive integer in {config_path()}, got {value!r}")
     return value
+
+
+def min_free_mem_gb(cfg: Optional[Mapping[str, Any]] = None) -> float:
+    value = (cfg if cfg is not None else load_config()).get("min_free_mem_gb", DEFAULTS["min_free_mem_gb"])
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not 0 < value <= 1024:
+        raise LoraConfigError(f"min_free_mem_gb must be a number in (0, 1024] in {config_path()}, got {value!r}")
+    return float(value)
 
 
 def trainer_python(cfg: Optional[Mapping[str, Any]] = None) -> str:

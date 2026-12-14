@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from datetime import datetime
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -53,6 +54,26 @@ def _no_live_dreaming_probes(request: pytest.FixtureRequest,
 
     monkeypatch.setattr(jmod, "in_dreaming_window", in_window)
     monkeypatch.setattr(jmod, "_is_dreaming_running", running)
+
+
+@pytest.fixture(autouse=True)
+def _no_live_lora_host_probes(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The LoRA start gates never run real lsof/ps/vm_stat or sleep: :8000 reads as idle and
+    memory as ample. Tests of those gates pass mem_probe/port_probe or call the functions
+    they imported before this fixture ran."""
+    import factory.tuning.job as jmod
+
+    monkeypatch.setattr(jmod, "port_busy_reason", lambda *a, **k: None)
+    monkeypatch.setattr(jmod, "available_mem_gb", lambda *a, **k: 64.0)
+
+    # ...and never stop or start the real :8000: the default guarded stop refuses, and the
+    # restore is never reached unless a test passes its own server_stop/server_start fakes.
+    def _no_real_start(*a, **k):
+        raise AssertionError("tests never start the real model server")
+
+    monkeypatch.setattr(jmod, "free_model_server",
+                        lambda *a, **k: SimpleNamespace(action="refused", reason="tests never stop the real model server"))
+    monkeypatch.setattr(jmod, "restore_model_server", _no_real_start)
 
 
 @pytest.fixture(autouse=True)

@@ -8,6 +8,7 @@ from __future__ import annotations
 import ast
 import json
 import os
+import re
 import subprocess
 from pathlib import Path
 from types import SimpleNamespace
@@ -272,9 +273,15 @@ class FakeHost:
         self.maint = maintenance
         self.t = 0.0
         self.escalations = []
+        self.listening = True    # :8000 accepts connections
+        self.stuck_open = False  # bootout does not close :8000
 
     def run(self, argv, **kw):
         self.calls.append(list(argv))
+        if argv[:2] == ["launchctl", "bootout"] and not self.stuck_open:
+            self.listening = False
+        if argv[:2] == ["launchctl", "bootstrap"]:
+            self.listening = True
         return subprocess.CompletedProcess(argv, 0, "", "")
 
     def http(self, url, body=None):
@@ -292,7 +299,8 @@ class FakeHost:
         return sr.Deps(run=self.run, http=self.http, connections=lambda port: self.conns,
                        local_round=lambda: self.local_round, maintenance=lambda: self.maint,
                        wired_mb=lambda: 40 * GB, escalate=self.escalations.append, sleep=self.sleep,
-                       clock=lambda: self.t, now=lambda: now, uid=501)
+                       clock=lambda: self.t, now=lambda: now, uid=501,
+                       port_open=lambda port: port == sr.SERVER_PORT and self.listening)
 
     def launchctl(self):
         return [c[1:] for c in self.calls if c[0] == "launchctl"]
@@ -382,6 +390,79 @@ def test_local_round_running_reads_status_and_log_engine(tmp_path):
     assert sr.local_round_running(str(j))
 
 
+# --- guarded stop / start (the LoRA job frees :8000 through these) ------------------------------
+
+def test_stop_bootouts_only_the_server_label_and_confirms_the_port_closed(tmp_path, plists):
+    fh = FakeHost()
+    res = sr.guarded_stop("LoRA training needs memory", jobs(tmp_path), fh.deps())
+    assert res.action == "stopped"
+    assert fh.launchctl() == [["bootout", f"gui/501/{sr.label()}"]]
+    assert Path(plists["plist"]).read_text() == "current\n"
+    rec = sr.load_state(jobs(tmp_path))["restarts"][-1]
+    assert rec["kind"] == "stop" and rec["outcome"] == "stopped"
+    assert "stopped automatically" in sr.describe(rec)
+
+
+def test_stop_that_leaves_the_port_open_is_failed(tmp_path):
+    fh = FakeHost()
+    fh.stuck_open = True
+    res = sr.guarded_stop("x", jobs(tmp_path), fh.deps(), stop_s=10)
+    assert res.action == "failed" and "still open" in res.reason
+
+
+@pytest.mark.parametrize("case", ["busy", "unknown", "local-round", "maintenance", "off", "rate-limited"])
+def test_stop_is_refused_by_every_guard_and_touches_nothing(tmp_path, monkeypatch, case):
+    j = jobs(tmp_path)
+    fh = FakeHost(conns={"busy": 1, "unknown": None}.get(case, 0), local_round=case == "local-round",
+                  maintenance={"job": "skill-curation"} if case == "maintenance" else None)
+    if case == "off":
+        monkeypatch.setenv("FACTORY_MODEL_RESTART", "off")
+    if case == "rate-limited":
+        Path(j).mkdir(parents=True, exist_ok=True)
+        (Path(j) / sr.STATE_FILE).write_text(json.dumps({"restarts": [{"ts": NOW - 3600, "outcome": "restarted"}]}))
+    res = sr.guarded_stop("x", j, fh.deps())
+    assert res.action == "refused" and res.reason and fh.calls == []
+
+
+def test_start_is_never_refused_and_updates_the_stop_record(tmp_path, plists, monkeypatch):
+    j = jobs(tmp_path)
+    fh = FakeHost()
+    assert sr.guarded_stop("LoRA", j, fh.deps()).action == "stopped"
+    monkeypatch.setenv("FACTORY_MODEL_RESTART", "off")
+    fh.conns, fh.local_round, fh.maint = 3, True, {"job": "m"}
+    res = sr.guarded_start("LoRA", j, fh.deps(now=NOW + 60), **plists)
+    assert res.action == "restarted"
+    assert fh.launchctl()[-1] == ["bootstrap", "gui/501", plists["plist"]]
+    recs = sr.load_state(j)["restarts"]
+    assert len(recs) == 1 and recs[0]["kind"] == "stop" and recs[0]["restore"] == "restarted"
+
+
+def test_stop_plus_start_count_as_one_restart_for_the_rate_limit(tmp_path, plists):
+    j = jobs(tmp_path)
+    fh = FakeHost()
+    assert sr.guarded_stop("x", j, fh.deps(now=NOW)).action == "stopped"
+    assert sr.guarded_start("x", j, fh.deps(now=NOW + 600), **plists).action == "restarted"
+    assert len(sr.load_state(j)["restarts"]) == 1
+    late = sr.guarded_stop("x", j, fh.deps(now=NOW + 2 * 3600))
+    assert late.action == "refused" and "rate-limited" in late.reason
+    assert sr.guarded_restart("x", j, fh.deps(now=NOW + 2 * 3600), **plists).action == "refused"
+    assert sr.guarded_stop("x", j, fh.deps(now=NOW + 3 * 3600 + 1)).action == "stopped"
+
+
+def test_failed_start_rolls_back_and_escalates(tmp_path, plists):
+    j = jobs(tmp_path)
+    fh = FakeHost(verify_ok=(False, True))
+    sr.guarded_stop("x", j, fh.deps())
+    res = sr.guarded_start("x", j, fh.deps(), verify_s=30, **plists)
+    assert res.action == "rolled-back" and Path(plists["plist"]).read_text() == "known-good\n"
+    assert [c[0] for c in fh.launchctl()] == ["bootout", "bootstrap", "bootout", "bootstrap"]
+    assert len(fh.escalations) == 1 and "model server restart failed" in fh.escalations[0]
+    fh2 = FakeHost(verify_ok=(False,))
+    (tmp_path / "b").mkdir()
+    res2 = sr.guarded_start("x", jobs(tmp_path / "b"), fh2.deps(), verify_s=30, **plists)
+    assert res2.action == "failed" and "needs the owner" in fh2.escalations[0]
+
+
 def test_tick_restarts_once_per_trigger_and_reports_it(tmp_path):
     j = jobs(tmp_path, [OOM, OOM])
     posts, calls = [], []
@@ -436,21 +517,33 @@ def test_no_feature_code_path_runs_launchctl_kill_or_rapid_mlx_outside_the_guard
                 f"{rel}:{fn} mentions {hits} outside the guarded restart"
 
 
-def test_launchctl_helper_is_reached_only_from_guarded_restart():
+def test_launchctl_helper_is_reached_only_from_the_guarded_functions():
     tree = ast.parse((REPO / "factory/model/server_restart.py").read_text())
     callers = {}
     for node in tree.body:
         if isinstance(node, ast.FunctionDef):
             names = {n.func.id for n in ast.walk(node) if isinstance(n, ast.Call) and isinstance(n.func, ast.Name)}
             callers[node.name] = names
-    assert {f for f, names in callers.items() if "_launchctl" in names} == {"_reload"}
-    assert {f for f, names in callers.items() if "_reload" in names} == {"guarded_restart"}
+
+    def who(name):
+        return {f for f, names in callers.items() if name in names}
+    assert who("_launchctl") == {"_bootout", "_bootstrap"}
+    assert who("_bootout") == {"_reload", "guarded_stop"}
+    assert who("_bootstrap") == {"_reload", "guarded_start"}
+    assert who("_reload") == {"guarded_restart", "_verify_or_roll_back"}
+    assert who("_verify_or_roll_back") == {"guarded_restart", "guarded_start"}
 
 
-def test_only_memory_pressure_imports_the_restart_module():
+def test_only_memory_pressure_and_the_lora_job_import_the_restart_module():
     users = []
     for path in (REPO / "factory").rglob("*.py"):
         text = path.read_text(encoding="utf-8", errors="ignore")
         if "server_restart" in text and path.name != "server_restart.py":
             users.append(str(path.relative_to(REPO)))
-    assert users == ["factory/memory_pressure.py"]
+    assert sorted(users) == ["factory/memory_pressure.py", "factory/tuning/job.py"]
+    job = (REPO / "factory/tuning/job.py").read_text()
+    used = set(re.findall(r"server_restart\.(\w+)\(", job))  # what the job calls there
+    assert used <= {"guarded_stop", "guarded_start", "Deps"}, used
+    # the job's own launchctl calls are for the candidate server only, never the :8000 label
+    hits = {fn for fn, text in _strings_by_function(REPO / "factory/tuning/job.py") if "launchctl" in _command_words(text)}
+    assert hits == {"_candidate_alive", "serve_candidate", "stop_candidate"}, hits

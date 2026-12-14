@@ -163,8 +163,49 @@ of the following are true:
    process or lock — and the clock is outside the 03:00–05:30 PT
    dreaming window). An enabled dreaming cron schedule
    (`external_names.DREAMING_CRON_NAME`) alone does not count as busy.
+4. `:8000` is serving the configured base and the trainer's `mlx_lm` can load it.
+5. **No other client is connected to `:8000`.** `lsof` cannot tell an idle keep-alive
+   connection from one mid-request, so any established connection from a process outside
+   this run's process tree counts as busy. Two clean samples, a few seconds apart, are
+   needed; the skip reason names the connected processes. If `lsof` or `ps` fails, the run
+   skips (fails closed). The skip starts with `factory is not idle`, so the run exits 2 (retry).
+6. **Enough free memory:** available memory (free + inactive + speculative + purgeable, from
+   `vm_stat`) is at least `min_free_mem_gb` (16 GB in `config/lora.yaml`). Below it, when
+   memory is the only shortfall and `:8000` serves the base being trained, the run may free
+   `:8000`, but only through `guarded_stop` / `guarded_start` in
+   `factory/model/server_restart.py` and under the same guards as the automatic restart
+   ([oom-guard.md](oom-guard.md#guarded-automatic-restart-of-the-8000-model-server)):
+   - `guarded_stop` (inside the collector / factory-job pause) refuses when restarts are off
+     (`FACTORY_MODEL_RESTART=off`), Hermes maintenance runs, the 3 h automatic-restart limit
+     is not over, a request is in flight on `:8000` or `:18000`, or a local-engine round
+     runs. Then the run skips cleanly with one line,
+     `could not free :8000 (<reason>); :8000 left running`, and `:8000` is not touched.
+   - After the stop, available memory is measured again; still below the floor, `:8000` is
+     restored and the run skips with the measured and required figures.
+   - Training runs, and `guarded_start` ALWAYS runs afterwards (`finally`), also when training
+     fails, raises, or the job gets SIGTERM or SIGINT. It is never refused, bootstraps the same
+     plist, verifies `/v1/models` plus a one-token chat on `:8000` and `:18000`, and rolls back
+     to the last-known-good plist and escalates on failure. The report states the stop and the
+     restore outcome (restarted, rolled-back or failed); a failed restore says `:8000` needs
+     the owner and the candidate is not evaluated.
+   - `:8000` is back before the candidate is served or anything is evaluated, so two models
+     are never hosted at once. A stop and its start count as one automatic restart.
+   Otherwise (the base is not what `:8000` serves) the run skips with the measured and required
+   numbers and `:8000` left running. `--eval-only` never stops `:8000`.
 
-Otherwise, the job logs a skip reason and exits 0 (no retry needed).
+Gates 5 and 6 are checked once, at start; a job or request that arrives later does not abort
+training. A Metal OOM during training (after every ladder rung) is recorded as a skipped run
+with its reason. Otherwise, the job logs a skip reason and exits 0 (no retry needed).
+
+**Recorded outcome.** Every weekly run, a skip included, appends to the day's
+`reports/lora-<date>.md` and writes `last_run` (`at`, `result` = skipped / trained /
+promoted, `reason`, `adapter_id`) into `lora-serving-state.json`. At start the run also
+writes the served base (`base_model_id`) and `active_adapter` (the served adapter id, or
+`null`) there. `python -m factory.tuning.job --write-state-only` writes just that state,
+without training. The dashboard's LoRA section shows the base model, the cron state,
+pairs since last training versus the gate, the last run's result and reason, and the
+latest eval. It makes no new network calls; when the state file is missing it says so
+and points at `--write-state-only`.
 
 **Ignore self, not factory work (factory-100).** On 27 Nov 2026 the weekly
 run trained `adapter-20261127-1` (7:49–8:01 AM PT), then reported `Candidate
@@ -477,6 +518,7 @@ No model id lives in the LoRA code. `factory/tuning/lora_config.py` reads:
 |---------|-------|---------|
 | base model | env `FACTORY_LORA_BASE_MODEL`, else `base_model` in `config/lora.yaml`, else `model` of the `rapid-mlx-local` endpoint in `config/model-endpoints.yaml` | the endpoint's model |
 | pair gate (`min_pairs`) | `min_pairs` in `config/lora.yaml` | 30 |
+| free-memory floor before training (`min_free_mem_gb`, available GB) | `min_free_mem_gb` in `config/lora.yaml` | 16 |
 | server aliases | `base_aliases` in `config/lora.yaml` | none |
 | LaunchAgent serving `:8000`, its base model argument, and the candidate's context window | `serve_launchagent_label`, `serve_model`, `serve_context_length` in `config/lora.yaml` | see the file |
 | Interpreter for `mlx_lm` (train / fuse / generate, architecture check) | `trainer_python` in `config/lora.yaml` (env `FACTORY_LORA_TRAINER_PYTHON`) | `~/.venvs/factory-lora/bin/python` |
