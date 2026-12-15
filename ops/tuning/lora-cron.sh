@@ -127,4 +127,14 @@ if [ "$DRY_RUN" = 0 ] && ! "$TRAINER_PY" -c "import mlx_lm" >/dev/null 2>&1; the
     exit 0
 fi
 
-exec "$GARVIS_VENV_PYTHON" -m factory.tuning.job "$@"
+# Not exec: the EXIT trap lifts the LORA PAUSE (factory/runner/lora_pause.py) if the job died
+# without releasing it (SIGKILL, segfault).  The job's own finally releases it on every other
+# path, and a pause held by a live process is never touched.  The job ends every weekly and
+# eval-only run with one check-in and a Result line in the LoRA report.
+_release_pause() {
+    "$GARVIS_VENV_PYTHON" -m factory.runner.lora_pause release-stale >&2 || true
+}
+trap _release_pause EXIT
+rc=0
+"$GARVIS_VENV_PYTHON" -m factory.tuning.job "$@" || rc=$?
+exit "$rc"

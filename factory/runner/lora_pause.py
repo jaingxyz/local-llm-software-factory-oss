@@ -136,6 +136,18 @@ class TrainingPause:
                 self._save(d)
         return done
 
+    def release_stale(self, requeue: Optional[Callable[[Dict[str, Any]], bool]] = None) -> bool:
+        """Release a pause still marked active whose owner is gone (a crashed or killed job).
+        A pause a live job holds is left alone. True when it released."""
+        d = self.load()
+        if not d.get("active") or self._live(d):
+            return False
+        if requeue is None:
+            from factory.runner import memory_degrade
+            requeue = memory_degrade.queue_round
+        self.release(requeue=requeue)
+        return True
+
     def defer_round(self, card: str, rnd: int, engine: str, reviewer: Optional[str] = None) -> bool:
         """factory-job.sh gate: True (and recorded as pending) while training holds the pause."""
         if self.held() is None:  # common case: no lock, nothing written
@@ -156,3 +168,24 @@ def describe(d: Dict[str, Any]) -> str:
     since = d.get("since")
     when = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(float(since))) if since else "?"
     return f"LoRA training in progress (pid {d.get('pid')}, since {when}, {d.get('adapter_id') or '-'})"
+
+
+def main(argv: Optional[List[str]] = None) -> int:
+    """``python -m factory.runner.lora_pause release-stale`` (ops/tuning/lora-cron.sh exit trap)."""
+    import sys
+
+    args = list(sys.argv[1:] if argv is None else argv)
+    if args != ["release-stale"]:
+        print("usage: python -m factory.runner.lora_pause release-stale", file=sys.stderr)
+        return 1
+    try:
+        released = TrainingPause().release_stale()
+    except OSError as e:
+        print(f"LORA PAUSE release check failed: {e}", file=sys.stderr)
+        return 1
+    print("LORA PAUSE released (owner gone)" if released else "LORA PAUSE not held by a dead job")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

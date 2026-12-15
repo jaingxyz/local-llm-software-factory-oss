@@ -196,6 +196,13 @@ def make_runner(pids="", ps="", crons="", cron_rc=0, calls=None):
     return run
 
 
+CHAT_CHECK_ANSWERS = {
+    "Say hi.": "Hi there!",
+    "Write a Python function add(a, b) that returns the sum of a and b.":
+        "```python\ndef add(a, b):\n    return a + b\n```",
+}
+
+
 class FakeClient:
     """OpenAI-compatible stub for one endpoint (no network).
 
@@ -225,6 +232,9 @@ class FakeClient:
     def chat(self, messages, model=None, **kw):
         prompt = messages[-1]["content"]
         self.log.append((self.endpoint.base_url, model, prompt))
+        if prompt in CHAT_CHECK_ANSWERS:  # post-promotion chat smoke check: a clean answer
+            return {"choices": [{"message": {"content": CHAT_CHECK_ANSWERS[prompt]},
+                                 "finish_reason": "stop"}]}
         if self.is_candidate and self.candidate_answers:
             if "# file:" in prompt:
                 text = "```python\n# file: test_card.py\ndef test_ok():\n    assert True\n```"

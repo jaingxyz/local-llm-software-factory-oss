@@ -19,8 +19,9 @@
 # standing on 26 Nov 2026 11:05 AM PT (factory-54; earlier L4 note 16 Nov
 # 2026 10:16-10:17 PM PST via factory-66).  Promotion still requires a
 # recorded eval that beats the base model by PROMOTION_MARGIN (0.05), and
-# auto-rollback on regression or a failed health check.  Set to 0 to go
-# back to the manual first-promote step.  Training gate is MIN_PAIRS (133).
+# auto-rollback on regression, a failed health check or a failed chat smoke
+# check.  Set to 0 for report only (evaluate and report, never promote).
+# Every run ends with one check-in.  Training gate is MIN_PAIRS (133).
 set -euo pipefail
 FACTORY_ROOT="${FACTORY_ROOT:-$HOME/code/local-llm-software-factory}"
 export FACTORY_ROOT

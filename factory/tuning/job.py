@@ -221,6 +221,10 @@ class TrainingReport:
     eval_error: str = ""
     # n_ok/n_total per arm, e.g. {"benchmark_adapter": "0/5"}.
     eval_counts: Dict[str, str] = field(default_factory=dict)
+    # What happened to serving (for the closing check-in): promoted | rolled_back |
+    # rollback_failed | promote_failed | report_only | candidate_ready | kept_base; "" = no eval.
+    outcome: str = ""
+    outcome_reason: str = ""
 
     def summary(self) -> str:
         if self.skipped:
@@ -2023,6 +2027,45 @@ def chat_reply(client: Any, model: str, prompt: str,
     return "", why
 
 
+# Post-promotion chat smoke check: fixed prompts and the on-topic pattern each reply must match.
+CHAT_CHECK_PROMPTS: Tuple[Tuple[str, str], ...] = (
+    ("Say hi.", r"\b(hi|hello|hey|greetings)\b"),
+    ("Write a Python function add(a, b) that returns the sum of a and b.", r"\bdef\s+add\b|\blambda\b"),
+)
+_LEAK_RE = re.compile(
+    r"</?think>|\A\s*(thinking process|let me think|okay,? (so )?the user|the user (is asking|wants|asked))",
+    re.I)
+
+
+def chat_check(endpoint: Any, model: str, client_factory: Optional[Callable[[Any], Any]] = None,
+               settings: Optional["lora_config.EvalSettings"] = None) -> str:
+    """Send CHAT_CHECK_PROMPTS to *endpoint*; "" when every reply passes, else why one failed.
+
+    A reply passes only with a real final answer, no leaked reasoning or think tags, a stop
+    finish (``finish_reason == "stop"``) and text that matches the prompt's topic.
+    """
+    s = settings or lora_config.eval_settings()
+    client = _eval_client(endpoint, client_factory, s)
+    for prompt, topic in CHAT_CHECK_PROMPTS:
+        try:
+            body = client.chat([{"role": "user", "content": prompt}],
+                               model=model, max_tokens=s.max_tokens, temperature=0.0)
+            choice = body["choices"][0]
+            content = str((choice.get("message") or {}).get("content") or "")
+            finish = choice.get("finish_reason")
+        except Exception as e:  # noqa: BLE001 -- network, HTTP, malformed body
+            return f"chat check {prompt!r}: no usable reply ({type(e).__name__})"
+        if _LEAK_RE.search(content):
+            return f"chat check {prompt!r}: reply leaks reasoning or think tags"
+        if not content.strip():
+            return f"chat check {prompt!r}: no final answer"
+        if finish != "stop":
+            return f"chat check {prompt!r}: reply did not end with a stop token (finish_reason={finish})"
+        if not re.search(topic, content, re.I):
+            return f"chat check {prompt!r}: reply is off topic"
+    return ""
+
+
 def _eval_client(endpoint: Any, client_factory: Optional[Callable[[Any], Any]],
                  settings: "lora_config.EvalSettings") -> Any:
     if client_factory is not None:
@@ -2272,7 +2315,11 @@ class LoRATrainingJob:
         port_probe: Optional[Callable[[], Optional[str]]] = None,
         server_stop: Optional[Callable[[str], Any]] = None,
         server_start: Optional[Callable[[str], Any]] = None,
+        chat_check: Optional[Callable[[Any, str], str]] = None,
     ) -> None:
+        # chat_check: (endpoint, model) -> "" or why; the post-promotion chat smoke check
+        # (default: module chat_check with this job's client_factory). Tests pass fakes.
+        self._chat_check = chat_check
         # mem_probe: available GB (None = unknown); port_probe: why :8000 is busy (None = idle).
         # Defaults are available_mem_gb / port_busy_reason; tests pass fakes.
         self._mem_probe = mem_probe
@@ -2653,7 +2700,16 @@ class LoRATrainingJob:
             decision.promoted = True
             decision.reason += "; first promotion under standing approval"
 
-        if decision.notify:
+        report.outcome, report.outcome_reason = "kept_base", decision.reason
+        if (decision.notify or decision.promoted) and gate.report_only():
+            # FACTORY_LORA_STANDING_APPROVAL=0: report only; the recorded win (and the fused
+            # copy) stay, so a manual promote-adapter.sh can still serve it.
+            report.outcome = "report_only"
+            report.outcome_reason = (f"{decision.reason}; not promoted: report only "
+                                     f"({gate.STANDING_APPROVAL_ENV} is off)")
+            report.details.append(f"Report only: {report.outcome_reason}")
+        elif decision.notify:
+            report.outcome = "candidate_ready"
             # First promotion: notify, don't promote
             report.details.append(
                 f"CANDIDATE READY (first promotion): {decision.reason}"
@@ -2667,13 +2723,21 @@ class LoRATrainingJob:
                 report.promoted_id = adapter_id
                 report.details.append(f"Promoted: {adapter_id}")
                 gate.mark_promoted(self._kb_root, adapter_id)
+                # Benchmark regression check, then the chat smoke check; either failing rolls
+                # back (rollback-adapter.sh) and marks the eval rolled_back (never re-promoted).
                 g = self._guard(health_only=False)
                 report.details.append(g.summary())
+                report.outcome, report.outcome_reason = "promoted", g.reason
                 if g.action in ("rolled_back", "rollback_failed"):
                     report.rolled_back = g.action == "rolled_back"
                     report.promoted = False
+                    report.outcome = g.action
+                    health = self.health_8000()
+                    report.details.append(f":{PORT} after rollback: {health}")
             else:
                 report.promoted = False
+                report.outcome = "promote_failed"
+                report.outcome_reason = "promote-adapter.sh failed; it restores the previous serving setup"
                 report.details.append("Promotion failed: server health check or script failed")
         elif decision.reason:
             report.details.append(f"Not promoted: {decision.reason}")
@@ -2813,12 +2877,24 @@ class LoRATrainingJob:
     def _guard(self, health_only: bool) -> Any:
         from factory.tuning import promotion_gate as gate
 
+        check = None
+        if not health_only:
+            check = self._chat_check or (lambda ep, model: chat_check(ep, model, self._client_factory))
         return gate.guard_serving(
             self._kb_root, health_only=health_only,
             benchmark_path=self._benchmark_path,
             client_factory=self._client_factory, sleep=self._sleep,
-            fused_root=self._fused_models_dir,
+            fused_root=self._fused_models_dir, chat_check=check,
         )
+
+    def health_8000(self, timeout_s: float = 60.0) -> str:
+        """Plain-language :8000 health for the closing check-in (``/v1/models``)."""
+        try:
+            model = wait_for_models(base_endpoint(), self._client_factory, timeout_s=timeout_s,
+                                    sleep=self._sleep)
+        except Exception as e:  # noqa: BLE001 -- a health probe never crashes the job
+            return f"not answering ({type(e).__name__})"
+        return f"healthy, serving {model}" if model else "not answering"
 
     def _write_handoff(self, report: "TrainingReport", decision: "PromotionDecision",
                        name: str = "qwen-lora-weekly") -> None:
@@ -3549,6 +3625,98 @@ def _record_base(job: "LoRATrainingJob", kb_root: Path) -> str:
         return f"serving base not recorded: {e}"
 
 
+CHECKIN_STATUS = "lora result"
+_OUTCOME_TEXT = {
+    "promoted": "promoted the adapter; :8000 now serves it",
+    "rolled_back": "promoted, then rolled back to the last good model",
+    "rollback_failed": "promoted, then the rollback FAILED; :8000 needs the owner",
+    "promote_failed": "promotion failed; kept the base model",
+    "report_only": "report only; kept the base model (no promotion)",
+    "candidate_ready": "kept the base model; the adapter won and waits for approval",
+    "kept_base": "kept the base model",
+}
+
+
+def post_checkin(summary: str, status: str = CHECKIN_STATUS) -> bool:
+    """One check-in through the deployed check-in script (same path as the other factory pings)."""
+    from factory.runner.hung_engine import _post_checkin
+
+    return _post_checkin(summary, status)
+
+
+def result_message(report: Optional[TrainingReport], health: str, mode: str = "weekly run",
+                   crash: str = "") -> str:
+    """The plain-language closing check-in: scores, what happened to serving, :8000 health."""
+    def f(v: Optional[float]) -> str:
+        return "n/a" if v is None else f"{v:.2f}"
+
+    head = f"LoRA {mode}"
+    if crash:
+        return f"{head} stopped with an error ({crash}). :8000 {health}."
+    if report is None:
+        return f"{head}: no result. :8000 {health}."
+    who = f" for {report.adapter_id}" if report.adapter_id else ""
+    if report.skipped:
+        return f"{head}{who}: skipped ({report.skipped_reason}). No serving change. :8000 {health}."
+    if report.eval_error:
+        scores = f"eval error ({report.eval_error})"
+    else:
+        scores = (f"benchmark base {f(report.benchmark_score_base)} vs adapter "
+                  f"{f(report.benchmark_score_adapter)}; held-out base {f(report.heldout_score_base)} "
+                  f"vs adapter {f(report.heldout_score_adapter)}")
+    outcome = _OUTCOME_TEXT.get(report.outcome, "kept the base model")
+    why = f" ({report.outcome_reason})" if report.outcome_reason else ""
+    return f"{head}{who}: {scores}. Result: {outcome}{why}. :8000 {health}."
+
+
+def _finish_run(job: Optional["LoRATrainingJob"], kb_root: Path, report: Optional[TrainingReport],
+                mode: str, crash: str = "") -> None:
+    """End every weekly / eval-only run: release a pause left by a dead owner, write the result
+    to the LoRA report file and send exactly one check-in. Never raises."""
+    try:
+        lora_pause.TrainingPause().release_stale()
+    except Exception as e:  # noqa: BLE001
+        logger.warning("could not check the LoRA pause: %s", e)
+    try:
+        health = job.health_8000() if job is not None else "health unknown"
+    except Exception as e:  # noqa: BLE001
+        health = f"health unknown ({type(e).__name__})"
+    msg = result_message(report, health, mode, crash)
+    print(msg)
+    try:
+        date = report.date if report is not None else datetime.now(LA_TZ).strftime("%Y-%m-%d")
+        path = kb_root / REPORTS_DIR / f"lora-{date}.md"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with open(path, "a", encoding="utf-8") as fh:
+            fh.write(f"## Result\n\n{msg}\n\n")
+    except OSError as e:
+        logger.warning("could not write the LoRA result: %s", e)
+    try:
+        if not post_checkin(msg):
+            logger.warning("LoRA check-in was not delivered")
+    except Exception as e:  # noqa: BLE001
+        logger.warning("LoRA check-in failed: %s", e)
+
+
+def _run_and_finish(kb_root: Path, mode: str, body: Callable[["LoRATrainingJob"], TrainingReport],
+                    ) -> Tuple[Optional[TrainingReport], bool]:
+    """Run *body* with SIGTERM raising SystemExit (so every ``finally`` -- the pause release
+    included -- runs), then ``_finish_run`` on every path. Returns (report, crashed)."""
+    job: Optional[LoRATrainingJob] = None
+    report: Optional[TrainingReport] = None
+    crash = ""
+    try:
+        with _signals_raise():
+            job = LoRATrainingJob(runner=_default_subprocess_runner)
+            report = body(job)
+    except BaseException as e:  # noqa: BLE001 -- report the crash, then exit non-zero
+        crash = f"{type(e).__name__}: {e}"[:300]
+        logger.error("LoRA %s crashed: %s", mode, crash)
+    finally:
+        _finish_run(job, kb_root, report, mode, crash)
+    return report, bool(crash)
+
+
 def main(argv: Optional[List[str]] = None) -> int:
     """CLI used by ops/tuning/lora-cron.sh.
 
@@ -3707,10 +3875,16 @@ def main(argv: Optional[List[str]] = None) -> int:
         if len(args) != 2:
             print("usage: python -m factory.tuning.job --eval-only <adapter-id>", file=sys.stderr)
             return 1
-        report = LoRATrainingJob(runner=_default_subprocess_runner).eval_only(args[1])
-        print(report.summary())
-        for d in report.details:
-            print(f"- {d}")
+        def eval_body(j: "LoRATrainingJob") -> TrainingReport:
+            rep = j.eval_only(args[1])
+            print(rep.summary())
+            for d in rep.details:
+                print(f"- {d}")
+            return rep
+
+        report, crashed = _run_and_finish(kb_root, "eval-only run", eval_body)
+        if crashed or report is None:
+            return 1
         if report.eval_error:
             return 1
         if not report.skipped:
@@ -3727,13 +3901,18 @@ def main(argv: Optional[List[str]] = None) -> int:
             print(f"Error: {e}", file=sys.stderr)
             return 1
         return 0
-    job = LoRATrainingJob(runner=_default_subprocess_runner)
-    print(_record_base(job, kb_root))  # keep lora-serving-state.json's base_model_id current
-    # Before anything else: a promoted adapter that fails health is rolled back.
-    g = job._guard(health_only=True)
-    print(g.summary())
-    report = job.run()
-    print(report.summary())
+    def weekly_body(j: "LoRATrainingJob") -> TrainingReport:
+        print(_record_base(j, kb_root))  # keep lora-serving-state.json's base_model_id current
+        # Before anything else: a promoted adapter that fails health is rolled back.
+        g = j._guard(health_only=True)
+        print(g.summary())
+        rep = j.run()
+        print(rep.summary())
+        return rep
+
+    report, crashed = _run_and_finish(kb_root, "weekly run", weekly_body)
+    if crashed or report is None:
+        return 1
     if report.eval_error:
         return 1
     if not report.skipped:

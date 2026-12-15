@@ -461,8 +461,11 @@ the promotion margin (0.05) and with auto-rollback on regression or a failed
 health check. With `FACTORY_LORA_STANDING_APPROVAL=1` (set by
 `lora-cron-wrapper.sh`; takes effect once the wrapper is re-copied to
 `~/.hermes/scripts/`) a first promotion that passes the checks above is
-promoted instead of stopping at "candidate ready". Set it to `0` to restore
-the manual step. Training still waits for `min_pairs` (30 in `config/lora.yaml`) new pairs.
+promoted instead of stopping at "candidate ready". Set it to `0` (or `off`)
+for report only: the eval is recorded and reported, nothing is promoted (not
+even a later promotion), and the winning fused copy is kept so a manual
+`promote-adapter.sh` can still serve it. Unset keeps the manual first-promote
+step. Training still waits for `min_pairs` (30 in `config/lora.yaml`) new pairs.
 
 ### 6. Recorded eval gate (factory-66)
 
@@ -500,14 +503,34 @@ the base model) if any of these hold:
 - :8000 `/v1/models` does not answer (health check);
 - the adapter has no passing eval record;
 - (full mode) the live benchmark on :8000 is below the recorded baseline, or
-  can't be scored (fails closed).
+  can't be scored (fails closed);
+- (after a promotion by the job) the chat smoke check fails: a few fixed
+  prompts ("Say hi.", a short Python function) each need a real final
+  answer, no leaked reasoning or think tags, `finish_reason: stop`, and an
+  on-topic reply (`chat_check` in `factory/tuning/job.py`).
 
 It runs in full mode right after each promotion, and health-only at the
-start of every weekly run. A rollback is appended to `rollbacks` in
+start of every weekly run. After a rollback the job checks `:8000` health
+and notes it in the report. A rollback is appended to `rollbacks` in
 `lora-promotion-state.json`, marks the eval record `rolled_back` (so the
 adapter is never re-promoted), and writes
 `$HERMES_HOME/handoffs/reports/<stamp>-l4-auto-rollback.md`. Exit codes:
 0 ok or nothing to guard, 3 rolled back, 1 rollback failed.
+
+### 8. Closing check-in
+
+Every weekly run and every `--eval-only` run (skips and crashes included)
+ends with exactly one check-in through the deployed check-in script, in plain
+language: base vs adapter benchmark and held-out scores, the result
+(promoted, kept the base model, report only, rolled back, rollback failed)
+and `:8000` health. The same line is appended under `## Result` in
+`$KB_MEMORY_ROOT/reports/lora-<date>.md`. No outside watcher is needed.
+
+The LORA PAUSE (`factory/runner/lora_pause.py`) is always lifted: the job
+releases it in a `finally`, SIGTERM is turned into a normal exit so that
+`finally` runs, and `lora-cron.sh` has an EXIT trap that runs
+`python -m factory.runner.lora_pause release-stale` (releases a pause whose
+owner process is gone; a live owner's pause is never touched).
 
 ## Approving Promotion
 

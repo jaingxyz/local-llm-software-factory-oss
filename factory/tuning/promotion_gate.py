@@ -60,6 +60,13 @@ def standing_approval() -> bool:
     return os.environ.get(STANDING_APPROVAL_ENV, "").strip().lower() in _TRUE
 
 
+def report_only() -> bool:
+    """True when the standing approval is explicitly off (e.g. ``=0``): evaluate and report,
+    never promote (not even a later promotion). Unset keeps the manual first-promote step."""
+    raw = (os.environ.get(STANDING_APPROVAL_ENV) or "").strip().lower()
+    return raw != "" and raw not in _TRUE
+
+
 # ---------------------------------------------------------------------------
 # Recorded evals
 # ---------------------------------------------------------------------------
@@ -316,8 +323,12 @@ def guard_serving(
     health_timeout_s: float = HEALTH_TIMEOUT_S,
     sleep: Callable[[float], None] = time.sleep,
     fused_root: Optional[Path] = None,
+    chat_check: Optional[Callable[[Any, str], str]] = None,
 ) -> GuardResult:
-    """Auto-rollback if :8000 serves an adapter that is unhealthy or regressed."""
+    """Auto-rollback if :8000 serves an adapter that is unhealthy or regressed.
+
+    *chat_check* (endpoint, model) -> "" or why, runs after the benchmark check when not
+    *health_only*: a failed chat smoke check rolls back like a regression."""
     from factory.tuning.job import (
         CandidateServeError, base_endpoint, run_benchmark, wait_for_models,
     )
@@ -352,12 +363,16 @@ def guard_serving(
                     f"eval regression: live benchmark {res.benchmark_live:.4f} "
                     f"< baseline {float(res.benchmark_baseline):.4f}"
                 )
+            elif chat_check is not None:
+                why = chat_check(ep, model)
+                if why:
+                    reason = f"chat check failed: {why}"
 
     if not reason:
         res.action = "ok"
         res.reason = "healthy" if health_only else (
             f"healthy; live benchmark {res.benchmark_live:.4f} >= baseline "
-            f"{float(res.benchmark_baseline):.4f}"
+            f"{float(res.benchmark_baseline):.4f}" + ("; chat check passed" if chat_check else "")
         )
         return res
 
