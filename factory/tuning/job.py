@@ -606,95 +606,26 @@ def _get_active_cron_names_real(
 
 # ---------------------------------------------------------------------------
 # Host gates checked once before training starts: :8000 clients, free memory.
-# Read-only (lsof, ps, vm_stat). Freeing :8000 for memory goes only through the guarded
+# Read-only (GET /v1/status, lsof, ps, vm_stat). Freeing :8000 for memory goes only through the guarded
 # stop/start in factory/model/server_restart.py (LoRATrainingJob._train_freeing_8000).
 # ---------------------------------------------------------------------------
 
-INFLIGHT_SAMPLES = 2
-INFLIGHT_SAMPLE_GAP_S = 3.0
-
-
-def parse_lsof_clients(text: str, port: int) -> List[Tuple[int, str]]:
-    """``lsof -nP -iTCP:<port> -sTCP:ESTABLISHED -Fpcn`` -> [(pid, command)] of the clients:
-    processes whose connection's remote end is *port*. The server's own accepted sockets
-    (local end *port*) are not clients."""
-    out: List[Tuple[int, str]] = []
-    pid: Optional[int] = None
-    cmd = ""
-    for line in (text or "").splitlines():
-        if not line:
-            continue
-        tag, val = line[0], line[1:].strip()
-        if tag == "p":
-            pid, cmd = (int(val) if val.isdigit() else None), ""
-        elif tag == "c":
-            cmd = val
-        elif tag == "n" and pid is not None and "->" in val:
-            if val.split("->", 1)[1].rsplit(":", 1)[-1] == str(port) and (pid, cmd) not in out:
-                out.append((pid, cmd))
-    return out
-
-
-def own_process_tree(root_pid: int, ps_text: str) -> Set[int]:
-    """*root_pid* and all its descendants, from ``ps -axo pid=,ppid=`` text."""
-    children: Dict[int, List[int]] = {}
-    for line in (ps_text or "").splitlines():
-        parts = line.split()
-        if len(parts) == 2 and parts[0].isdigit() and parts[1].isdigit():
-            children.setdefault(int(parts[1]), []).append(int(parts[0]))
-    tree, todo = {root_pid}, [root_pid]
-    while todo:
-        for c in children.get(todo.pop(), []):
-            if c not in tree:
-                tree.add(c)
-                todo.append(c)
-    return tree
-
-
-def port_clients(port: int, self_pid: int,
-                 runner: Optional[Callable[[List[str]], Any]] = None) -> Optional[List[Tuple[int, str]]]:
-    """One sample: established clients of *port* outside this run's process tree (None = unknown)."""
-    run = runner or _default_subprocess_runner
-    try:
-        res = run(["lsof", "-nP", f"-iTCP:{int(port)}", "-sTCP:ESTABLISHED", "-Fpcn"])
-    except Exception:  # noqa: BLE001 -- lsof missing: cannot tell, fail closed
-        return None
-    rc = getattr(res, "returncode", 1)
-    out = str(getattr(res, "stdout", "") or "")
-    if rc != 0:
-        # lsof exits 1 with no output when nothing matched; anything else is a failed probe.
-        quiet = not out.strip() and not str(getattr(res, "stderr", "") or "").strip()
-        return [] if rc == 1 and quiet else None
-    clients = parse_lsof_clients(out, port)
-    if not clients:
-        return []
-    try:
-        ps = run(["ps", "-axo", "pid=,ppid="])
-    except Exception:  # noqa: BLE001
-        return None
-    if getattr(ps, "returncode", 1) != 0:
-        return None
-    own = own_process_tree(self_pid, str(getattr(ps, "stdout", "") or ""))
-    return [c for c in clients if c[0] not in own]
-
-
 def port_busy_reason(port: int, self_pid: int, runner: Optional[Callable[[List[str]], Any]] = None,
-                     samples: int = INFLIGHT_SAMPLES, gap_s: float = INFLIGHT_SAMPLE_GAP_S,
-                     sleep: Callable[[float], None] = time.sleep) -> Optional[str]:
-    """Why *port* counts as busy, else None. Any established client connection from outside this
-    run's process tree counts (lsof cannot tell an idle keep-alive from a request in flight); idle
-    needs *samples* clean samples in a row. Starts with "factory is not idle" (retry later)."""
-    for i in range(max(1, samples)):
-        if i:
-            sleep(gap_s)
-        clients = port_clients(port, self_pid, runner)
-        if clients is None:
-            return f"factory is not idle: cannot list :{port} connections (lsof/ps failed), so not training"
-        if clients:
-            who = ", ".join(f"{c or '?'} (pid {p})" for p, c in clients[:5])
-            more = f" and {len(clients) - 5} more" if len(clients) > 5 else ""
-            return f"factory is not idle: :{port} has established client connection(s) from {who}{more}"
-    return None
+                     samples: Optional[int] = None, gap_s: Optional[float] = None,
+                     sleep: Callable[[float], None] = time.sleep,
+                     http: Optional[Callable[..., tuple]] = None) -> Optional[str]:
+    """Why the model server on *port* is doing work right now, else None. Delegates to the one
+    shared idle probe, ``server_restart.busy_reason`` (the server's in-flight signal first;
+    without it, client sockets outside this run's process tree and its ancestors), two samples
+    by default. Starts with "factory is not idle" (retry later, exit code 2)."""
+    from factory.model import server_restart
+    kw: Dict[str, Any] = {"port": port}
+    if samples is not None:
+        kw["samples"] = samples
+    if gap_s is not None:
+        kw["gap_s"] = gap_s
+    why = server_restart.busy_reason(self_pid, runner or _default_subprocess_runner, http, sleep, **kw)
+    return f"factory is not idle: {why}" if why else None
 
 
 def available_mem_gb(runner: Optional[Callable[[List[str]], Any]] = None) -> Optional[float]:

@@ -265,9 +265,18 @@ def test_critical_never_loops_local_rounds_and_recovery_reenables_them(tmp_path,
 # --- guarded restart ---------------------------------------------------------------------------
 
 class FakeHost:
+    """conns: requests the server's /v1/status reports running (0 = idle); None = no status
+    signal and lsof fails (unknown). lsof/ps go to self.probes, launchctl to self.calls.
+    status: a full /v1/status body (or None for no signal) overrides conns; lsof/ps answer
+    from self.lsof (port -> -Fpcn text) and self.ps."""
+
     def __init__(self, conns=0, verify_ok=(True,), local_round=False, maintenance=None):
         self.calls = []
+        self.probes = []
         self.conns = conns
+        self.status = "from-conns"
+        self.lsof = {}
+        self.ps = ""
         self.verify_ok = list(verify_ok)
         self.local_round = local_round
         self.maint = maintenance
@@ -277,6 +286,15 @@ class FakeHost:
         self.stuck_open = False  # bootout does not close :8000
 
     def run(self, argv, **kw):
+        if argv[0] == "lsof":
+            self.probes.append(list(argv))
+            if self.status == "from-conns" and self.conns is None:
+                return subprocess.CompletedProcess(argv, 2, "", "lsof: failed")
+            out = self.lsof.get(int(argv[2].split(":")[1]), "")
+            return subprocess.CompletedProcess(argv, 0 if out else 1, out, "")
+        if argv[0] == "ps":
+            self.probes.append(list(argv))
+            return subprocess.CompletedProcess(argv, 0, self.ps, "")
         self.calls.append(list(argv))
         if argv[:2] == ["launchctl", "bootout"] and not self.stuck_open:
             self.listening = False
@@ -284,7 +302,14 @@ class FakeHost:
             self.listening = True
         return subprocess.CompletedProcess(argv, 0, "", "")
 
-    def http(self, url, body=None):
+    def http(self, url, body=None, timeout=30):
+        if url.endswith("/v1/status"):
+            status = self.status
+            if status == "from-conns":
+                status = None if self.conns is None else {
+                    "status": "processing" if self.conns else "idle", "num_running": self.conns,
+                    "num_waiting": 0}
+            return (200, json.dumps(status)) if status is not None else (0, "")
         # verify_ok[i]: whether the server answers after the (i+1)-th bootstrap
         n = sum(c[:2] == ["launchctl", "bootstrap"] for c in self.calls)
         ok = self.verify_ok[min(max(n - 1, 0), len(self.verify_ok) - 1)]
@@ -296,7 +321,7 @@ class FakeHost:
         self.t += s
 
     def deps(self, now=NOW):
-        return sr.Deps(run=self.run, http=self.http, connections=lambda port: self.conns,
+        return sr.Deps(run=self.run, http=self.http,
                        local_round=lambda: self.local_round, maintenance=lambda: self.maint,
                        wired_mb=lambda: 40 * GB, escalate=self.escalations.append, sleep=self.sleep,
                        clock=lambda: self.t, now=lambda: now, uid=501,
@@ -424,6 +449,44 @@ def test_stop_is_refused_by_every_guard_and_touches_nothing(tmp_path, monkeypatc
     assert res.action == "refused" and res.reason and fh.calls == []
 
 
+GATEWAY = 43360  # the launcher holding an idle keep-alive to :8000
+
+
+def _gateway_socket(fh, parent_of_self=True):
+    fh.lsof = {sr.SERVER_PORT: f"p{GATEWAY}\ncpython3.14\nn127.0.0.1:50100->127.0.0.1:8000\n"}
+    me = os.getpid()
+    fh.ps = f"{me} {GATEWAY if parent_of_self else 1}\n{GATEWAY} 1\n"
+
+
+def test_stop_proceeds_when_the_signal_is_idle_despite_the_gateway_keep_alive(tmp_path):
+    fh = FakeHost()
+    _gateway_socket(fh)
+    res = sr.guarded_stop("x", jobs(tmp_path), fh.deps())
+    assert res.action == "stopped"
+    assert fh.probes == []  # the in-flight signal answered: sockets are not looked at
+    assert fh.t >= sr.INFLIGHT_SAMPLE_GAP_S  # two samples, the gap on the injected clock
+
+
+def test_stop_without_signal_ignores_the_launching_ancestors_socket(tmp_path):
+    fh = FakeHost()
+    fh.status = None
+    _gateway_socket(fh)
+    assert sr.guarded_stop("x", jobs(tmp_path), fh.deps()).action == "stopped"
+    fh2 = FakeHost()
+    fh2.status = None
+    _gateway_socket(fh2, parent_of_self=False)  # same socket, but not our launcher
+    (tmp_path / "b").mkdir()
+    res = sr.guarded_stop("x", jobs(tmp_path / "b"), fh2.deps())
+    assert res.action == "refused" and "python3.14 (pid 43360)" in res.reason and fh2.calls == []
+
+
+def test_stop_refused_when_a_request_is_waiting(tmp_path):
+    fh = FakeHost()
+    fh.status = {"status": "idle", "num_running": 0, "num_waiting": 1}
+    res = sr.guarded_stop("x", jobs(tmp_path), fh.deps())
+    assert res.action == "refused" and "1 waiting" in res.reason and fh.calls == []
+
+
 def test_start_is_never_refused_and_updates_the_stop_record(tmp_path, plists, monkeypatch):
     j = jobs(tmp_path)
     fh = FakeHost()
@@ -543,7 +606,8 @@ def test_only_memory_pressure_and_the_lora_job_import_the_restart_module():
     assert sorted(users) == ["factory/memory_pressure.py", "factory/tuning/job.py"]
     job = (REPO / "factory/tuning/job.py").read_text()
     used = set(re.findall(r"server_restart\.(\w+)\(", job))  # what the job calls there
-    assert used <= {"guarded_stop", "guarded_start", "Deps"}, used
+    # busy_reason is the shared read-only idle probe; it never stops or starts anything
+    assert used <= {"guarded_stop", "guarded_start", "Deps", "busy_reason"}, used
     # the job's own launchctl calls are for the candidate server only, never the :8000 label
     hits = {fn for fn, text in _strings_by_function(REPO / "factory/tuning/job.py") if "launchctl" in _command_words(text)}
     assert hits == {"_candidate_alive", "serve_candidate", "stop_candidate"}, hits

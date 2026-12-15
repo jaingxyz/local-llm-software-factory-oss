@@ -856,9 +856,15 @@ last restart. It refuses unless every guard passes:
 - not disabled (`FACTORY_MODEL_RESTART=off`) and no Hermes maintenance lock held;
 - rate limit: at most one automatic restart per 3 hours, recorded in
   `<jobs>/model-server-restart.json` before anything is touched;
-- idle: no established TCP connection on :8000 or :18000 (no in-flight request, including a Hermes
-  gateway session), `lsof` readable, and no factory round running on a local engine. Otherwise the
-  next tick re-checks; a request is never interrupted.
+- idle: the model server is doing no work, and no factory round is running on a local engine.
+  Idle means no request in flight, not no open socket. One shared probe (`busy_reason` in
+  `factory/model/server_restart.py`, also the LoRA start gate) decides it: first the server's own
+  signal, `GET :8000/v1/status` (busy when `num_running + num_waiting > 0` or `status` is not
+  idle; when it answers, sockets are not looked at, and work on the :18000 proxy shows up there).
+  Without that signal, established client sockets on :8000 and :18000 count, except those of this
+  process, its descendants and its ancestors (the gateway or shell that launched it holds an idle
+  keep-alive). Unknown (no signal and `lsof`/`ps` unreadable) counts as busy. Two clean samples
+  3 s apart are needed. Otherwise the next tick re-checks; a request is never interrupted.
 
 Method: `launchctl bootout gui/<uid>/<label>` then `launchctl bootstrap gui/<uid> <plist>` of the
 existing plist (label `FACTORY_MODEL_SERVER_LABEL`, plist `FACTORY_MODEL_SERVER_PLIST`). The plist is
@@ -873,7 +879,7 @@ deletes config or models.
 **Freeing :8000 for LoRA training.** When the weekly LoRA job finds too little available memory and
 `:8000` serves the base it trains, it may free `:8000` only through `guarded_stop` and bring it back
 only through `guarded_start` ([qwen-lora-tuning.md](qwen-lora-tuning.md)). `guarded_stop` runs the
-same guards as above (off switch, maintenance lock, the 3 h limit, idle :8000 / :18000, no local
+same guards as above (off switch, maintenance lock, the 3 h limit, the shared idle probe, no local
 round), records the attempt first (kind `stop`), boots out only the :8000 label (never :18000, never
 edits the plist) and confirms the port closed. A busy server or the 3 h limit makes the LoRA run skip
 cleanly with `:8000` left running. `guarded_start` is never refused (restoring must always be

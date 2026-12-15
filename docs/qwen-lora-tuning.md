@@ -164,11 +164,17 @@ of the following are true:
    dreaming window). An enabled dreaming cron schedule
    (`external_names.DREAMING_CRON_NAME`) alone does not count as busy.
 4. `:8000` is serving the configured base and the trainer's `mlx_lm` can load it.
-5. **No other client is connected to `:8000`.** `lsof` cannot tell an idle keep-alive
-   connection from one mid-request, so any established connection from a process outside
-   this run's process tree counts as busy. Two clean samples, a few seconds apart, are
-   needed; the skip reason names the connected processes. If `lsof` or `ps` fails, the run
-   skips (fails closed). The skip starts with `factory is not idle`, so the run exits 2 (retry).
+5. **The model server is doing no work** (no request in flight; an open idle socket does not
+   count). The check is the one shared idle probe, `server_restart.busy_reason`, also used by
+   `guarded_stop`. It first asks the server: `GET :8000/v1/status` busy when `num_running +
+   num_waiting > 0` or `status` is not idle; when that answers, sockets are not looked at (the
+   gateway that launched the job may keep an idle keep-alive to `:8000`). Without that signal
+   (a different server), established client sockets on `:8000` and `:18000` count, except those
+   of this run, its descendants and its ancestors (the gateway or shell that launched it).
+   Two clean samples, 3 s apart, are needed; the skip reason says how many requests are running
+   or waiting, or names the connected processes. If neither the signal nor `lsof`/`ps` can be
+   read, the run skips (fails closed). The skip starts with `factory is not idle`, so the run
+   exits 2 (retry).
 6. **Enough free memory:** available memory (free + inactive + speculative + purgeable, from
    `vm_stat`) is at least `min_free_mem_gb` (16 GB in `config/lora.yaml`). Below it, when
    memory is the only shortfall and `:8000` serves the base being trained, the run may free

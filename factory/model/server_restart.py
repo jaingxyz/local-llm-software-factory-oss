@@ -10,9 +10,14 @@ brings it back with ``guarded_start``. A restart and a stop refuse unless every 
 * no Hermes maintenance lock is held (factory/maintenance/lock.py);
 * at most one automatic restart per ``min_gap_s`` (default 3 h), recorded in the state file
   ``<jobs>/model-server-restart.json`` (the attempt is recorded before anything is touched);
-* idle: no established TCP connection on :8000 or :18000 (no in-flight model request, which also
-  covers a Hermes gateway session talking to the model), and no factory round running on a local
-  engine. A busy server is never interrupted: the next tick re-checks.
+* idle: the model server is doing no work right now (``busy_reason``, the ONE idle probe; the LoRA
+  job's start gate uses it too), and no factory round is running on a local engine. Idle means no
+  request in flight, not no open socket: the server's own signal (``GET /v1/status``: num_running
+  + num_waiting == 0 and status idle) is used when it answers, and then sockets are not looked at
+  (work on the :18000 proxy shows up on :8000). Without that signal, established client sockets on
+  :8000 and :18000 count, except those of this process, its descendants and its ancestors (the
+  gateway or shell that launched it keeps an idle keep-alive). Unknown counts as busy. Idle needs
+  two clean samples 3 s apart. A busy server is never interrupted: the next tick re-checks.
 
 Method: ``launchctl bootout`` and ``bootstrap`` of the existing LaunchAgent plist (``kickstart``
 alone would reuse the old job). The plist is never edited on this path. Verify: within
@@ -43,9 +48,11 @@ import time
 import urllib.error
 import urllib.request
 from dataclasses import dataclass, field
-from typing import Any, Callable, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional, Set, Tuple
 
 STATE_FILE = "model-server-restart.json"
+INFLIGHT_SAMPLES = 2
+INFLIGHT_SAMPLE_GAP_S = 3.0
 DEFAULT_LABEL = "com.example.rapidmlx-inkling"
 DEFAULT_ROLLBACK = "~/factory-backups/20261205-153058-rapidmlx-headroom/new.plist"
 SERVER_PORT = 8000
@@ -70,17 +77,149 @@ def rollback_plist() -> str:
 
 # --- probes (read-only) -------------------------------------------------------------------------
 
-def established_connections(port: int, runner: Runner = subprocess.run) -> Optional[int]:
-    """Established TCP connections on *port* (None when lsof is unavailable: treated as busy)."""
+def _run_cmd(cmd: List[str]) -> Any:
+    return subprocess.run(cmd, capture_output=True, text=True, timeout=10, check=False)
+
+
+def inflight_signal(http: Optional[Callable[..., tuple]] = None, port: int = SERVER_PORT) -> Optional[str]:
+    """The server's own in-flight signal: '' when it reports idle, a busy reason when it reports
+    running or waiting requests, None when the signal is missing, unparsable or the call failed."""
+    code, text = (http or _http)(f"http://127.0.0.1:{port}/v1/status", timeout=5)
+    if code != 200:
+        return None
     try:
-        cp = runner(["lsof", "-nP", f"-iTCP:{port}", "-sTCP:ESTABLISHED"],
-                    capture_output=True, text=True, timeout=10)
-    except (OSError, subprocess.SubprocessError):
+        data = json.loads(text)
+        running, waiting = data["num_running"], data["num_waiting"]
+    except (ValueError, TypeError, KeyError):
         return None
-    if cp.returncode not in (0, 1):  # lsof exits 1 when nothing matches
+    if not all(isinstance(v, int) and not isinstance(v, bool) and v >= 0 for v in (running, waiting)):
         return None
-    lines = [ln for ln in (cp.stdout or "").splitlines()[1:] if ln.strip()]
-    return len(lines)
+    status = data.get("status")
+    if running + waiting > 0:
+        return f":{port} reports {running} request(s) running and {waiting} waiting"
+    if isinstance(status, str) and status.strip().lower() != "idle":
+        return f":{port} reports status {status.strip()[:40]!r}"
+    return ""
+
+
+def parse_lsof_clients(text: str, port: int) -> List[Tuple[int, str]]:
+    """``lsof -nP -iTCP:<port> -sTCP:ESTABLISHED -Fpcn`` -> [(pid, command)] of the clients:
+    processes whose connection's remote end is *port*. The server's own accepted sockets
+    (local end *port*) are not clients."""
+    out: List[Tuple[int, str]] = []
+    pid: Optional[int] = None
+    cmd = ""
+    for line in (text or "").splitlines():
+        if not line:
+            continue
+        tag, val = line[0], line[1:].strip()
+        if tag == "p":
+            pid, cmd = (int(val) if val.isdigit() else None), ""
+        elif tag == "c":
+            cmd = val
+        elif tag == "n" and pid is not None and "->" in val:
+            if val.split("->", 1)[1].rsplit(":", 1)[-1] == str(port) and (pid, cmd) not in out:
+                out.append((pid, cmd))
+    return out
+
+
+def _parents(ps_text: str) -> Dict[int, int]:
+    parent: Dict[int, int] = {}
+    for line in (ps_text or "").splitlines():
+        parts = line.split()
+        if len(parts) == 2 and parts[0].isdigit() and parts[1].isdigit():
+            parent[int(parts[0])] = int(parts[1])
+    return parent
+
+
+def own_process_tree(root_pid: int, ps_text: str) -> Set[int]:
+    """*root_pid* and all its descendants, from ``ps -axo pid=,ppid=`` text."""
+    children: Dict[int, List[int]] = {}
+    for pid, ppid in _parents(ps_text).items():
+        children.setdefault(ppid, []).append(pid)
+    tree, todo = {root_pid}, [root_pid]
+    while todo:
+        for c in children.get(todo.pop(), []):
+            if c not in tree:
+                tree.add(c)
+                todo.append(c)
+    return tree
+
+
+def ancestors(pid: int, ps_text: str) -> Set[int]:
+    """Every ancestor of *pid* (the shell or gateway that launched it, and theirs)."""
+    parent, out = _parents(ps_text), set()
+    p = parent.get(pid, 0)
+    while p > 0 and p not in out:
+        out.add(p)
+        p = parent.get(p, 0)
+    return out
+
+
+def port_clients(port: int, self_pid: int, run: Callable[[List[str]], Any] = _run_cmd,
+                 ) -> Optional[List[Tuple[int, str]]]:
+    """One socket sample: established clients of *port* other than *self_pid*, its descendants
+    and its ancestors (None = unknown: lsof or ps failed)."""
+    try:
+        res = run(["lsof", "-nP", f"-iTCP:{int(port)}", "-sTCP:ESTABLISHED", "-Fpcn"])
+    except Exception:  # noqa: BLE001 -- lsof missing: cannot tell, fail closed
+        return None
+    rc = getattr(res, "returncode", 1)
+    out = str(getattr(res, "stdout", "") or "")
+    if rc != 0:
+        # lsof exits 1 with no output when nothing matched; anything else is a failed probe.
+        quiet = not out.strip() and not str(getattr(res, "stderr", "") or "").strip()
+        return [] if rc == 1 and quiet else None
+    clients = parse_lsof_clients(out, port)
+    if not clients:
+        return []
+    try:
+        ps = run(["ps", "-axo", "pid=,ppid="])
+    except Exception:  # noqa: BLE001
+        return None
+    if getattr(ps, "returncode", 1) != 0:
+        return None
+    ps_text = str(getattr(ps, "stdout", "") or "")
+    mine = own_process_tree(self_pid, ps_text) | ancestors(self_pid, ps_text)
+    return [c for c in clients if c[0] not in mine]
+
+
+def _sample(port: int, self_pid: int, run: Callable[[List[str]], Any], http: Callable[..., tuple]) -> str:
+    """One idle sample: the in-flight signal when the server gives one, else sockets."""
+    signal = inflight_signal(http, port)
+    if signal is not None:
+        return signal
+    for p in (port, PROXY_PORT):
+        clients = port_clients(p, self_pid, run)
+        if clients is None:
+            return f"cannot tell whether :{p} is idle (no in-flight signal, lsof/ps failed)"
+        if clients:
+            who = ", ".join(f"{c or '?'} (pid {pid})" for pid, c in clients[:5])
+            more = f" and {len(clients) - 5} more" if len(clients) > 5 else ""
+            return f":{p} has established client connection(s) from {who}{more}"
+    return ""
+
+
+def busy_reason(self_pid: Optional[int] = None, run: Callable[[List[str]], Any] = _run_cmd,
+                http: Optional[Callable[..., tuple]] = None, sleep: Callable[[float], None] = time.sleep,
+                samples: int = INFLIGHT_SAMPLES, gap_s: float = INFLIGHT_SAMPLE_GAP_S,
+                port: int = SERVER_PORT) -> str:
+    """THE idle probe: why the model server is doing work right now ('' when idle).
+
+    Preferred: the server's own in-flight signal (``GET /v1/status``: busy when num_running +
+    num_waiting > 0 or status is not idle); then sockets are not looked at, and in-flight work
+    on the :18000 proxy shows up there too. Fallback when the signal is missing, unparsable or
+    the call fails: established client sockets on *port* and :18000, ignoring this process, its
+    descendants and its ancestors (the launcher's keep-alive is not work). Unknown counts as
+    busy. Idle needs *samples* clean samples *gap_s* apart; any busy sample returns at once."""
+    pid = os.getpid() if self_pid is None else self_pid
+    for i in range(max(1, samples)):
+        if i:
+            sleep(gap_s)
+        why = _sample(port, pid, run, http or _http)
+        if why:
+            return why
+    return ""
 
 
 def local_round_running(jobs_dir: str) -> bool:
@@ -152,7 +291,8 @@ def port_open(port: int) -> bool:
 class Deps:
     run: Runner = subprocess.run
     http: Callable[..., tuple] = _http
-    connections: Callable[[int], Optional[int]] = established_connections
+    # idle: '' when the model server is idle, else why it is busy (default: busy_reason over run/http)
+    idle: Optional[Callable[[], str]] = None
     local_round: Optional[Callable[[], bool]] = None
     maintenance: Optional[Callable[[], Optional[Dict[str, Any]]]] = None
     wired_mb: Callable[[], Optional[int]] = lambda: None
@@ -222,12 +362,14 @@ def refusal(jobs_dir: str, deps: Deps, min_gap_s: float) -> str:
     restarts: List[Dict[str, Any]] = load_state(jobs_dir)["restarts"]
     if restarts and deps.now() - float(restarts[-1].get("ts") or 0) < min_gap_s:
         return f"rate-limited: last automatic restart was under {int(min_gap_s // 3600)} h ago"
-    for port in (SERVER_PORT, PROXY_PORT):
-        n = deps.connections(port)
-        if n is None:
-            return f"cannot tell whether :{port} is idle"
-        if n > 0:
-            return f"{n} in-flight request(s) on :{port}"
+    if deps.idle:
+        busy_now = deps.idle()
+    else:
+        busy_now = busy_reason(
+            run=lambda cmd: deps.run(cmd, capture_output=True, text=True, timeout=10),
+            http=deps.http, sleep=deps.sleep)
+    if busy_now:
+        return busy_now
     busy = deps.local_round() if deps.local_round else local_round_running(jobs_dir)
     if busy:
         return "a factory round is running on the local model"

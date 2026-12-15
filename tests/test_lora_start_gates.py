@@ -39,21 +39,6 @@ def lsof_out(*rows):
     return "".join(f"p{p}\nc{c}\nf7\nn{n}\n" for p, c, n in rows)
 
 
-def fake_host(lsof_samples, ps="", calls=None):
-    samples = list(lsof_samples)
-
-    def run(cmd):
-        if calls is not None:
-            calls.append(list(cmd))
-        if cmd[0] == "lsof":
-            s = samples.pop(0)
-            return s if isinstance(s, _Res) else _Res(0 if s else 1, s)
-        if cmd[0] == "ps":
-            return _Res(0, ps)
-        raise AssertionError(f"unexpected command {cmd}")
-    return run
-
-
 # ---------------------------------------------------------------------------
 # 1. Base model follows what :8000 serves; unusable bases are a recorded skip
 # ---------------------------------------------------------------------------
@@ -89,54 +74,131 @@ def test_configured_base_not_served_on_8000_is_a_recorded_skip(tmp_path, monkeyp
 
 
 # ---------------------------------------------------------------------------
-# 2. :8000 clients (idle check) -- lsof + own process tree, two samples
+# 2. Idle check -- in-flight signal first, else sockets minus own tree and ancestors; 2 samples
 # ---------------------------------------------------------------------------
 
 
+GATEWAY = 43360  # the launcher (gateway) that starts the job and keeps an idle socket to :8000
+# ps -axo pid=,ppid=: gateway -> shell 4100 -> this job (SELF) -> child 4300
+PS_TREE = f"{GATEWAY} 1\n4100 {GATEWAY}\n{SELF} 4100\n4300 {SELF}\n900 1\n"
+GATEWAY_SOCKET = lsof_out((GATEWAY, "python3.14", "127.0.0.1:50100->127.0.0.1:8000"))
+
+
+def status_http(*bodies, calls=None):
+    """Fake GET /v1/status: one body per sample (dict -> 200 JSON, None -> no signal)."""
+    seq = list(bodies)
+
+    def http(url, body=None, timeout=30):
+        assert url == "http://127.0.0.1:8000/v1/status", url
+        if calls is not None:
+            calls.append(url)
+        b = seq.pop(0) if len(seq) > 1 else seq[0]
+        return (200, json.dumps(b)) if b is not None else (0, "")
+    return http
+
+
+def idle_status(running=0, waiting=0, status="idle"):
+    return {"status": status, "num_running": running, "num_waiting": waiting}
+
+
+def no_signal_host(sockets_8000, ps=PS_TREE, calls=None):
+    """lsof answers *sockets_8000* for :8000 and nothing for :18000 on every sample."""
+    def run(cmd):
+        if calls is not None:
+            calls.append(list(cmd))
+        if cmd[0] == "lsof":
+            out = sockets_8000 if cmd[2] == "-iTCP:8000" else ""
+            return _Res(0 if out else 1, out)
+        if cmd[0] == "ps":
+            return _Res(0, ps)
+        raise AssertionError(f"unexpected command {cmd}")
+    return run
+
+
+def probe(run, http, slept=None):
+    return REAL_PORT_BUSY_REASON(8000, SELF, run, sleep=(slept.append if slept is not None else lambda s: None),
+                                 http=http)
+
+
 def test_lsof_parser_keeps_only_clients_of_the_port():
+    from factory.model import server_restart as sr
     text = lsof_out((100, "rapid-mlx", "127.0.0.1:8000->127.0.0.1:50001"),
                     (200, "curl", "127.0.0.1:50001->127.0.0.1:8000"),
                     (300, "ssh", "127.0.0.1:50002->127.0.0.1:18000"))
-    assert jmod.parse_lsof_clients(text, 8000) == [(200, "curl")]
+    assert sr.parse_lsof_clients(text, 8000) == [(200, "curl")]
 
 
-def test_idle_needs_two_clean_samples():
-    calls, slept = [], []
-    why = REAL_PORT_BUSY_REASON(8000, SELF, fake_host(["", ""], calls=calls), sleep=slept.append)
+def test_signal_idle_with_the_gateway_keep_alive_open_is_idle():
+    """Acceptance: launched from the gateway (an ancestor holding a socket), idle server -> idle."""
+    calls, gets, slept = [], [], []
+    why = probe(no_signal_host(GATEWAY_SOCKET, calls=calls), status_http(idle_status(), calls=gets), slept)
     assert why is None
-    assert [c[0] for c in calls] == ["lsof", "lsof"] and len(slept) == 1
+    assert calls == []  # the in-flight signal answered: no lsof, no ps
+    assert len(gets) == 2 and slept == [3.0]  # two samples, 3 s apart
 
 
-def test_client_in_second_sample_is_busy_and_named():
-    busy = lsof_out((777, "python3.12", "127.0.0.1:51000->127.0.0.1:8000"))
-    why = REAL_PORT_BUSY_REASON(8000, SELF, fake_host(["", busy], ps="777 1\n"), sleep=lambda s: None)
-    assert why.startswith("factory is not idle")
-    assert "python3.12 (pid 777)" in why
+@pytest.mark.parametrize("busy, words", [(idle_status(running=1), "1 request(s) running"),
+                                         (idle_status(waiting=1), "1 waiting"),
+                                         (idle_status(status="processing"), "status 'processing'")])
+def test_signal_running_or_waiting_is_busy(busy, words):
+    why = probe(no_signal_host(""), status_http(busy))
+    assert why.startswith("factory is not idle: :8000 reports") and words in why
 
 
-def test_idle_keep_alive_from_another_process_counts_as_busy():
-    keepalive = lsof_out((900, "node", "127.0.0.1:52000->127.0.0.1:8000"))
-    why = REAL_PORT_BUSY_REASON(8000, SELF, fake_host([keepalive], ps="900 1\n"), sleep=lambda s: None)
-    assert why and "node (pid 900)" in why
+def test_busy_second_sample_after_a_clean_first_is_busy():
+    gets = []
+    why = probe(no_signal_host(""), status_http(idle_status(), idle_status(running=2), calls=gets))
+    assert why and "2 request(s) running" in why and len(gets) == 2
 
 
-def test_own_process_tree_connections_are_ignored():
+@pytest.mark.parametrize("bad", [None, {"status": "idle"}, {"num_running": "0", "num_waiting": 0}, "not-json"])
+def test_missing_or_unparsable_signal_falls_back_to_sockets(bad):
+    def http(url, body=None, timeout=30):
+        return (200, bad) if isinstance(bad, str) else ((200, json.dumps(bad)) if bad else (404, ""))
+    calls = []
+    assert probe(no_signal_host("", calls=calls), http) is None
+    assert [c[0] for c in calls] == ["lsof", "lsof", "lsof", "lsof"]  # :8000 and :18000, two samples
+
+
+def test_no_signal_and_only_an_ancestor_socket_is_idle():
+    assert probe(no_signal_host(GATEWAY_SOCKET), status_http(None)) is None
+
+
+def test_no_signal_and_an_unrelated_socket_is_busy_and_named():
+    other = lsof_out((900, "node", "127.0.0.1:52000->127.0.0.1:8000"))
+    why = probe(no_signal_host(other), status_http(None))
+    assert why.startswith("factory is not idle: :8000 has established client connection(s)")
+    assert "node (pid 900)" in why
+
+
+def test_no_signal_and_a_descendant_socket_is_idle():
     child = lsof_out((4300, "python", "127.0.0.1:53000->127.0.0.1:8000"))
-    ps = f"{SELF} 1\n4250 {SELF}\n4300 4250\n"
-    why = REAL_PORT_BUSY_REASON(8000, SELF, fake_host([child, child], ps=ps), sleep=lambda s: None)
-    assert why is None
+    assert probe(no_signal_host(child), status_http(None)) is None
+
+
+def test_no_signal_and_a_proxy_client_is_busy():
+    def run(cmd):
+        if cmd[0] == "lsof":
+            out = (lsof_out((910, "curl", "127.0.0.1:52100->127.0.0.1:18000"))
+                   if cmd[2] == "-iTCP:18000" else "")
+            return _Res(0 if out else 1, out)
+        return _Res(0, PS_TREE)
+    why = probe(run, status_http(None))
+    assert why and ":18000" in why and "curl (pid 910)" in why
 
 
 @pytest.mark.parametrize("sample", [_Res(1, ""), "boom"])
-def test_lsof_failure_fails_closed(sample):
+def test_unknown_no_signal_and_lsof_fails_is_busy(sample):
     if isinstance(sample, _Res):
         sample.stderr = "lsof: status error"
-        host = fake_host([sample])
+
+        def host(cmd):
+            return sample
     else:
         def host(cmd):
             raise FileNotFoundError("lsof")
-    why = REAL_PORT_BUSY_REASON(8000, SELF, host, sleep=lambda s: None)
-    assert why.startswith("factory is not idle") and "cannot list" in why
+    why = probe(host, status_http(None))
+    assert why.startswith("factory is not idle") and "cannot tell" in why
 
 
 def test_busy_8000_skips_before_training_and_records_why(tmp_path):
@@ -433,3 +495,16 @@ def test_eval_only_never_stops_8000(tmp_path, monkeypatch):
     j._mem_probe = lambda: 1.0
     j.eval_only(rep.adapter_id)
     assert "stop" not in events and "start" not in events
+
+
+def test_python_m_tuning_job_has_no_runpy_double_import_warning():
+    """`python -m factory.tuning.job` must not warn that the module was already imported by its
+    package. runpy's own lookup is checked in a fresh interpreter; the job itself never runs."""
+    import subprocess
+    code = ("import runpy, sys, warnings\n"
+            "warnings.simplefilter('error', RuntimeWarning)\n"
+            "runpy._get_module_details('factory.tuning.job')\n"
+            "import factory.tuning as t\n"
+            "assert t.LoRATrainingJob is sys.modules['factory.tuning.job'].LoRATrainingJob\n")
+    r = subprocess.run([sys.executable, "-c", code], cwd=REPO, capture_output=True, text=True, timeout=60)
+    assert r.returncode == 0, r.stderr[-600:]
