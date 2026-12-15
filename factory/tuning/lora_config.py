@@ -57,7 +57,53 @@ DEFAULTS: Dict[str, Any] = {
     # Available host memory (GB: free + inactive + speculative + purgeable) required before training
     # starts; below it the run is skipped with the measured and required figures.
     "min_free_mem_gb": 16,
+    # Eval scoring (benchmark and held-out), the same for the base and the candidate arm.
+    "eval_request_timeout_s": 600,
+    "eval_max_tokens": 4096,
+    "eval_retries": 1,
+    "eval_min_ok_share": 0.8,
+    "eval_warmup": True,
+    "eval_max_consecutive_failures": 3,
 }
+
+
+@dataclass(frozen=True)
+class EvalSettings:
+    """How each eval request is made; one instance serves both arms."""
+    request_timeout_s: float = 600.0
+    max_tokens: int = 4096
+    retries: int = 1
+    min_ok_share: float = 0.8
+    warmup: bool = True
+    max_consecutive_failures: int = 3
+
+
+def eval_settings(cfg: Optional[Mapping[str, Any]] = None) -> EvalSettings:
+    """The eval_* settings from config/lora.yaml, validated."""
+    c = cfg if cfg is not None else load_config()
+
+    def get(key: str) -> Any:
+        return c.get(key, DEFAULTS[key])
+
+    def bad(key: str, want: str) -> LoraConfigError:
+        return LoraConfigError(f"{key} must be {want} in {config_path()}, got {get(key)!r}")
+
+    timeout, tokens, retries, share, warm = (get("eval_request_timeout_s"), get("eval_max_tokens"),
+                                             get("eval_retries"), get("eval_min_ok_share"), get("eval_warmup"))
+    if isinstance(timeout, bool) or not isinstance(timeout, (int, float)) or not 1 <= timeout <= 7200:
+        raise bad("eval_request_timeout_s", "a number of seconds in [1, 7200]")
+    if isinstance(tokens, bool) or not isinstance(tokens, int) or not 16 <= tokens <= 262144:
+        raise bad("eval_max_tokens", "an integer in [16, 262144]")
+    if isinstance(retries, bool) or not isinstance(retries, int) or not 0 <= retries <= 5:
+        raise bad("eval_retries", "an integer in [0, 5]")
+    if isinstance(share, bool) or not isinstance(share, (int, float)) or not 0 < share <= 1:
+        raise bad("eval_min_ok_share", "a number in (0, 1]")
+    if not isinstance(warm, bool):
+        raise bad("eval_warmup", "true or false")
+    streak = get("eval_max_consecutive_failures")
+    if isinstance(streak, bool) or not isinstance(streak, int) or not 1 <= streak <= 1000:
+        raise bad("eval_max_consecutive_failures", "an integer in [1, 1000]")
+    return EvalSettings(float(timeout), tokens, retries, float(share), warm, streak)
 
 
 class LoraConfigError(RuntimeError):

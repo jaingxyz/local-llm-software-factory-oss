@@ -1937,18 +1937,20 @@ def test_full_run_canary_benchmark_scores_base_and_candidate(tmp_path, mock_fact
         now=datetime(2026, 10, 31, 8, 0, tzinfo=timezone.utc),
         benchmark_path=str(cards), client_factory=factory_fn,
     ).run()
-    assert report.benchmark_score_base == 0.0
+    # The fake base writes no code: an unparsable reply is no score (eval error), never 0.0.
+    assert report.benchmark_score_base is None
     assert report.benchmark_score_adapter == 1.0
+    assert "benchmark base" in report.eval_error and "unparsable" in report.eval_error
+    assert report.eval_counts["benchmark_base"] == "0/1"
     card_calls = [c for c in log if "# file:" in c[2]]
     assert {c[0] for c in card_calls} == {
         "http://127.0.0.1:8000/v1", "http://127.0.0.1:8001/v1",
     }
-    # 0.0 on the base is not a usable baseline: refused, not promoted.
     assert report.promoted is False
     assert mock_factory_report == []
     assert not candidate_plist_path().exists()
     content = (kb / "reports" / "lora-2026-10-31.md").read_text()
-    assert "Benchmark (adapter): 1.0000" in content
+    assert "eval error: benchmark base" in content
 
 
 def test_jsonl_benchmark_arm_measures_the_adapter(tmp_path, monkeypatch):
@@ -2410,7 +2412,7 @@ def test_canary_cards_scored_by_running_generated_tests(tmp_path):
     ep = candidate_endpoint()
     assert score_canary_cards(cards, ep, "m", lambda e: Coder(e, good)) == 1.0
     assert score_canary_cards(cards, ep, "m", lambda e: Coder(e, bad)) == 0.0
-    assert score_canary_cards(cards, ep, "m", lambda e: Coder(e, "no code")) == 0.0
+    assert score_canary_cards(cards, ep, "m", lambda e: Coder(e, "no code")) is None  # unparsable
 
 
 def test_extract_code_files_rejects_paths():
@@ -2482,7 +2484,7 @@ def test_full_run_fails_closed_when_candidate_cannot_start(tmp_path, mock_factor
     assert log == []
     assert not candidate_plist_path().exists()
     content = (kb / "reports" / "lora-2026-10-31.md").read_text()
-    assert "Benchmark: n/a (no candidate-vs-base score" in content
+    assert "eval error: candidate not served" in content
 
 
 def test_full_run_first_promotion_keeps_candidate_and_notifies(tmp_path, monkeypatch):

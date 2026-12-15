@@ -326,10 +326,65 @@ Instead the job (factory-40) evaluates a **fused candidate**:
    launchd still has it loaded, the report says so.
 
 Scoring compares only the generated text with the reference. It never reads
-a number out of the model's output. If the candidate can't be fused, started
-or reached, both benchmark scores are `n/a` and promotion is refused. The
-same applies when the eval itself raises (factory-100): the candidate is
-stopped, the error is reported, and promotion is refused.
+a number out of the model's output.
+
+**A missing score is an eval error, never 0.0.** Both arms go through the
+same scorer with the same settings (`eval_*` in `config/lora.yaml`): per-request
+timeout (`eval_request_timeout_s`, 600 s), reply budget (`eval_max_tokens`,
+4096, room for a reasoning model to think and then answer), retries for a
+failed request (`eval_retries`, 1), and one unscored warm-up request per arm
+(`eval_warmup`) so a freshly loaded candidate is not scored cold. `<think>`
+blocks are stripped before scoring. Each item is either scorable or counted
+under a reason: `request failed (<error>)`, `empty reply`, `reasoning-only
+reply` (the reply budget ran out while the model was still reasoning),
+`truncated at eval_max_tokens (no stop token)` (the reply was cut off at the
+cap, `finish_reason: length`; its code or fix is incomplete),
+`unparsable reply (no # file: block)` or `test runner failed` (canary pytest
+timed out or could not start). A canary card whose tests run and fail is a
+real fail (0 for that card).
+
+A server that does not answer does not hold the training pause for hours:
+if an arm's warm-up request is not answered, or after
+`eval_max_consecutive_failures` (3) unanswered requests in a row, the arm's
+remaining items are not sent and are counted as `not sent: ...`. Only
+requests that got no reply count toward that limit; an empty, reasoning-only
+or truncated reply came back and does not.
+
+**Fused copies carry the base's stop config (guard).** After `mlx_lm.fuse`
+(and when a finished fused copy is reused), the base model's
+`generation_config.json`, `tokenizer_config.json`, `special_tokens_map.json`
+and `chat_template.jinja` are copied over the fused copy and `config.json`'s
+`eos_token_id` is set to the base's. A LoRA changes weights only, so this is
+a no-op when the fuse kept them, which it did in the 2026-12-14 run.
+
+**Runaway replies (2026-12-14, cause not yet found).** In that run the
+candidate answered every request but never emitted its stop token: every
+reply ran to the token cap. Its stop config matched the base's (same
+`eos_token_id` 200006, same tokenizer config and chat template) and the
+server loaded the same stop token for both models, so the cause is in the
+fused weights: what the adapter learned or how it was fused. One unchecked
+lead is whether the training examples end assistant turns with the stop
+token, or mask it so the model never learns to emit it. Until that is found,
+such a candidate gives an eval error (`truncated ...`), not a 0.0 score, and
+re-scoring that adapter with `--eval-only` is expected to give the same eval
+error rather than real scores.
+
+An arm is scored over its scorable items only, and only when at least
+`eval_min_ok_share` (0.8) of them produced a scorable reply. Otherwise it has
+no score and the eval is an **eval error** with the reason. The same applies
+when the candidate can't be fused, started or reached, when no benchmark is
+configured, or when the eval itself raises (the candidate is still stopped).
+On an eval error:
+
+- the eval record says `"eval": "error"`, with `eval_error` set and
+  `beats_baseline` false, and the failed arm's score is `null`;
+- the reports say `eval error: <reason>` instead of scores (not a regression,
+  not 0.0), with `n_ok/n_total` for every arm;
+- the adapter is not promoted, the L4 gate records eval `error` (separate from
+  `failed`), `last_run` is `eval_error`, and the job exits 1 so the run is
+  flagged for a retry with `--eval-only`.
+
+Every eval record and report lists `n_ok/n_total` per arm (`counts`).
 
 #### Evaluate an already-trained adapter: `--eval-only` (factory-100)
 
@@ -362,9 +417,17 @@ The command:
    `promote-adapter.sh`, followed by the auto-rollback guard.
 
 It never runs `mlx_lm.lora`, never checks the pair count, never resets the
-manifest and never stops :8000. If the eval misses the margin or has no
-benchmark score, nothing is promoted, :8000 keeps what it serves, and the
-fused copy is removed. Reports go to `reports/lora-<date>.md` and
+manifest and never stops :8000. It scores through the same function and
+`eval_*` settings as the weekly run. If the fused copy was removed (as it is
+after an eval that did not keep it), step 3 fuses it again. To re-score an
+adapter whose weekly eval was an eval error:
+
+```bash
+python -m factory.tuning.job --eval-only <adapter-id>
+```
+
+If the eval misses the margin or is an eval error, nothing is promoted,
+:8000 keeps what it serves, and the fused copy is removed. Reports go to `reports/lora-<date>.md` and
 `$HERMES_HOME/handoffs/reports/<stamp>-qwen-lora-eval-only.md`.
 
 Exit codes: 0 = evaluated (promoted or not); 1 = invalid id, missing adapter
@@ -376,7 +439,8 @@ never evaluates.
 
 An adapter is promoted only if:
 
-1. Both arms have a **real benchmark score** (`n/a` or 0.0 refuses).
+1. The eval is not an **eval error**, and both arms have a **real benchmark
+   score** (`n/a` or 0.0 refuses).
 2. **No regression** on the benchmark (candidate score ≥ base score).
 3. **Clear win** on the held-out set (candidate ≥ base × (1 + margin)).
    The margin is `PROMOTION_MARGIN` (0.05) or `FACTORY_LORA_PROMOTION_MARGIN`.
@@ -419,7 +483,8 @@ decision, promotion, rollback, factory-54 gate).
 
 **factory-54 (first promote).** `lora-promotion-state.json` keeps an
 `l4_gate` entry. factory-54 must not promote if the latest factory-66 eval
-failed or if factory-66 already promoted (this stays set after a rollback):
+failed or was an eval error (`eval: "error"`, no valid score), or if
+factory-66 already promoted (this stays set after a rollback):
 
 ```bash
 python -m factory.tuning.job gate-status   # {"may_promote": ..., "reason": ...}

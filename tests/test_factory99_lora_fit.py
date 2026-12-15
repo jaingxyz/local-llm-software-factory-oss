@@ -782,7 +782,7 @@ def test_pause_released_when_serve_or_eval_fails(tmp_path, mock_factory_report, 
         seen["held"] = lora_pause.TrainingPause().held() is not None
         raise ValueError("benchmark exploded")
 
-    monkeypatch.setattr(jmod, "run_benchmark", boom)
+    monkeypatch.setattr(jmod, "benchmark_arm", boom)
     rep = j.run()
     assert seen["held"] is True
     assert lora_pause.TrainingPause().held() is None
@@ -891,7 +891,8 @@ def test_eval_only_miss_does_not_promote(tmp_path, monkeypatch, mock_factory_rep
     assert not rep.skipped and rep.promoted is False and mock_factory_report == []
     assert gate.eval_beats_baseline(kb, EID)[0] is False
     if why == "no-benchmark":
-        assert any("no candidate-vs-base benchmark score" in d for d in rep.details)
+        assert "no benchmark configured" in rep.eval_error
+        assert any(d.startswith("Not promoted: eval error: ") for d in rep.details)
     assert not jmod.fused_model_dir(EID).exists()  # not kept: fused copy removed
     assert lora_pause.TrainingPause().held() is None
 

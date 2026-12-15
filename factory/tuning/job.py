@@ -208,14 +208,19 @@ class TrainingReport:
     # None = benchmark could not be run with the adapter applied (n/a).
     benchmark_score_base: Optional[float] = 0.0
     benchmark_score_adapter: Optional[float] = 0.0
-    heldout_score_base: float = 0.0
-    heldout_score_adapter: float = 0.0
+    # None = that held-out arm ran but has no valid score (see eval_error).
+    heldout_score_base: Optional[float] = 0.0
+    heldout_score_adapter: Optional[float] = 0.0
     promoted: bool = False
     promoted_id: str = ""
     rolled_back: bool = False
     skipped: bool = False
     skipped_reason: str = ""
     details: List[str] = field(default_factory=list)
+    # Set when an arm has no valid score: the eval is an error, not a result.
+    eval_error: str = ""
+    # n_ok/n_total per arm, e.g. {"benchmark_adapter": "0/5"}.
+    eval_counts: Dict[str, str] = field(default_factory=dict)
 
     def summary(self) -> str:
         if self.skipped:
@@ -229,14 +234,16 @@ class TrainingReport:
             parts.append(f"train_loss={self.training_loss:.4f}")
         if self.valid_loss:
             parts.append(f"valid_loss={self.valid_loss:.4f}")
-        if self.benchmark_score_base is None or self.benchmark_score_adapter is None:
+        if self.eval_error:
+            parts.append(f"eval error: {self.eval_error}")
+        elif self.benchmark_score_base is None or self.benchmark_score_adapter is None:
             parts.append("benchmark=n/a (not adapter-aware)")
         elif self.benchmark_score_base:
             parts.append(
                 f"benchmark_base={self.benchmark_score_base:.4f} "
                 f"adapter={self.benchmark_score_adapter:.4f}"
             )
-        if self.heldout_score_base:
+        if self.heldout_score_base and self.heldout_score_adapter is not None:
             parts.append(
                 f"heldout_base={self.heldout_score_base:.4f} "
                 f"adapter={self.heldout_score_adapter:.4f}"
@@ -260,6 +267,7 @@ class PromotionDecision:
     benchmark_regression: bool = False
     first_promotion: bool = False
     notify: bool = False  # first promotion: notify, don't promote
+    eval_error: str = ""  # no valid score for an arm: an error, not a regression
 
 
 # ---------------------------------------------------------------------------
@@ -1079,11 +1087,12 @@ def compute_promotion_decision(
     date: str,
     benchmark_score_base: Optional[float],
     benchmark_score_adapter: Optional[float],
-    heldout_score_base: float,
-    heldout_score_adapter: float,
+    heldout_score_base: Optional[float],
+    heldout_score_adapter: Optional[float],
     promotion_state_path: Path,
     first_promotion: bool = True,
     margin_required: Optional[float] = None,
+    eval_error: str = "",
 ) -> PromotionDecision:
     """Decide whether to promote an adapter.
 
@@ -1112,6 +1121,14 @@ def compute_promotion_decision(
 
     if margin_required is None:
         margin_required = promotion_margin()
+
+    if eval_error:
+        # An arm without a valid score is an eval error: not a regression, not a 0.0 score.
+        decision.eval_error = eval_error
+        decision.reason = f"eval error: {eval_error}; not promoted (retry with --eval-only)"
+        return decision
+    heldout_score_base = heldout_score_base or 0.0
+    heldout_score_adapter = heldout_score_adapter or 0.0
 
     if benchmark_score_base is None or benchmark_score_adapter is None:
         decision.reason = (
@@ -1369,6 +1386,74 @@ def _overlaps(a: Path, b: Path) -> bool:
     return a == b or b in a.parents or a in b.parents
 
 
+# Files that decide when generation stops and how the chat is framed.  A LoRA
+# changes weights only, so the fused copy must carry the base model's versions.
+STOP_CONFIG_FILES = ("generation_config.json", "tokenizer_config.json",
+                     "special_tokens_map.json", "chat_template.jinja")
+
+
+def _base_snapshot_dirs(base_model: str) -> List[Path]:
+    """Directories that hold the base model's config files (local dir, or HF snapshots)."""
+    out: List[Path] = []
+    for d in _base_model_dirs(base_model):
+        try:
+            if (d / "config.json").is_file():
+                out.append(d)
+            snaps = d / "snapshots"
+            if snaps.is_dir():
+                out += sorted((p for p in snaps.iterdir() if p.is_dir()),
+                              key=lambda p: p.stat().st_mtime, reverse=True)
+        except OSError:
+            continue
+    return out
+
+
+def restore_base_stop_config(fused_dir: Path, base_model: str) -> List[str]:
+    """Guard: give the fused copy the base model's stop-token config.
+
+    mlx_lm.fuse re-saves the tokenizer and config.  A LoRA changes weights
+    only, so the fused copy should carry the base's stop tokens; this keeps
+    that true if a fuse ever writes different ones.  It is a guard, not the
+    fix for the runaway replies seen in the 2026-12-14 eval: there the fused
+    copy's stop config already matched the base's.  The base's stop-token
+    files are copied over the fused copy and
+    ``config.json``'s ``eos_token_id`` is set to the base's.  Returns what was
+    changed; when the base model's files cannot be found nothing changes.
+    """
+    changed: List[str] = []
+    fused_dir = Path(fused_dir)
+    snaps = _base_snapshot_dirs(base_model)
+    for name in STOP_CONFIG_FILES:
+        src = next((d / name for d in snaps if (d / name).is_file()), None)
+        if src is None:
+            continue
+        dst = fused_dir / name
+        try:
+            data = src.read_bytes()
+            if dst.is_file() and dst.read_bytes() == data:
+                continue
+            dst.write_bytes(data)
+        except OSError as e:
+            logger.warning("Could not restore %s in %s: %s", name, fused_dir, e)
+            continue
+        changed.append(name)
+    base_cfg = next((d / "config.json" for d in snaps if (d / "config.json").is_file()), None)
+    fused_cfg = fused_dir / "config.json"
+    if base_cfg is not None and fused_cfg.is_file():
+        try:
+            base_eos = json.loads(base_cfg.read_text()).get("eos_token_id")
+            cfg = json.loads(fused_cfg.read_text())
+            if base_eos is not None and cfg.get("eos_token_id") != base_eos:
+                cfg["eos_token_id"] = base_eos
+                fused_cfg.write_text(json.dumps(cfg, indent=2))
+                changed.append("config.json eos_token_id")
+        except (OSError, ValueError, AttributeError) as e:
+            logger.warning("Could not restore eos_token_id in %s: %s", fused_cfg, e)
+    if changed:
+        logger.info("Fused copy %s: restored base stop config %s", fused_dir, changed)
+    return changed
+
+
 def fuse_adapter(
     adapter_id: str,
     base_model: Optional[str] = None,
@@ -1411,6 +1496,7 @@ def fuse_adapter(
             )
 
     if (target / FUSED_OK_MARKER).is_file():
+        restore_base_stop_config(target, base_model)  # guard; no-op when the fuse kept them
         return target
     for stale in (target, partial):
         if stale.exists():
@@ -1440,6 +1526,7 @@ def fuse_adapter(
         detail = getattr(res, "stderr", "") or getattr(res, "stdout", "")
         raise RuntimeError(f"mlx_lm.fuse failed for {adapter_id} (rc={rc}): {detail}".strip())
     os.replace(partial, target)
+    restore_base_stop_config(target, base_model)
     (target / FUSED_OK_MARKER).write_text(json.dumps({
         "adapter_id": adapter_id,
         "base_model": base_model,
@@ -1818,17 +1905,188 @@ _FILE_BLOCK_RE = re.compile(
 CARD_TEST_TIMEOUT_S = 120
 
 
-def _chat_text(client: Any, model: str, prompt: str, max_tokens: int = 1024) -> str:
-    """One deterministic completion; "" on any error (scores as a miss)."""
-    try:
-        body = client.chat(
-            [{"role": "user", "content": prompt}],
-            model=model, max_tokens=max_tokens, temperature=0.0,
-        )
-        return str(body["choices"][0]["message"]["content"] or "")
-    except Exception as e:  # network, HTTP or shape errors
-        logger.warning("Benchmark request failed: %s", e)
-        return ""
+REASONING_ONLY = "reasoning-only reply (no answer within eval_max_tokens)"
+TRUNCATED = "truncated at eval_max_tokens (no stop token)"
+_THINK_BLOCK_RE = re.compile(r"<think>.*?</think>", re.S | re.I)
+
+
+@dataclass
+class ArmScore:
+    """One arm's score, or why it has none.  *score* is None unless at least
+    ``min_ok_share`` of the items produced a scorable reply; it is the mean
+    over those items only (a failed item is never averaged in as 0)."""
+    score: Optional[float]
+    n_ok: int = 0
+    n_total: int = 0
+    error: str = ""
+    failures: Dict[str, int] = field(default_factory=dict)
+
+    @property
+    def counts(self) -> str:
+        return f"{self.n_ok}/{self.n_total}"
+
+
+_ARM_LABELS = {"benchmark_base": "benchmark base", "benchmark_adapter": "benchmark candidate",
+               "heldout_base": "held-out base", "heldout_adapter": "held-out candidate"}
+
+
+@dataclass
+class EvalResult:
+    """Both arms' scores.  *error* is set when any arm that ran has no valid
+    score; then the eval is an error, not a result.  A held-out set that does
+    not exist is not run (0.0, the benchmark decides)."""
+    bench_base: Optional[float]
+    bench_adapter: Optional[float]
+    heldout_base: Optional[float] = 0.0
+    heldout_adapter: Optional[float] = 0.0
+    error: str = ""
+    counts: Dict[str, str] = field(default_factory=dict)
+
+    @classmethod
+    def from_arms(cls, arms: Dict[str, ArmScore]) -> "EvalResult":
+        def score(key: str, default: Optional[float]) -> Optional[float]:
+            return arms[key].score if key in arms else default
+
+        errors = [f"{_ARM_LABELS[k]}: {a.error}" for k, a in arms.items() if a.score is None]
+        if "benchmark_base" not in arms or "benchmark_adapter" not in arms:
+            errors.insert(0, "benchmark not run for both arms")
+        return cls(score("benchmark_base", None), score("benchmark_adapter", None),
+                   score("heldout_base", 0.0), score("heldout_adapter", 0.0),
+                   error="; ".join(errors), counts={k: a.counts for k, a in arms.items()})
+
+
+def _counts_line(counts: Dict[str, str]) -> str:
+    return ", ".join(f"{_ARM_LABELS.get(k, k)} {v}" for k, v in counts.items())
+
+
+def _arm_result(scores: List[float], failures: Dict[str, int], n_total: int,
+                settings: "lora_config.EvalSettings") -> ArmScore:
+    n_ok = len(scores)
+    if n_total == 0:
+        return ArmScore(None, 0, 0, "nothing to score")
+    if n_ok == 0 or n_ok / n_total < settings.min_ok_share:
+        why = ", ".join(f"{k} x{v}" for k, v in sorted(failures.items()))
+        return ArmScore(None, n_ok, n_total,
+                        f"only {n_ok}/{n_total} items scorable (need {settings.min_ok_share:.0%}): {why}",
+                        dict(failures))
+    return ArmScore(round(sum(scores) / n_ok, 4), n_ok, n_total, "", dict(failures))
+
+
+def _strip_reasoning(text: str) -> Tuple[str, bool]:
+    """Remove ``<think>`` blocks (an unclosed one runs to the end); True if any was there."""
+    out = _THINK_BLOCK_RE.sub("", text)
+    had = out != text
+    if "</think>" in out.lower():  # template opened the block in the prompt
+        out, had = re.split(r"</think>", out, flags=re.I)[-1], True
+    m = re.search(r"<think>", out, re.I)
+    if m:
+        out, had = out[:m.start()], True
+    return out, had
+
+
+def chat_reply(client: Any, model: str, prompt: str,
+               settings: "lora_config.EvalSettings") -> Tuple[str, str]:
+    """One deterministic completion: (answer text, "") or ("", why it is not scorable).
+
+    A failed request is retried ``settings.retries`` times.  A reply with only
+    reasoning (``reasoning_content`` or an unclosed ``<think>``), no text, or
+    text cut off at ``max_tokens`` (``finish_reason == "length"``) is not an
+    answer.  The same function and settings serve both arms.
+    """
+    why = "request failed"
+    for _ in range(settings.retries + 1):
+        try:
+            body = client.chat(
+                [{"role": "user", "content": prompt}],
+                model=model, max_tokens=settings.max_tokens, temperature=0.0,
+            )
+        except Exception as e:  # noqa: BLE001 -- network, HTTP, timeout
+            why = f"request failed ({type(e).__name__})"
+            logger.warning("Eval request failed: %s", e)
+            continue
+        try:
+            choice = body["choices"][0]
+            msg = choice.get("message") or {}
+            content = str(msg.get("content") or "")
+            reasoning = msg.get("reasoning_content") or msg.get("reasoning")
+        except (KeyError, IndexError, TypeError, AttributeError):
+            return "", "malformed reply"
+        text, had_think = _strip_reasoning(content)
+        cut_off = choice.get("finish_reason") == "length"
+        if text.strip():
+            # A reply cut off at the cap is not an answer: its code or fix is
+            # incomplete, and a model that never stops must not score as wrong.
+            return ("", TRUNCATED) if cut_off else (text, "")
+        if reasoning or had_think or cut_off:
+            return "", REASONING_ONLY
+        return "", "empty reply"
+    return "", why
+
+
+def _eval_client(endpoint: Any, client_factory: Optional[Callable[[Any], Any]],
+                 settings: "lora_config.EvalSettings") -> Any:
+    if client_factory is not None:
+        return client_factory(endpoint)
+    return endpoint.client(timeout=settings.request_timeout_s)
+
+
+def warm_up(endpoint: Any, model: str, client_factory: Optional[Callable[[Any], Any]] = None,
+            settings: Optional["lora_config.EvalSettings"] = None) -> str:
+    """One short unscored request so a freshly loaded server is warm; "" or why it failed."""
+    s = settings or lora_config.eval_settings()
+    return chat_reply(_eval_client(endpoint, client_factory, s), model, "Reply with: OK", s)[1]
+
+
+class _Requests:
+    """Sends one arm's requests.  After ``max_consecutive_failures`` requests
+    in a row that got no reply (or with a *skip* reason from the start) the rest are not
+    sent and count under that reason, so a hung endpoint costs a few timeouts,
+    not one per item."""
+
+    def __init__(self, client: Any, model: str, settings: "lora_config.EvalSettings",
+                 skip: str = "") -> None:
+        self.client, self.model, self.s, self.skip, self.streak = client, model, settings, skip, 0
+
+    def reply(self, prompt: str) -> Tuple[str, str]:
+        if self.skip:
+            return "", self.skip
+        text, why = chat_reply(self.client, self.model, prompt, self.s)
+        # Only unanswered requests count: an empty, reasoning-only or truncated
+        # reply did come back, so the server is not hung.
+        self.streak = self.streak + 1 if why.startswith("request failed") else 0
+        if self.streak >= self.s.max_consecutive_failures:
+            self.skip = f"not sent after {self.streak} unanswered requests in a row"
+        return text, why
+
+
+def score_records_arm(
+    records: List[Dict[str, Any]],
+    endpoint: Any,
+    model: str,
+    client_factory: Optional[Callable[[Any], Any]] = None,
+    settings: Optional["lora_config.EvalSettings"] = None,
+    skip: str = "",
+) -> ArmScore:
+    """Score prompt/expected records (review/fix or chat) against *endpoint*.
+
+    With *skip* set no request is sent and every item counts under that reason.
+    """
+    s = settings or lora_config.eval_settings()
+    req = _Requests(None if skip else _eval_client(endpoint, client_factory, s), model, s, skip)
+    scores: List[float] = []
+    failures: Dict[str, int] = {}
+    n_total = 0
+    for record in records:
+        prompt, expected = _record_prompt_expected(record)
+        if not prompt and not expected:
+            continue
+        n_total += 1
+        text, why = req.reply(prompt)
+        if why:
+            failures[why] = failures.get(why, 0) + 1
+            continue
+        scores.append(_similarity(text, expected))
+    return _arm_result(scores, failures, n_total, s)
 
 
 def score_endpoint_records(
@@ -1836,18 +2094,9 @@ def score_endpoint_records(
     endpoint: Any,
     model: str,
     client_factory: Optional[Callable[[Any], Any]] = None,
-) -> float:
-    """Score prompt/expected records (review/fix or chat) against *endpoint*."""
-    client = (client_factory or _default_client_factory)(endpoint)
-    scores = []
-    for record in records:
-        prompt, expected = _record_prompt_expected(record)
-        if not prompt and not expected:
-            continue
-        scores.append(_similarity(_chat_text(client, model, prompt, max_tokens=512), expected))
-    if not scores:
-        return 0.0
-    return round(sum(scores) / len(scores), 4)
+) -> Optional[float]:
+    """``score_records_arm`` score: None when the arm has no valid score."""
+    return score_records_arm(records, endpoint, model, client_factory).score
 
 
 def extract_code_files(text: str) -> Dict[str, str]:
@@ -1862,8 +2111,12 @@ def _default_test_runner(cmd: List[str], cwd: str, timeout: int) -> Any:
 def run_card_tests(
     files: Dict[str, str],
     test_runner: Optional[Callable[[List[str], str, int], Any]] = None,
-) -> bool:
-    """Write *files* to a temp dir and run pytest there; True if it passes."""
+) -> Optional[bool]:
+    """Write *files* to a temp dir and run pytest there; True if it passes.
+
+    None when the test runner itself failed (timed out or could not start):
+    that is no verdict on the code.
+    """
     if not any(name.startswith("test_") for name in files):
         return False
     with tempfile.TemporaryDirectory(prefix="lora-bench-") as d:
@@ -1872,9 +2125,57 @@ def run_card_tests(
         cmd = [sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider"]
         try:
             res = (test_runner or _default_test_runner)(cmd, d, CARD_TEST_TIMEOUT_S)
-        except subprocess.TimeoutExpired:
-            return False
+        except (subprocess.TimeoutExpired, OSError) as e:
+            logger.warning("Canary test runner failed: %s", e)
+            return None
         return getattr(res, "returncode", 1) == 0
+
+
+def score_canary_arm(
+    cards_dir: Path,
+    endpoint: Any,
+    model: str,
+    client_factory: Optional[Callable[[Any], Any]] = None,
+    test_runner: Optional[Callable[[List[str], str, int], Any]] = None,
+    settings: Optional["lora_config.EvalSettings"] = None,
+    skip: str = "",
+) -> ArmScore:
+    """Pass rate of the class-O canary cards when *endpoint* writes the code.
+
+    Each card's spec goes to the endpoint in one request; the returned files
+    are written to a temp dir and the card passes if pytest passes there.
+    A failed request, a reply with no answer or no ``# file:`` block, or a
+    test-runner failure is not scorable (counted, never a fail).  Unlike
+    bench/s2_canary.py (an engine bound to :8000), this measures whichever
+    model *endpoint* serves.
+    """
+    from bench.s2_canary import load_cards
+
+    s = settings or lora_config.eval_settings()
+    try:
+        cards = load_cards(cards_dir)
+    except (OSError, ValueError) as e:
+        logger.warning("Canary cards unusable (%s): %s", cards_dir, e)
+        return ArmScore(None, error=f"canary cards unusable: {e}")
+    cards = [c for c in cards if str(c.data_class).strip().lower() in ("o", "class-o", "class_o")]
+    if not cards:
+        return ArmScore(None, error=f"no class-O canary cards in {cards_dir}")
+    req = _Requests(None if skip else _eval_client(endpoint, client_factory, s), model, s, skip)
+    scores: List[float] = []
+    failures: Dict[str, int] = {}
+    for card in cards:
+        text, why = req.reply(CODE_BENCH_PROMPT.format(spec=card.spec))
+        files = extract_code_files(text) if not why else {}
+        if not why and not files:
+            why = "unparsable reply (no # file: block)"
+        passed = run_card_tests(files, test_runner=test_runner) if not why else None
+        if not why and passed is None:
+            why = "test runner failed"
+        if why:
+            failures[why] = failures.get(why, 0) + 1
+            continue
+        scores.append(1.0 if passed else 0.0)
+    return _arm_result(scores, failures, len(cards), s)
 
 
 def score_canary_cards(
@@ -1884,30 +2185,35 @@ def score_canary_cards(
     client_factory: Optional[Callable[[Any], Any]] = None,
     test_runner: Optional[Callable[[List[str], str, int], Any]] = None,
 ) -> Optional[float]:
-    """Pass rate of the class-O canary cards when *endpoint* writes the code.
+    """``score_canary_arm`` score: None when the arm has no valid score."""
+    return score_canary_arm(cards_dir, endpoint, model, client_factory, test_runner).score
 
-    Each card's spec goes to the endpoint in one request; the returned files
-    are written to a temp dir and the card passes if pytest passes there.
-    Unlike bench/s2_canary.py (an engine bound to :8000), this measures
-    whichever model *endpoint* serves.  None if no usable card exists.
+
+def benchmark_arm(
+    benchmark_path: Optional[Path],
+    endpoint: Any,
+    model: str,
+    client_factory: Optional[Callable[[Any], Any]] = None,
+    test_runner: Optional[Callable[[List[str], str, int], Any]] = None,
+    settings: Optional["lora_config.EvalSettings"] = None,
+    skip: str = "",
+) -> ArmScore:
+    """Score the benchmark against the model served at *endpoint*.
+
+    A directory is read as canary cards (``score_canary_arm``), a file as
+    prompt/expected JSONL (``score_records_arm``).
     """
-    from bench.s2_canary import load_cards
-
-    try:
-        cards = load_cards(cards_dir)
-    except (OSError, ValueError) as e:
-        logger.warning("Canary cards unusable (%s): %s", cards_dir, e)
-        return None
-    cards = [c for c in cards if str(c.data_class).strip().lower() in ("o", "class-o", "class_o")]
-    if not cards:
-        return None
-    client = (client_factory or _default_client_factory)(endpoint)
-    passed = 0
-    for card in cards:
-        text = _chat_text(client, model, CODE_BENCH_PROMPT.format(spec=card.spec))
-        if run_card_tests(extract_code_files(text), test_runner=test_runner):
-            passed += 1
-    return round(passed / len(cards), 4)
+    if benchmark_path is None or str(benchmark_path) == "":
+        return ArmScore(None, error="no benchmark configured")
+    bench = Path(benchmark_path)
+    if bench.is_dir():
+        return score_canary_arm(bench, endpoint, model, client_factory, test_runner, settings, skip)
+    if not bench.is_file():
+        return ArmScore(None, error=f"benchmark not found: {bench}")
+    records = load_jsonl(bench)
+    if not records:
+        return ArmScore(None, error=f"benchmark is empty: {bench}")
+    return score_records_arm(records, endpoint, model, client_factory, settings, skip)
 
 
 def run_benchmark(
@@ -1917,22 +2223,8 @@ def run_benchmark(
     client_factory: Optional[Callable[[Any], Any]] = None,
     test_runner: Optional[Callable[[List[str], str, int], Any]] = None,
 ) -> Optional[float]:
-    """Score the benchmark against the model served at *endpoint*.
-
-    A directory is read as canary cards (``score_canary_cards``), a file as
-    prompt/expected JSONL.  None when there is nothing to run.
-    """
-    if benchmark_path is None:
-        return None
-    bench = Path(benchmark_path)
-    if bench.is_dir():
-        return score_canary_cards(bench, endpoint, model, client_factory, test_runner)
-    if not bench.is_file():
-        return None
-    records = load_jsonl(bench)
-    if not records:
-        return None
-    return score_endpoint_records(records, endpoint, model, client_factory)
+    """``benchmark_arm`` score: None when there is nothing to run or no valid score."""
+    return benchmark_arm(benchmark_path, endpoint, model, client_factory, test_runner).score
 
 
 # ---------------------------------------------------------------------------
@@ -2045,7 +2337,8 @@ class LoRATrainingJob:
         try:
             from factory.tuning import promotion_gate as gate
 
-            result = "skipped" if report.skipped else ("promoted" if report.promoted else "trained")
+            result = "skipped" if report.skipped else (
+                "eval_error" if report.eval_error else ("promoted" if report.promoted else "trained"))
             gate.record_last_run(self._kb_root, result, report.skipped_reason or report.summary(),
                                  report.adapter_id or None)
         except OSError as e:
@@ -2281,8 +2574,6 @@ class LoRATrainingJob:
                 return rep
             return failed(skip_reason, f"Skipped: {skip_reason}")
         training_loss, valid_loss = losses
-        (benchmark_score_base, benchmark_score_adapter,
-         heldout_score_base, heldout_score_adapter) = scores
 
         report = TrainingReport(
             adapter_id=adapter_id,
@@ -2292,10 +2583,12 @@ class LoRATrainingJob:
             heldout_pairs=heldout_count,
             training_loss=training_loss,
             valid_loss=valid_loss,
-            benchmark_score_base=benchmark_score_base,
-            benchmark_score_adapter=benchmark_score_adapter,
-            heldout_score_base=heldout_score_base,
-            heldout_score_adapter=heldout_score_adapter,
+            benchmark_score_base=scores.bench_base,
+            benchmark_score_adapter=scores.bench_adapter,
+            heldout_score_base=scores.heldout_base,
+            heldout_score_adapter=scores.heldout_adapter,
+            eval_error=scores.error,
+            eval_counts=scores.counts,
         )
         report.details.extend(eval_notes)
 
@@ -2337,6 +2630,7 @@ class LoRATrainingJob:
             heldout_score_adapter=heldout_score_adapter,
             promotion_state_path=self._kb_root / REPORTS_DIR / PROMOTION_STATE_FILE,
             first_promotion=first_promotion,
+            eval_error=report.eval_error,
         )
 
         # factory-66: record the eval; promotion requires a recorded win.
@@ -2346,6 +2640,7 @@ class LoRATrainingJob:
             self._kb_root, adapter_id, decision,
             benchmark_score_base, benchmark_score_adapter,
             heldout_score_base, heldout_score_adapter, promotion_margin(),
+            eval_error=report.eval_error, counts=report.eval_counts,
         )
         eval_note = (
             f"Eval recorded: {gate.eval_record_path(self._kb_root, adapter_id)} "
@@ -2458,13 +2753,13 @@ class LoRATrainingJob:
                 self._write_report(rep)
             return rep
 
-        bb, ba, hb, ha = scores
         report = TrainingReport(
             adapter_id=adapter_id, date=self._date,
             heldout_pairs=len(load_jsonl(heldout_path)) if heldout_path else 0,
             training_loss=0.0, valid_loss=0.0,
-            benchmark_score_base=bb, benchmark_score_adapter=ba,
-            heldout_score_base=hb, heldout_score_adapter=ha,
+            benchmark_score_base=scores.bench_base, benchmark_score_adapter=scores.bench_adapter,
+            heldout_score_base=scores.heldout_base, heldout_score_adapter=scores.heldout_adapter,
+            eval_error=scores.error, eval_counts=scores.counts,
         )
         report.details.extend(eval_notes)
         decision = self._decide_and_promote(config, report)
@@ -2540,9 +2835,20 @@ class LoRATrainingJob:
             "",
             "## Eval (candidate vs current :8000 baseline)",
             "",
-            f"- Benchmark: baseline {f(report.benchmark_score_base)}, candidate {f(report.benchmark_score_adapter)}",
-            f"- Held-out: baseline {f(report.heldout_score_base)}, candidate {f(report.heldout_score_adapter)}",
-            f"- Margin: {decision.margin:.4f} (required {promotion_margin()})",
+        ]
+        if report.eval_error:
+            lines.append(f"- eval error: {report.eval_error}")
+        else:
+            lines += [
+                f"- Benchmark: baseline {f(report.benchmark_score_base)}, "
+                f"candidate {f(report.benchmark_score_adapter)}",
+                f"- Held-out: baseline {f(report.heldout_score_base)}, "
+                f"candidate {f(report.heldout_score_adapter)}",
+                f"- Margin: {decision.margin:.4f} (required {promotion_margin()})",
+            ]
+        lines += [f"- Scorable replies (n_ok/n_total): {_counts_line(report.eval_counts)}"] \
+            if report.eval_counts else []
+        lines += [
             f"- Decision: {decision.reason}",
             "",
             "## Serving",
@@ -3039,19 +3345,20 @@ class LoRATrainingJob:
 
     def _score_candidate(
         self, config: TrainingConfig, heldout_path: Path, notes: List[str],
-    ) -> Tuple[Optional[float], Optional[float], float, float]:
-        """Scores (bench_base, bench_cand, heldout_base, heldout_cand) for *config*.
+    ) -> EvalResult:
+        """Scores of both arms for *config*, or the eval error.
 
         Uses the offline *evaluate_fn* when given (tests), else serves the
         fused candidate (``_evaluate_candidate``).  Runs inside the pause.
-        An unexpected eval error fails closed: no benchmark score, so the
-        decision refuses promotion.
+        An unexpected failure is an eval error (no score), never a 0.
         """
         try:
             if self._evaluate_fn is not None:
                 bb, hb = self._evaluate(Path("/dev/null"), self._benchmark_path, heldout_path=heldout_path)
                 ba, ha = self._evaluate(config.adapter_dir, self._benchmark_path, heldout_path=heldout_path)
-                return bb, ba, hb, ha
+                missing = [n for n, v in (("base", bb), ("candidate", ba)) if v is None]
+                err = f"no benchmark score for the {' and '.join(missing)} arm" if missing else ""
+                return EvalResult(bb, ba, hb, ha, error=err)
             return self._evaluate_candidate(config.adapter_id, heldout_path, notes,
                                             base_model=config.base_model)
         except Exception as e:  # noqa: BLE001
@@ -3059,18 +3366,21 @@ class LoRATrainingJob:
             notes.append(f"Candidate eval failed: {type(e).__name__}: {e}")
             if self._evaluate_fn is None and not stop_candidate(runner=self._runner):
                 notes.append("WARNING: candidate server did not stop; run ops/tuning/rollback-adapter.sh")
-            return None, None, 0.0, 0.0
+            return EvalResult(None, None, None, None,
+                              error=f"candidate eval failed: {type(e).__name__}: {e}")
 
     def _evaluate_candidate(
         self, adapter_id: str, heldout_path: Path, notes: List[str],
         base_model: Optional[str] = None,
-    ) -> Tuple[Optional[float], Optional[float], float, float]:
+    ) -> EvalResult:
         """Serve the fused candidate, score both endpoints, always stop it.
 
-        Returns (bench_base, bench_candidate, heldout_base, heldout_candidate).
-        If the candidate can't be served both benchmark scores are None, so
-        the decision fails closed.
+        Both arms go through the same scorer with the same settings
+        (config/lora.yaml eval_*): an unscored warm-up request, then the
+        benchmark and the held-out set.  An arm without a valid score makes
+        the result an eval error.
         """
+        settings = lora_config.eval_settings()
         try:
             base_ep = base_endpoint()
             cand = serve_candidate(
@@ -3082,29 +3392,35 @@ class LoRATrainingJob:
         except CandidateServeError as e:
             logger.error("Candidate not served: %s", e)
             notes.append(f"Candidate not served: {e}")
-            return None, None, 0.0, 0.0
+            return EvalResult(None, None, None, None, error=f"candidate not served: {e}")
 
         heldout_records = load_jsonl(heldout_path) if heldout_path.exists() else []
+        arms: Dict[str, ArmScore] = {}
         try:
             # Compare against whatever :8000 serves now (base or a promoted model).
-            base_model = wait_for_models(base_ep, self._client_factory)
-            if base_model is None:
-                notes.append(f"Base endpoint {base_ep.base_url} not answering")
-                bench_base: Optional[float] = None
-                ho_base = 0.0
-            else:
-                bench_base = run_benchmark(
-                    self._benchmark_path, base_ep, base_model, self._client_factory,
+            served_base = wait_for_models(base_ep, self._client_factory)
+            for arm, ep, model in (("base", base_ep, served_base),
+                                   ("adapter", cand.endpoint, cand.model_id)):
+                if model is None:
+                    notes.append(f"Endpoint {ep.base_url} not answering")
+                    arms[f"benchmark_{arm}"] = ArmScore(None, error=f"{ep.base_url} not answering")
+                    if heldout_records:
+                        arms[f"heldout_{arm}"] = ArmScore(None, error=f"{ep.base_url} not answering")
+                    continue
+                skip = ""
+                if settings.warmup:
+                    why = warm_up(ep, model, self._client_factory, settings)
+                    if why:
+                        # A server that cannot answer the warm-up is not sent every item.
+                        notes.append(f"Warm-up request to {ep.base_url} not answered: {why}")
+                        skip = f"not sent: warm-up {why}"
+                arms[f"benchmark_{arm}"] = benchmark_arm(
+                    self._benchmark_path, ep, model, self._client_factory, None, settings, skip,
                 )
-                ho_base = score_endpoint_records(
-                    heldout_records, base_ep, base_model, self._client_factory,
-                ) if heldout_records else 0.0
-            bench_cand = run_benchmark(
-                self._benchmark_path, cand.endpoint, cand.model_id, self._client_factory,
-            )
-            ho_cand = score_endpoint_records(
-                heldout_records, cand.endpoint, cand.model_id, self._client_factory,
-            ) if heldout_records else 0.0
+                if heldout_records:
+                    arms[f"heldout_{arm}"] = score_records_arm(
+                        heldout_records, ep, model, self._client_factory, settings, skip,
+                    )
             notes.append(
                 f"Candidate {adapter_id} served from {cand.fused_dir} on "
                 f"{cand.endpoint.base_url}; base on {base_ep.base_url}"
@@ -3112,7 +3428,7 @@ class LoRATrainingJob:
         finally:
             if not stop_candidate(runner=self._runner):
                 notes.append("WARNING: candidate server did not stop; run ops/tuning/rollback-adapter.sh")
-        return bench_base, bench_cand, ho_base, ho_cand
+        return EvalResult.from_arms(arms)
 
     def _notify_candidate(self, adapter_id: str, decision: PromotionDecision) -> None:
         """Notify the maintainer that a candidate adapter is ready for approval."""
@@ -3186,7 +3502,11 @@ class LoRATrainingJob:
                 f"- Validation loss: {report.valid_loss:.4f}",
             ]
         bench_na = report.benchmark_score_base is None or report.benchmark_score_adapter is None
-        if bench_na or report.benchmark_score_base or report.heldout_score_base:
+        if report.eval_error:
+            lines += ["", "## Scores", "", f"- eval error: {report.eval_error}"]
+            if report.eval_counts:
+                lines.append(f"- Scorable replies (n_ok/n_total): {_counts_line(report.eval_counts)}")
+        elif bench_na or report.benchmark_score_base or report.heldout_score_base:
             if bench_na:
                 bench_lines = ["- Benchmark: n/a (no candidate-vs-base score; promotion refused)"]
             else:
@@ -3234,7 +3554,9 @@ def main(argv: Optional[List[str]] = None) -> int:
 
     Subcommands:
       (none)              weekly run: health-guard any promoted adapter, then
-                          train/eval/promote.  Exit 0 ran/skipped, 2 busy.
+                          train/eval/promote.  Exit 0 ran/skipped, 1 eval
+                          error (an arm had no valid score; retry with
+                          --eval-only), 2 busy.
       --dry-run           gates + endpoints + promotion state + GPU fit;
                           changes nothing; report to
                           $HERMES_HOME/handoffs/reports/.  Exit 0.
@@ -3389,6 +3711,8 @@ def main(argv: Optional[List[str]] = None) -> int:
         print(report.summary())
         for d in report.details:
             print(f"- {d}")
+        if report.eval_error:
+            return 1
         if not report.skipped:
             return 0
         return 2 if report.skipped_reason.startswith("factory is not idle") else 1
@@ -3410,6 +3734,8 @@ def main(argv: Optional[List[str]] = None) -> int:
     print(g.summary())
     report = job.run()
     print(report.summary())
+    if report.eval_error:
+        return 1
     if not report.skipped:
         return 0
     return 2 if report.skipped_reason.startswith("factory is not idle") else 0

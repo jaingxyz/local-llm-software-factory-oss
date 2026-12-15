@@ -42,6 +42,19 @@ serve_model: inkling-2-mini-4bit
 # --context-length for the candidate server the eval starts (and for a LaunchAgent built from scratch);
 # an existing LaunchAgent keeps its own value. Match the live server's window (65536 for this model).
 serve_context_length: 65536
+
+# Eval scoring: the benchmark and held-out set run against the base (:8000) and the candidate with
+# these same settings. A failed, timed-out, empty, reasoning-only, cut-off (stopped at eval_max_tokens) or unparsable reply is counted as
+# not scorable (never a 0); an arm with fewer than eval_min_ok_share scorable items is an eval error
+# (no score, no promotion, exit 1; retry with --eval-only). Each arm gets one unscored warm-up request.
+eval_request_timeout_s: 600   # per request
+eval_max_tokens: 4096         # room for a reasoning model to think and then answer
+eval_retries: 1               # extra attempts for a failed request
+eval_min_ok_share: 0.8        # share of items that must produce a scorable reply
+eval_warmup: true
+# After this many requests in a row with no reply at all (or a failed warm-up) an arm's remaining items are
+# not sent and count as not scorable, so a hung server costs a few timeouts, not one per item.
+eval_max_consecutive_failures: 3
 # NOTE: a non-Inkling swap also means changing the two names above (and usually context_limit
 # for rapid-mlx-local in config/model-endpoints.yaml). launchagents.sh uses
 # factory.model.served.launchagent_for_model (a known installer choice, else this label).

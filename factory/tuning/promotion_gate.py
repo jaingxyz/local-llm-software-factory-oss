@@ -101,12 +101,20 @@ def record_eval(
     decision: Any,
     bench_base: Optional[float],
     bench_adapter: Optional[float],
-    heldout_base: float,
-    heldout_adapter: float,
+    heldout_base: Optional[float],
+    heldout_adapter: Optional[float],
     margin_required: float,
+    eval_error: str = "",
+    counts: Optional[Dict[str, str]] = None,
 ) -> Dict[str, Any]:
-    """Persist the candidate-vs-baseline eval and update the L4 gate."""
-    beats = bool(getattr(decision, "promoted", False) or getattr(decision, "notify", False))
+    """Persist the candidate-vs-baseline eval and update the L4 gate.
+
+    *eval_error* (an arm had no valid score) records eval "error", distinct
+    from "failed" (a real score that did not beat the baseline); it never
+    beats the baseline.
+    """
+    beats = not eval_error and bool(getattr(decision, "promoted", False) or getattr(decision, "notify", False))
+    outcome = "error" if eval_error else ("passed" if beats else "failed")
     record = {
         "card": CARD,
         "adapter_id": adapter_id,
@@ -119,13 +127,16 @@ def record_eval(
         "margin_required": margin_required,
         "benchmark_regression": bool(getattr(decision, "benchmark_regression", False)),
         "beats_baseline": beats,
+        "eval": outcome,
+        "eval_error": eval_error,
+        "counts": dict(counts or {}),
         "reason": getattr(decision, "reason", ""),
         "rolled_back": False,
     }
     _write_json(eval_record_path(kb_root, adapter_id), record)
     # "promoted" / "rolled_back" are sticky: a later eval never clears them.
     _update_gate(
-        kb_root, eval_adapter_id=adapter_id, eval="passed" if beats else "failed",
+        kb_root, eval_adapter_id=adapter_id, eval=outcome,
         evaluated_at=record["recorded_at"],
     )
     return record
@@ -171,6 +182,10 @@ def l4_gate_status(kb_root: Path) -> Dict[str, Any]:
         if gate.get("rolled_back"):
             why += " (rolled back since)"
         return {"may_promote": False, "reason": why, "l4_gate": gate}
+    if gate.get("eval") == "error":
+        return {"may_promote": False,
+                "reason": f"{CARD} eval error for {gate.get('eval_adapter_id')} (no valid score; "
+                          "re-run with --eval-only)", "l4_gate": gate}
     if gate.get("eval") == "failed":
         return {"may_promote": False,
                 "reason": f"{CARD} eval failed for {gate.get('eval_adapter_id')}", "l4_gate": gate}
@@ -214,7 +229,7 @@ def record_serving_base(kb_root: Path, base_model: str, source: str = "") -> Dic
     return data
 
 
-LAST_RUN_RESULTS = ("skipped", "trained", "promoted")
+LAST_RUN_RESULTS = ("skipped", "trained", "promoted", "eval_error")
 
 
 def record_last_run(kb_root: Path, result: str, reason: str, adapter_id: Optional[str] = None) -> Dict[str, Any]:
