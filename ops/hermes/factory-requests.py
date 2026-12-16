@@ -277,7 +277,7 @@ def task_body(card):
 
 def card_cap(card):
     body = task_body(card)
-    m = re.search(r"Round cap:\s*(\d+)", body or "")
+    m = re.search(r"(?<!plan )Round cap:\s*(\d+)", body or "")
     return int(m.group(1)) if m else None
 
 # Plan-gate round cap; keep in step with factory/s0/intake_plan_apply.py (a test checks it).
@@ -302,7 +302,7 @@ def _raise_plan_cap(body, to_cap):
         return body[:hit.start(1)] + str(new) + body[hit.end(1):]
     if to_cap <= DEFAULT_PLAN_ROUND_CAP:
         return body
-    cap_line = re.search(r"^[^\n]*Round cap:\s*\d+[^\n]*$", body, re.M)
+    cap_line = re.search(r"^[^\n]*(?<!plan )Round cap:\s*\d+[^\n]*$", body, re.M)
     if not cap_line:
         return body
     return body[:cap_line.end()] + f"\nPlan round cap: {to_cap}." + body[cap_line.end():]
@@ -428,7 +428,7 @@ def validate_create_card(r):
         return "body must be a non-empty string"
     if "\x00" in body:
         return "body must not contain NUL"
-    if not re.search(r"Round cap:\s*\d+", body):
+    if not re.search(r"(?<!plan )Round cap:\s*\d+", body):
         return "body must contain 'Round cap: N' (fail closed)"
     if r.get("release") not in (None, True, False):
         return "release must be a boolean"
@@ -526,7 +526,7 @@ def apply_raise_cap(r, heading="Cap raise"):
     if card_cap(card) == r["to_cap"]:
         return f"{card} cap is already {r['to_cap']}; nothing to do"
     dest = _backup_task(card)
-    new_body, n = re.subn(r"Round cap:\s*\d+", f"Round cap: {r['to_cap']}", body, count=1)
+    new_body, n = re.subn(r"(?<!plan )Round cap:\s*\d+", f"Round cap: {r['to_cap']}", body, count=1)
     if n != 1:
         raise RuntimeError("failed to rewrite Round cap")
     new_body = _raise_plan_cap(new_body, r["to_cap"])

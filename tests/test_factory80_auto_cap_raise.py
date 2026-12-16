@@ -451,3 +451,11 @@ def test_skill_update_backs_up_first_and_is_idempotent(tmp_path):
     r = subprocess.run(["bash", str(INSTALL), "--force-busy", "--with-skill"], env=env, capture_output=True, text=True)
     assert r.returncode == 0 and skill.read_text() == new
     assert (base / "references" / "lessons-learned.md").read_text() == lessons
+
+
+def test_card_cap_reads_header_after_raise_cap(env):
+    env.card(C, 3, extra_header="Plan round cap: 2.")
+    env.m.apply_raise_cap({"card": C, "from_cap": 3, "to_cap": 4})
+    body = env.m.task_body(C)
+    assert "Round cap: 4." in body
+    assert env.cap(C) == 4

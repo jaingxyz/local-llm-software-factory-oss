@@ -3,7 +3,9 @@
 Offline only: tmp HOME, fake ps / hermes / launchctl / vm_stat / memory_pressure / factory-job.sh.
 The detach tests start real (short-lived) processes to prove the round leaves the cron's process group.
 """
+import json
 import os
+import re
 import signal
 import subprocess
 import sys
@@ -328,9 +330,65 @@ def _cap(tmp_path, text, rnd):
     (None, 1, False),                                                # missing task file
     ("# c\nRound cap: 3.\n", 0, False),
     ("# c\nRound cap: 3.\n", "x", False),
+    ("# c\nRound cap: 7. Plan round cap: 7.\n", 7, True),   # Plan round cap ignored
+    ("# c\nPlan round cap: 7.\n", 4, True),                 # only Plan line => DEFAULT_CAP
+    ("# c\nRound cap: 7. Plan round cap: 7.\n", 8, False),
+    ("# c\nRound cap: 7.\nPlan round cap: 7.\n", 7, True),
+    ("# c\nPlan round cap: 7.\nRound cap: 7.\n", 7, True),
+    ("# c\nRound cap: 7.\nRound cap: 8.\n", 7, False),     # two real lines still refused
+    ("# c\nRound cap: 7.\nPlan round cap: 7.\nRound cap: 8.\n", 7, False),
 ])
 def test_runtime_cap(tmp_path, text, rnd, ok):
     assert (_cap(tmp_path, text, rnd) == 0) is ok
+
+
+def _job_cap_gate_fragment():
+    """The entry-gate lines of factory-job.sh, from the card-name check to the refusal line."""
+    lines = JOB_SH.read_text().splitlines()
+    start = next(i for i, l in enumerate(lines) if l.startswith('if ! [[ "$card" =~'))
+    end = next(i for i, l in enumerate(lines) if "round cap gate refused" in l)
+    assert start < end <= start + 3
+    return "\n".join(lines[start:end + 1])
+
+
+@pytest.mark.parametrize("header,rnd,ok", [
+    ("Round cap: 3. Plan round cap: 2.\n", 3, True),    # Plan cap 2 is not the round cap
+    ("Round cap: 2. Plan round cap: 9.\n", 3, False),   # real cap 2 wins over Plan cap 9
+    ("Plan round cap: 9.\nRound cap: 5.\n", 5, True),
+    ("Plan round cap: 9.\n", 5, False),                 # only Plan line => default 4
+])
+def test_job_cap_gate_reads_only_real_round_cap(tmp_path, header, rnd, ok):
+    tasks = tmp_path / "tasks"
+    tasks.mkdir()
+    (tasks / "factory-9-x.md").write_text("# x\n" + header)
+    script = (f'card=factory-9-x round={rnd} PY="{sys.executable}" T="{tasks}"\n'
+              f'_job_dir="{OPS}"\nset -- \n'
+              + _job_cap_gate_fragment().replace('$(dirname "${BASH_SOURCE[0]}")', '$_job_dir')
+              + "\necho GATE-OK\n")
+    r = subprocess.run(["bash", "-c", script], env=dict(os.environ, HOME=str(tmp_path / "home")),
+                       capture_output=True, text=True, timeout=30)
+    assert "gate=missing" not in r.stderr
+    assert ("GATE-OK" in r.stdout) is ok, (r.stdout, r.stderr)
+    if not ok:
+        assert r.returncode == 2 and "round cap gate refused factory-9-x" in r.stderr
+
+
+def test_job_has_no_raw_round_cap_reader():
+    """factory-job.sh reads the card's round cap only through factory-runtime-cap.py (which skips
+    "Plan round cap:"); any grep/sed/awk of "Round cap" in the script must exclude the Plan line."""
+    for l in JOB_SH.read_text().splitlines():
+        code = l.split("#", 1)[0] if l.lstrip().startswith("#") else l
+        if re.search(r"\b(grep|sed|awk)\b", code) and re.search(r"[Rr]ound cap", code):
+            assert re.search(r"\^Round cap|plan round cap|Plan round cap", code, re.I), l
+
+
+def test_self_install_map_includes_runtime_cap():
+    data = json.loads((OPS / "installed-components.json").read_text())
+    entries = [c for c in data["components"] if c.get("src") == "ops/hermes/factory-runtime-cap.py"]
+    assert len(entries) == 1 and entries[0]["dest"] == "bin/factory-runtime-cap.py"
+    assert not entries[0].get("manual")
+    # factory-job.sh falls back to the installed copy of the gate
+    assert '"$HOME/.hermes/bin/factory-runtime-cap.py"' in JOB_SH.read_text()
 
 
 def test_job_entry_gate_refuses_before_side_effects(tmp_path):

@@ -443,7 +443,7 @@ def _round_cap_for(card: str, tasks_dir: str) -> int:
     """The card's "Round cap: N" (first 30 lines of the task file), else DEFAULT_ROUND_CAP."""
     try:
         with open(os.path.join(tasks_dir, f"{card}.md"), encoding="utf-8", errors="ignore") as f:
-            m = re.search(r"Round cap:\s*(\d+)", "".join(f.readlines()[:30]), re.IGNORECASE)
+            m = re.search(r"(?<!plan )Round cap:\s*(\d+)", "".join(f.readlines()[:30]), re.IGNORECASE)
         return int(m.group(1)) if m else DEFAULT_ROUND_CAP
     except OSError:
         return DEFAULT_ROUND_CAP

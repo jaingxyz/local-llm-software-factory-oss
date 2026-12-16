@@ -29,12 +29,12 @@ def cap_for(task):
     except (OSError, UnicodeError, ValueError):
         return None
     header = re.split(r"(?m)^## |^```|^~~~", text, maxsplit=1)[0]
-    mentions = len(re.findall(r"Round cap\s*:", header, re.IGNORECASE))
+    mentions = len(re.findall(r"(?<!plan )Round cap\s*:", header, re.IGNORECASE))
     if mentions == 0:
         return DEFAULT_CAP
     if mentions != 1:
         return None
-    matches = re.findall(r"(?:^|[.\n] )?Round cap: ([1-9][0-9]{0,8})\.(?=\s|$)", header)
+    matches = re.findall(r"(?<!plan )Round cap: ([1-9][0-9]{0,8})\.(?=\s|$)", header)
     return int(matches[0]) if len(matches) == 1 else None
 
 

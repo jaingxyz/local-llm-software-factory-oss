@@ -306,7 +306,7 @@ def can_escape_oom_to_cloud(card: str, from_engine: str, tasks_dir: Optional[str
 def _round_cap(card: str, tasks_dir: Optional[str]) -> int:
     try:
         with open(os.path.join(tasks_dir or "", f"{card}.md"), encoding="utf-8", errors="ignore") as f:
-            m = re.search(r"Round cap:\s*(\d+)", "".join(f.readlines()[:30]), re.IGNORECASE)
+            m = re.search(r"(?<!plan )Round cap:\s*(\d+)", "".join(f.readlines()[:30]), re.IGNORECASE)
         return int(m.group(1)) if m else DEFAULT_ROUND_CAP
     except OSError:
         return DEFAULT_ROUND_CAP
